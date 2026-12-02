@@ -128,7 +128,7 @@ replace_exact(
     '\t\t}, nil)\n',
 )
 
-# XHTTP option structures. Mirrors sing-xhttp v0.1.6 (library/xhttp/options.go).
+# XHTTP option structures. Mirrors sing-xhttp v0.1.6 @ 4d9b1bf (library/xhttp/options.go).
 marker = "type V2RayHTTPUpgradeOptions struct {\n"
 
 mirror = dedent(
@@ -139,8 +139,19 @@ mirror = dedent(
     }
 
     type V2RayXHTTPDownloadConfig struct {
-        Host string `json:"host,omitempty"`
-        Path string `json:"path,omitempty"`
+        Host    string               `json:"host,omitempty"`
+        Path    string               `json:"path,omitempty"`
+        Headers badoption.HTTPHeader `json:"headers,omitzero"`
+        Xmux    *V2RayXHTTPXmuxConfig `json:"xmux,omitempty"`
+
+        XPaddingBytes     *V2RayXHTTPRange `json:"x_padding_bytes,omitempty"`
+        XPaddingObfsMode  *bool            `json:"x_padding_obfs_mode,omitempty"`
+        XPaddingPlacement *string          `json:"x_padding_placement,omitempty"`
+        XPaddingKey       *string          `json:"x_padding_key,omitempty"`
+        XPaddingHeader    *string          `json:"x_padding_header,omitempty"`
+        XPaddingMethod    *string          `json:"x_padding_method,omitempty"`
+        SessionPlacement  *string          `json:"session_placement,omitempty"`
+        SessionKey        *string          `json:"session_key,omitempty"`
     }
 
     type V2RayXHTTPXmuxConfig struct {
@@ -161,6 +172,8 @@ mirror = dedent(
 
         NoGRPCHeader bool `json:"no_grpc_header,omitempty"`
         NoSSEHeader  bool `json:"no_sse_header,omitempty"`
+
+        GRPCFraming bool `json:"grpc_framing,omitempty"`
 
         XPaddingBytes        *V2RayXHTTPRange `json:"x_padding_bytes,omitempty"`
         ScMaxEachPostBytes   *V2RayXHTTPRange `json:"sc_max_each_post_bytes,omitempty"`

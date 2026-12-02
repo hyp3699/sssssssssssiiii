@@ -1,68 +1,120 @@
 # Upstream provenance
 
 - Repository: https://github.com/justinwoo280/sing-xhttp
-- Version: v0.1.6
-- Commit: 43219ff199ebe3523a087eea8a84df08c80c9d92
+- Version: v0.1.6 (latest tag; no newer tag exists yet)
+- Commit: 4d9b1bf62aa13e754593333bb3200cc9ff832f44 (2026-11-23)
 - License: see `library/LICENSE` and `library/NOTICE`
 
 Vendored on 2026-11-02 so this repository is self-contained: the build
 workflows previously fetched this module from GitHub at build time
 (`go mod download github.com/justinwoo280/sing-xhttp@<latest tag>`).
 
-## Local changes vs. upstream v0.1.6
+## Sync 2026-12-02: v0.1.6 tag → HEAD `4d9b1bf`
 
-1. `xhttp/upload_queue.go` — **race fix.** `Push` checked `closed` under
-   a mutex, unlocked, then blocked sending on the `pushed` channel,
-   while `Close` closed that channel: a Push/Close race panicked with
-   "send on closed channel", and a Push blocked on a full queue was
-   never released. Push now selects on a separate `done` channel closed
-   by `Close` (with a fast-path check so Push after Close fails
-   deterministically). Also, `Read` no longer returns `(0, nil)` —
-   which violates the `io.Reader` contract — after dropping a stale
-   duplicate packet; it keeps reading instead.
-2. `xhttp/util.go` — **unbiased `rangeRand`.** The modulo reduction of
+Upstream has no tag newer than v0.1.6, so the vendored tree is now the
+upstream HEAD commit `4d9b1bf` ("feat(download): support independent
+request settings and XMUX"), nine commits past the v0.1.6 tag
+(`43219ff`). `VERSION` stays `v0.1.6`: the build workflow requires a
+`vX.Y.Z` value there and uses it as the `-require` version while the
+`replace` directive points at this vendored tree, so the tree may be
+newer than the tag. The exact commit is recorded here (and in
+`README.md`).
+
+Upstream changes in `43219ff..4d9b1bf`:
+
+- `ff44f49` fix(h2): close XHTTP streams before END_STREAM
+- `8075190` deps: sing v0.9.0-beta.4, quic-go v0.61.0-sing-box-mod.7,
+  x/net v0.57.0, go 1.25.5
+- `2aefffc` / `7befeca` fix(h2): batch transformed frames per write
+  (one TLS record per transport flush)
+- `6f71916` feat(stream): gRPC framing (`grpc_framing`, `xhttp/grpc.go`)
+  and stream-lifecycle fixes
+- `ff87b29` fix(xhttp): validate session metadata and packet uploads
+- `a7c1133` fix(transport): honor TLS and keep dial destinations
+  separate from HTTP routes
+- `805cf31` fix(client): cancel pending requests, release H1 and XMUX
+  connections; H1 pool rewritten (explicit idle list, `close`/`reset`)
+- `4d9b1bf` feat(download): independent download request settings and
+  XMUX (`DownloadConfig` now overrides headers, padding, session
+  placement and XMUX for the GET, not just host/path)
+
+New upstream dependencies: `google.golang.org/protobuf` (used by
+`grpc.go`) and `google.golang.org/grpc` (interoperability tests only).
+
+## Local changes vs. upstream HEAD `4d9b1bf`
+
+1. `xhttp/util.go` — **unbiased `rangeRand`.** The modulo reduction of
    a random uint32 biased results toward small residues and ignored
    `crypto/rand` errors. Now uses `crypto/rand.Int` (rejection
-   sampling), falling back to `From` on error.
-3. `xhttp/server.go` — **stream-one handler hang.** In
-   `handleStreamOne`, the `finished` channel was only closed after the
-   `select` waiting on it, and the connection's `onClose` was a no-op,
-   so with an asynchronous upper-layer handler `ServeHTTP` hung until
-   the request context was cancelled. `onClose` now signals `finished`
-   (once), mirroring `handleDownloadGet`. Also removed a redundant
-   `Cache-Control` set in `handlePacketUpPost` (already set for every
-   request in `ServeHTTP`).
-4. `xhttp/client.go` — **nil-TLS guard.** The HTTP/2 branch of
-   `buildTransportFactory` dereferenced `tlsConfig` unconditionally;
-   it now checks for nil and the H2 dialer fails cleanly instead of
-   panicking if a nil config ever reaches it.
-5. `xhttp/h1_conn.go` — removed a dead `if isNew` check inside the
-   reused-connection stale-response branch (it could never be true).
-6. `xhttp/validate.go` — removed a duplicated doc comment line.
-7. `xhttp/upload_queue_test.go` — new tests: Push/Close race (run with
-   `-race`), in-order reassembly with a stale duplicate, `rangeRand`
-   bounds.
-8. `xhttp/client.go` — **TLS was skipped on the HTTP/1.1 path.** HTTP/1.1
-   is selected both for plaintext (`tlsConfig == nil`) and for TLS with
-   `alpn: ["http/1.1"]`, but the factory gave the raw TCP dial to both
-   `DialContext` and `DialTLSContext` and the upload pool dialed plain
-   TCP as well, so with TLS + alpn http/1.1 every upload POST and the
-   download GET were written as cleartext into a TLS listener. Both now
-   go through the new `dialHTTP1Conn`, which dials TCP and then runs
-   `aTLS.ClientHandshake` when a TLS config is present.
-9. `xhttp/h2_conn.go` — **`chromiumInitialSettings` no longer requires
-   exactly five settings.** It only accepts the five/whatever set x/net/http2
-   emits today (0x1, 0x2, 0x4, 0x5, 0x6) and failed the whole connection
-   when upstream added another one. It now validates the four settings
-   Chrome sends (0x1, 0x2, 0x4, 0x6) and the default 0x5, emits them in
+   sampling), falling back to `From` on error. Upstream untouched.
+2. `xhttp/h2_conn.go` — **`chromiumInitialSettings` no longer requires
+   exactly five settings.** It validates the four settings Chrome
+   sends (0x1, 0x2, 0x4, 0x6) and the default 0x5, emits them in
    Chrome's order, and drops any other setting instead of forwarding it
-   (Chrome does not send those either).
-10. `xhttp/h1_tls_test.go` — new tests: TLS + alpn http/1.1 through
-    `http.Transport.DialTLSContext` and through the raw-socket upload
-    pool, plus a plaintext dial that must stay plaintext.
-    `xhttp/h2_conn_test.go` gained
-    `TestChromiumInitialSettingsDropsSettingsChromeOmits` (extra settings
-    tolerated and dropped, non-default MAX_FRAME_SIZE / unexpected core
-    value / duplicate id still rejected).
+   (Chrome does not send those either). Upstream untouched.
+3. `xhttp/upload_queue.go` — **`Read` drains and never returns
+   `(0, nil)`.** `Read` now waits through a `next()` helper that
+   drains packets already queued before `Close` instead of returning
+   EOF at once, and loops on a stale duplicate packet instead of
+   falling out of the loop and returning `(0, nil)`, which violates
+   the `io.Reader` contract. (The Push/Close race itself is now fixed
+   upstream with the same separate-`done`-channel approach, so the
+   local `Push` fast-path was dropped in favour of upstream's
+   version.)
+4. `xhttp/upload_queue_test.go` — upstream's
+   `TestUploadQueueCloseUnblocksPush` kept, plus local tests:
+   Push/Close race (run with `-race`), in-order reassembly with a
+   stale duplicate, `rangeRand` bounds.
+5. `xhttp/h2_conn_test.go` —
+   `TestChromiumInitialSettingsDropsSettingsChromeOmits` (extra
+   settings tolerated and dropped, non-default MAX_FRAME_SIZE /
+   unexpected core value / duplicate id still rejected).
+6. `xhttp/server.go` — removed a redundant `Cache-Control` set in
+   `handlePacketUpPost` (already set for every request in `ServeHTTP`).
+   Upstream still has it.
 
-Everything else is byte-identical to upstream v0.1.6.
+Everything else is byte-identical to upstream HEAD `4d9b1bf`.
+
+## Local changes withdrawn — now fixed upstream
+
+- `xhttp/client.go` — **TLS was skipped on the HTTP/1.1 path** and the
+  **nil-TLS guard** in the HTTP/2 branch. Upstream `a7c1133` rewrote
+  the transports around its own `dialHTTP1Conn` (TCP dial, then
+  `aTLS.ClientHandshake` when a TLS config is present; the dial
+  destination is now the configured server address, never the HTTP
+  Host/route), and the H2 path is only reached when a TLS config
+  exists. The local `h1_tls_test.go` was replaced by upstream's
+  rewritten version (tracking dialer, TLS-prefix check).
+- `xhttp/server.go` — **stream-one handler hang.** Upstream `6f71916`
+  reworked `handleStreamOne`: `onClose` now closes `done`, the
+  handler selects on it, and the connection is closed before
+  trailers/END_STREAM.
+- `xhttp/h1_conn.go` — the dead `if isNew` check is gone: upstream
+  `805cf31` rewrote the H1 pool (explicit idle list, `close`/`reset`,
+  stale-response draining removed).
+- `xhttp/validate.go` — the duplicated doc comment line is gone
+  (upstream `ff87b29` removed it while adding
+  `validGRPCServicePath`).
+
+## Integration notes for the sing-box side
+
+- `apply.py` mirrors the new `xhttp.Options`: `GRPCFraming` was added
+  to `V2RayXHTTPOptions`, and `V2RayXHTTPDownloadConfig` now mirrors
+  the expanded `DownloadConfig` (headers, XMUX, padding, session
+  placement/key overrides). The bridge (`source/transport/v2ray/
+  xhttp.go`, JSON round-trip) needed no change.
+- **REALITY detection changed upstream — verified against sing-box
+  v1.14.7.** The library no longer treats a `STDConfig()` error as
+  REALITY; a TLS config must implement the optional `IsReality()
+  bool` (`xhttp/adapter.go: RealityConfig`) for `auto` mode to select
+  `stream-one`. sing-box v1.14.7 has no `IsReality` anywhere:
+  `RealityClientConfig` (`common/tls/reality_client.go`) still just
+  returns an error from `STDConfig()`. So in a build from latest
+  sing-box, REALITY + `mode: "auto"` now resolves to `packet-up`
+  instead of `stream-one`; set `mode: "stream-one"` explicitly for
+  REALITY, or wait for sing-box to add the marker. Explicit modes
+  are unaffected.
+- `Client` gained `Reset()` (discard pooled connections on a network
+  change, keep the client usable) and `Close()` now releases H1 pools.
+  The `ClientTransport`/`ServerTransport` interfaces are unchanged,
+  so the bridge is unaffected.

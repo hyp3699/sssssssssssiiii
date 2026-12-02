@@ -1,340 +1,288 @@
 package xhttp
 
 import (
-	"bufio"
+	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	cryptoRand "crypto/rand"
-	gotls "crypto/tls"
+	stdtls "crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
+	"errors"
+	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
-	"net/url"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-// These tests pin the HTTP/1.1 + TLS path of the client.
-//
-// decideHTTPVersion picks HTTP/1.1 both for plaintext endpoints (tlsConfig ==
-// nil) and for TLS endpoints whose alpn is ["http/1.1"]. The transport must dial
-// plaintext for the first case and complete a TLS handshake for the second;
-// sending a cleartext GET/POST into a TLS listener makes the download and every
-// upload POST fail.
+type h1TLSConfig struct {
+	config  *stdtls.Config
+	timeout time.Duration
+}
 
-// h1TestTimeout bounds every socket the h1 tests open, so a client that skips
-// the handshake fails with a timeout instead of blocking the suite.
-const h1TestTimeout = 8 * time.Second
+func (c *h1TLSConfig) ServerName() string                  { return c.config.ServerName }
+func (c *h1TLSConfig) SetServerName(name string)           { c.config.ServerName = name }
+func (c *h1TLSConfig) NextProtos() []string                { return c.config.NextProtos }
+func (c *h1TLSConfig) SetNextProtos(protos []string)       { c.config.NextProtos = protos }
+func (c *h1TLSConfig) HandshakeTimeout() time.Duration     { return c.timeout }
+func (c *h1TLSConfig) SetHandshakeTimeout(d time.Duration) { c.timeout = d }
+func (c *h1TLSConfig) STDConfig() (*stdtls.Config, error)  { return c.config.Clone(), nil }
+func (c *h1TLSConfig) Client(conn net.Conn) (aTLS.Conn, error) {
+	return stdtls.Client(conn, c.config.Clone()), nil
+}
+func (c *h1TLSConfig) Clone() aTLS.Config {
+	return &h1TLSConfig{config: c.config.Clone(), timeout: c.timeout}
+}
 
-// h1TestDialer dials the loopback network directly, like the client does in
-// production through sing's N.Dialer, and puts a deadline on the connection.
-type h1TestDialer struct{}
+type h1TrackedConn struct {
+	net.Conn
+	mu     sync.Mutex
+	prefix []byte
+	closed atomic.Bool
+}
 
-func (h1TestDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, network, destination.String())
+func (c *h1TrackedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.prefix) == 0 && len(p) > 0 {
+		c.prefix = bytes.Clone(p[:min(5, len(p))])
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *h1TrackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+type h1TrackingDialer struct {
+	mu    sync.Mutex
+	conns []*h1TrackedConn
+}
+
+func (d *h1TrackingDialer) DialContext(ctx context.Context, network string, addr M.Socksaddr) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr.String())
 	if err != nil {
 		return nil, err
 	}
-	if err = conn.SetDeadline(time.Now().Add(h1TestTimeout)); err != nil {
-		conn.Close()
-		return nil, err
+	tracked := &h1TrackedConn{Conn: conn}
+	d.mu.Lock()
+	d.conns = append(d.conns, tracked)
+	d.mu.Unlock()
+	return tracked, nil
+}
+
+func (*h1TrackingDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unexpected UDP dial")
+}
+
+func (d *h1TrackingDialer) snapshot() []*h1TrackedConn {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]*h1TrackedConn(nil), d.conns...)
+}
+
+func (d *h1TrackingDialer) close() {
+	for _, conn := range d.snapshot() {
+		_ = conn.Close()
 	}
-	return conn, nil
 }
 
-func (h1TestDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return net.ListenPacket("udp", "")
-}
-
-var _ N.Dialer = h1TestDialer{}
-
-// h1TestTLSConn adapts *tls.Conn to aTLS.Conn (which also exposes NetConn).
-type h1TestTLSConn struct {
-	*gotls.Conn
-	under net.Conn
-}
-
-func (c *h1TestTLSConn) NetConn() net.Conn { return c.under }
-
-func (c *h1TestTLSConn) HandshakeContext(ctx context.Context) error {
-	return c.Conn.HandshakeContext(ctx)
-}
-
-func (c *h1TestTLSConn) ConnectionState() aTLS.ConnectionState { return c.Conn.ConnectionState() }
-
-// h1TestTLSConfig is a minimal aTLS.Config over a real *tls.Config.
-type h1TestTLSConfig struct {
-	cfg *gotls.Config
-}
-
-func (c *h1TestTLSConfig) ServerName() string              { return c.cfg.ServerName }
-func (c *h1TestTLSConfig) SetServerName(serverName string) { c.cfg.ServerName = serverName }
-func (c *h1TestTLSConfig) NextProtos() []string            { return c.cfg.NextProtos }
-func (c *h1TestTLSConfig) SetNextProtos(nextProto []string) {
-	c.cfg.NextProtos = nextProto
-}
-func (c *h1TestTLSConfig) STDConfig() (*aTLS.STDConfig, error) { return c.cfg.Clone(), nil }
-
-func (c *h1TestTLSConfig) Client(conn net.Conn) (aTLS.Conn, error) {
-	return &h1TestTLSConn{Conn: gotls.Client(conn, c.cfg.Clone()), under: conn}, nil
-}
-
-func (c *h1TestTLSConfig) Clone() aTLS.Config {
-	return &h1TestTLSConfig{cfg: c.cfg.Clone()}
-}
-
-var _ aTLS.Config = (*h1TestTLSConfig)(nil)
-
-// h1TestTLSFixture generates a self-signed certificate for 127.0.0.1 and
-// returns matched server/client configs, both offering alpn ["http/1.1"].
-func h1TestTLSFixture(t *testing.T) (*gotls.Config, *h1TestTLSConfig) {
-	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), cryptoRand.Reader)
+// Exercise the actual download transport and upload pool independently so a
+// download failure cannot hide an upload connection that skips TLS.
+func h1Request(ctx context.Context, client *Client, upload bool) error {
+	method, path := http.MethodGet, "/download"
+	if upload {
+		method, path = http.MethodPost, "/upload"
+	}
+	u := client.up.requestURL
+	u.Path = path
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), strings.NewReader("payload"))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	req.Host = "front.test"
+	if upload {
+		return client.up.h1Pool.sendH1Request(ctx, req)
 	}
-	der, err := x509.CreateCertificate(cryptoRand.Reader, template, template, &priv.PublicKey, priv)
+	transport := client.down.xmux.Pick().conn.transport
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	certificate := gotls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	pool := x509.NewCertPool()
-	parsed, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("download status: %s", resp.Status)
 	}
-	pool.AddCert(parsed)
-	serverConfig := &gotls.Config{
-		Certificates: []gotls.Certificate{certificate},
-		NextProtos:   []string{"http/1.1"},
-	}
-	clientConfig := &gotls.Config{
-		RootCAs:    pool,
-		ServerName: "localhost",
-		NextProtos: []string{"http/1.1"},
-	}
-	return serverConfig, &h1TestTLSConfig{cfg: clientConfig}
+	return err
 }
 
-// h1TLSServer accepts the first connection, completes the TLS handshake and
-// serves one HTTP/1.1 request with 200 OK.
-type h1TLSServer struct {
-	addr      string
-	handshake chan error
-	request   chan string
+func TestHTTP1TLSAndPlaintext(t *testing.T) {
+	for _, version := range []uint16{0, stdtls.VersionTLS12, stdtls.VersionTLS13} {
+		t.Run(fmt.Sprintf("TLS_%x", version), func(t *testing.T) {
+			var downloads, uploads atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Proto != "HTTP/1.1" || r.Host != "front.test" {
+					t.Errorf("request protocol/authority = %s / %s", r.Proto, r.Host)
+				}
+				if version != 0 {
+					if r.TLS == nil || r.TLS.Version != version || r.TLS.ServerName != "example.com" || r.TLS.NegotiatedProtocol != "http/1.1" {
+						t.Errorf("unexpected TLS state: %+v", r.TLS)
+					}
+				} else if r.TLS != nil {
+					t.Error("plaintext endpoint received TLS")
+				}
+				if r.Method == http.MethodPost {
+					uploads.Add(1)
+				} else {
+					downloads.Add(1)
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil || string(data) != "payload" {
+					t.Errorf("body = %q, %v", data, err)
+				}
+				_, _ = io.WriteString(w, "ok")
+			}))
+			var config aTLS.Config
+			if version == 0 {
+				server.Start()
+			} else {
+				server.TLS = &stdtls.Config{MinVersion: version, MaxVersion: version, NextProtos: []string{"http/1.1"}}
+				server.StartTLS()
+				cfg := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+				cfg.ServerName, cfg.NextProtos = "example.com", []string{"http/1.1"}
+				config = &h1TLSConfig{config: cfg}
+			}
+			defer server.Close()
+			dialer := &h1TrackingDialer{}
+			defer dialer.close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client, err := NewClient(ctx, dialer, M.SocksaddrFromNet(server.Listener.Addr()), Options{Mode: ModePacketUp}, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			for _, upload := range []bool{false, true, true} {
+				if err := h1Request(ctx, client, upload); err != nil {
+					t.Fatalf("upload=%v: %v", upload, err)
+				}
+			}
+			if downloads.Load() != 1 || uploads.Load() != 2 {
+				t.Fatalf("downloads=%d uploads=%d", downloads.Load(), uploads.Load())
+			}
+			for _, conn := range dialer.snapshot() {
+				conn.mu.Lock()
+				prefix := bytes.Clone(conn.prefix)
+				conn.mu.Unlock()
+				if version != 0 && (len(prefix) < 3 || prefix[0] != 0x16 || prefix[1] != 0x03) {
+					t.Fatalf("HTTP sent before TLS: %x", prefix)
+				}
+				if version == 0 && !bytes.HasPrefix(prefix, []byte("GET ")) && !bytes.HasPrefix(prefix, []byte("POST ")) {
+					t.Fatalf("unexpected plaintext prefix: %x", prefix)
+				}
+			}
+		})
+	}
 }
 
-func startH1TLSServer(t *testing.T, serverConfig *gotls.Config) *h1TLSServer {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	server := &h1TLSServer{
-		addr:      listener.Addr().String(),
-		handshake: make(chan error, 1),
-		request:   make(chan string, 1),
-	}
-	go func() {
-		rawConn, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			server.handshake <- acceptErr
-			return
+func TestHTTP1TLSCertificateFailureClosesConnection(t *testing.T) {
+	for _, upload := range []bool{false, true} {
+		for _, failure := range []string{"untrusted", "hostname"} {
+			t.Run(fmt.Sprintf("upload=%v/%s", upload, failure), func(t *testing.T) {
+				var requests atomic.Int32
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer server.Close()
+				cfg := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+				cfg.ServerName, cfg.NextProtos = "example.com", []string{"http/1.1"}
+				if failure == "hostname" {
+					cfg.ServerName = "wrong.example"
+				} else {
+					cfg.RootCAs = x509.NewCertPool()
+				}
+				dialer := &h1TrackingDialer{}
+				defer dialer.close()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				client, err := NewClient(ctx, dialer, M.SocksaddrFromNet(server.Listener.Addr()), Options{Mode: ModePacketUp}, &h1TLSConfig{config: cfg})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				err = h1Request(ctx, client, upload)
+				var certErr *stdtls.CertificateVerificationError
+				if !errors.As(err, &certErr) {
+					t.Fatalf("expected certificate verification failure, got %v", err)
+				}
+				if requests.Load() != 0 {
+					t.Fatal("HTTP request reached server after failed certificate verification")
+				}
+				conns := dialer.snapshot()
+				if len(conns) != 1 || !conns[0].closed.Load() {
+					t.Fatal("failed handshake did not close the dialed connection")
+				}
+			})
 		}
-		defer rawConn.Close()
-		_ = rawConn.SetDeadline(time.Now().Add(h1TestTimeout))
-		tlsConn := gotls.Server(rawConn, serverConfig)
-		if handshakeErr := tlsConn.HandshakeContext(context.Background()); handshakeErr != nil {
-			server.handshake <- handshakeErr
-			return
-		}
-		server.handshake <- nil
-		req, readErr := http.ReadRequest(bufio.NewReader(tlsConn))
-		if readErr != nil {
-			server.request <- "read error: " + readErr.Error()
-			return
-		}
-		server.request <- req.Method + " " + req.URL.RequestURI()
-		io.WriteString(tlsConn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-	}()
-	return server
-}
-
-// awaitHandshake reports the server's TLS handshake result. A client that
-// skipped the handshake leaves the server blocked reading a ClientHello, so the
-// wait is bounded and reported as a failure.
-func (s *h1TLSServer) awaitHandshake(t *testing.T) {
-	t.Helper()
-	select {
-	case err := <-s.handshake:
-		if err != nil {
-			t.Fatalf("server-side TLS handshake failed, client did not speak TLS: %v", err)
-		}
-	case <-time.After(h1TestTimeout):
-		t.Fatal("server-side TLS handshake did not start, client did not speak TLS")
 	}
 }
 
-func (s *h1TLSServer) awaitRequest(t *testing.T) string {
-	t.Helper()
-	select {
-	case request := <-s.request:
-		return request
-	case <-time.After(h1TestTimeout):
-		t.Fatal("server did not receive an HTTP request")
-		return ""
-	}
-}
-
-// TestHTTP1TransportDialsTLSWithALPN ensures the http.Transport of the
-// HTTP/1.1 path performs the TLS handshake on DialTLSContext (used for the
-// download GET and for every upload POST).
-func TestHTTP1TransportDialsTLSWithALPN(t *testing.T) {
-	serverConfig, clientTLS := h1TestTLSFixture(t)
-	server := startH1TLSServer(t, serverConfig)
-
-	factory := buildTransportFactory(h1TestDialer{}, clientTLS, 0, "1.1")
-	transport, isTransport := factory().(*http.Transport)
-	if !isTransport {
-		t.Fatalf("HTTP/1.1 factory returned %T, want *http.Transport", factory())
-	}
-	if transport.DialTLSContext == nil {
-		t.Fatal("DialTLSContext is nil")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), h1TestTimeout)
-	defer cancel()
-
-	conn, err := transport.DialTLSContext(ctx, "tcp", server.addr)
-	if err != nil {
-		t.Fatalf("DialTLSContext: %v", err)
-	}
-	defer conn.Close()
-
-	// The handshake happens inside DialTLSContext, so the request can be
-	// written right away; the server answers only over TLS.
-	if _, err = conn.Write([]byte("GET /xhttp?x_padding=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", response.StatusCode)
-	}
-	server.awaitHandshake(t)
-	if got, want := server.awaitRequest(t), "GET /xhttp?x_padding=1"; got != want {
-		t.Fatalf("server saw %q, want %q", got, want)
-	}
-}
-
-// TestHTTP1ConnPoolDialsTLSWithALPN covers the raw-socket upload pool, which
-// writes upload POSTs itself instead of going through http.Transport.
-func TestHTTP1ConnPoolDialsTLSWithALPN(t *testing.T) {
-	serverConfig, clientTLS := h1TestTLSFixture(t)
-	server := startH1TLSServer(t, serverConfig)
-
-	serverAddr := M.ParseSocksaddr(server.addr)
-	if !serverAddr.IsValid() {
-		t.Fatalf("invalid server address %q", server.addr)
-	}
-	transportSet := newTransportSet(h1TestDialer{}, serverAddr, clientTLS, false, "1.1", 0, nil,
-		url.URL{Scheme: "https", Host: server.addr, Path: "/xhttp"}, "example.com")
-	if transportSet.h1Pool == nil {
-		t.Fatal("HTTP/1.1 transport set has no h1Pool")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), h1TestTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com/xhttp?x_padding=1",
-		strings.NewReader("payload"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = transportSet.h1Pool.sendH1Request(ctx, req); err != nil {
-		t.Fatalf("sendH1Request: %v", err)
-	}
-	server.awaitHandshake(t)
-	if got, want := server.awaitRequest(t), "POST /xhttp?x_padding=1"; got != want {
-		t.Fatalf("server saw %q, want %q", got, want)
-	}
-}
-
-// TestHTTP1TransportKeepsPlaintextDial pins that an endpoint without TLS still
-// dials plaintext: the fix must not start a handshake on a cleartext listener.
-func TestHTTP1TransportKeepsPlaintextDial(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-
-	received := make(chan string, 1)
-	go func() {
-		rawConn, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			received <- "accept error: " + acceptErr.Error()
-			return
-		}
-		defer rawConn.Close()
-		_ = rawConn.SetDeadline(time.Now().Add(h1TestTimeout))
-		line, readErr := bufio.NewReader(rawConn).ReadString('\n')
-		if readErr != nil {
-			received <- "read error: " + readErr.Error()
-			return
-		}
-		received <- strings.TrimSpace(line)
-		io.WriteString(rawConn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-	}()
-
-	factory := buildTransportFactory(h1TestDialer{}, nil, 0, "1.1")
-	transport, isTransport := factory().(*http.Transport)
-	if !isTransport {
-		t.Fatalf("HTTP/1.1 factory returned %T, want *http.Transport", factory())
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), h1TestTimeout)
-	defer cancel()
-
-	conn, err := transport.DialContext(ctx, "tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatalf("DialContext: %v", err)
-	}
-	defer conn.Close()
-
-	if _, err = conn.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	select {
-	case got := <-received:
-		if want := "GET / HTTP/1.1"; got != want {
-			t.Fatalf("plaintext server saw %q, want %q", got, want)
-		}
-	case <-time.After(h1TestTimeout):
-		t.Fatal("plaintext server received nothing")
+func TestHTTP1TLSHandshakeTimeout(t *testing.T) {
+	for _, upload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upload=%v", upload), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			closed := make(chan struct{})
+			go func() {
+				defer close(closed)
+				conn, err := listener.Accept()
+				if err == nil {
+					defer conn.Close()
+					_, _ = io.Copy(io.Discard, conn) // Never send a ServerHello.
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			dialer := &h1TrackingDialer{}
+			defer dialer.close()
+			config := &h1TLSConfig{config: &stdtls.Config{ServerName: "example.com", NextProtos: []string{"http/1.1"}}, timeout: 50 * time.Millisecond}
+			client, err := NewClient(ctx, dialer, M.SocksaddrFromNet(listener.Addr()), Options{Mode: ModePacketUp}, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			done := make(chan error, 1)
+			go func() { done <- h1Request(ctx, client, upload) }()
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				dialer.close()
+				t.Fatal("TLS handshake timeout was not respected")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				t.Fatalf("TLS handshake timeout was not respected: %v (outer context: %v)", err, ctx.Err())
+			}
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				t.Fatal("timed-out handshake connection remained open")
+			}
+			conns := dialer.snapshot()
+			if len(conns) != 1 || !conns[0].closed.Load() {
+				t.Fatal("timed-out handshake connection was not closed")
+			}
+		})
 	}
 }

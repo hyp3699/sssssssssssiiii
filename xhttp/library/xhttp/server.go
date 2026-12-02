@@ -93,6 +93,14 @@ func (s *httpSession) decideStreamUp(body io.ReadCloser) bool {
 		close(s.uplinkDecided)
 		done = true
 	})
+	if done {
+		select {
+		case <-s.closed:
+			_ = body.Close()
+			return false
+		default:
+		}
+	}
 	return done
 }
 
@@ -158,7 +166,8 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 		s.quicConfig = &quic.Config{
 			DisablePathMTUDiscovery: true, // safe default for non-Linux/Windows
 		}
-		s.h3Server = &http3.Server{Handler: s}
+		// Zero keeps HTTP/3's existing default rather than applying the TCP default.
+		s.h3Server = &http3.Server{Handler: s, MaxHeaderBytes: int(options.ServerMaxHeaderBytes)}
 	}
 	return s, nil
 }
@@ -246,14 +255,16 @@ func (s *Server) upsertSession(sessionID string) *httpSession {
 	go func() {
 		select {
 		case <-time.After(30 * time.Second):
-			s.sessionsMu.Lock()
-			if s.sessions[sessionID] == sess {
-				delete(s.sessions, sessionID)
-			}
-			s.sessionsMu.Unlock()
-			_ = sess.Close()
 		case <-sess.connected:
+			return
+		case <-sess.closed:
 		}
+		s.sessionsMu.Lock()
+		if s.sessions[sessionID] == sess {
+			delete(s.sessions, sessionID)
+		}
+		s.sessionsMu.Unlock()
+		_ = sess.Close()
 	}()
 	return sess
 }
@@ -283,8 +294,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.writeCORSHeaders(w, r)
 	w.Header().Set("Cache-Control", "no-store")
 	for k, vs := range s.headers {
+		w.Header().Del(k)
 		for _, v := range vs {
-			w.Header().Set(k, v)
+			w.Header().Add(k, v)
 		}
 	}
 	s.codec.applyPaddingToResponseHeader(w)
@@ -301,10 +313,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	obfsPaddingAccepted := s.codec.xpadObfs && paddingValue != ""
+	if s.opts.GRPCFraming && r.Method != http.MethodGet {
+		if r.Method != http.MethodPost || r.ProtoMajor < 2 || r.URL.Path != grpcPath(s.codec.basePath) {
+			s.invalid(w, r, http.StatusNotFound, E.New("invalid gRPC method or path"))
+			return
+		}
+		if !isGRPCContentType(r.Header.Get("Content-Type")) {
+			s.invalid(w, r, http.StatusUnsupportedMediaType, E.New("gRPC content type required"))
+			return
+		}
+		if encoding := r.Header.Get("Grpc-Encoding"); encoding != "" && encoding != "identity" {
+			s.invalid(w, r, http.StatusUnsupportedMediaType, E.New("unsupported gRPC encoding"))
+			return
+		}
+		sessionID := r.Header.Get(grpcSessionHeader)
+		if sessionID == "" && s.modeAllows(ModeStreamOne) {
+			s.handleStreamOne(w, r)
+		} else if sessionID != "" && s.modeAllows(ModeStreamUp) {
+			s.handleStreamUpPost(w, r, sessionID, obfsPaddingAccepted)
+		} else {
+			s.invalid(w, r, http.StatusBadRequest, E.New("gRPC stream mode not allowed"))
+		}
+		return
+	}
 
 	sessionID, seqStr, ok := s.codec.extractMetaFromRequest(r)
 	if !ok {
 		s.invalid(w, r, http.StatusNotFound, E.New("path doesn't match base"))
+		return
+	}
+	if s.opts.GRPCFraming && (sessionID == "" || seqStr != "") {
+		s.invalid(w, r, http.StatusBadRequest, E.New("gRPC stream-up download requires a session ID without sequence"))
 		return
 	}
 
@@ -315,8 +354,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isUplink := r.Method != http.MethodGet || seqStr != ""
-	if isUplink && sessionID == "" {
-		s.invalid(w, r, http.StatusBadRequest, E.New("upload without sessionId"))
+	if sessionID == "" {
+		s.invalid(w, r, http.StatusBadRequest, E.New("missing sessionId"))
 		return
 	}
 
@@ -415,7 +454,7 @@ func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, sess
 				s.invalid(w, r, http.StatusBadRequest, E.Cause(err, "read body"))
 				return
 			}
-		} else if s.codec.uplinkDataPlacement == PlacementBody || s.codec.uplinkDataPlacement == "" {
+		} else {
 			var buf bytes.Buffer
 			lim := io.LimitReader(r.Body, int64(max)+1)
 			if _, err := io.Copy(&buf, lim); err != nil {
@@ -430,7 +469,11 @@ func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, sess
 		}
 	}
 
-	payload := s.codec.decodeUplinkPayload(r, bodyPayload)
+	payload, err := s.codec.decodeUplinkPayload(r, bodyPayload)
+	if err != nil {
+		s.invalid(w, r, http.StatusBadRequest, err)
+		return
+	}
 	if len(payload) > max {
 		s.invalid(w, r, http.StatusRequestEntityTooLarge, E.New("upload too large"))
 		return
@@ -453,9 +496,23 @@ func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, sess
 
 func (s *Server) handleStreamUpPost(w http.ResponseWriter, r *http.Request, sessionID string, obfsPaddingAccepted bool) {
 	sess := s.upsertSession(sessionID)
-	if !sess.decideStreamUp(r.Body) {
+	body := r.Body
+	var framedReader *grpcReader
+	if s.opts.GRPCFraming {
+		framedReader = newGRPCReader(body)
+		body = framedReader
+	}
+	if !sess.decideStreamUp(body) {
 		s.invalid(w, r, http.StatusConflict, E.New("uplink already attached"))
 		return
+	}
+	defer sess.Close()
+	if framedReader != nil {
+		startGRPCResponse(w)
+		defer func() {
+			_ = sess.Close()
+			framedReader.finish(w)
+		}()
 	}
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
@@ -467,33 +524,34 @@ func (s *Server) handleStreamUpPost(w http.ResponseWriter, r *http.Request, sess
 	// Matches Xray: heartbeat fires when Referer is present (legacy compat
 	// marker) or when obfs padding was accepted.
 	hasLegacyReferer := r.Header.Get("Referer") != ""
+	var heartbeat <-chan time.Time
+	var timer *time.Timer
 	if (hasLegacyReferer || obfsPaddingAccepted) && s.streamUpServerSecs.To > 0 {
-		done := make(chan struct{})
-		go func() {
-			tk := time.NewTimer(time.Duration(rangeRand(s.streamUpServerSecs)) * time.Second)
-			defer tk.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-tk.C:
-					if _, err := w.Write(bytes.Repeat([]byte{'X'}, int(rangeRand(s.codec.xpadRange)))); err != nil {
-						return
-					}
-					if fl, ok := w.(http.Flusher); ok {
-						fl.Flush()
-					}
-					tk.Reset(time.Duration(rangeRand(s.streamUpServerSecs)) * time.Second)
-				}
-			}
-		}()
-		<-r.Context().Done()
-		close(done)
-		return
+		timer = time.NewTimer(time.Duration(rangeRand(s.streamUpServerSecs)) * time.Second)
+		defer timer.Stop()
+		heartbeat = timer.C
 	}
-
-	// Wait until the session's GET ends (or POST itself errors).
-	<-r.Context().Done()
+	flusher, _ := w.(http.Flusher)
+	var writer io.WriteCloser = &flushWriter{w: w, flusher: flusher}
+	if s.opts.GRPCFraming {
+		writer = newGRPCWriter(writer)
+	}
+	defer writer.Close()
+	// Write heartbeats in the handler itself so no goroutine can write after
+	// trailers/END_STREAM. The upload also ends when its download session ends.
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sess.closed:
+			return
+		case <-heartbeat:
+			if _, err := writer.Write(bytes.Repeat([]byte{'X'}, int(rangeRand(s.codec.xpadRange)))); err != nil {
+				return
+			}
+			timer.Reset(time.Duration(rangeRand(s.streamUpServerSecs)) * time.Second)
+		}
+	}
 }
 
 // handleStreamOne handles the stream-one mode: a single bidirectional HTTP
@@ -502,7 +560,13 @@ func (s *Server) handleStreamUpPost(w http.ResponseWriter, r *http.Request, sess
 func (s *Server) handleStreamOne(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.opts.NoSSEHeader {
+	reader := r.Body
+	if s.opts.GRPCFraming {
+		framedReader := newGRPCReader(reader)
+		reader = framedReader
+		startGRPCResponse(w)
+		defer framedReader.finish(w)
+	} else if !s.opts.NoSSEHeader {
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
 	w.WriteHeader(http.StatusOK)
@@ -511,51 +575,52 @@ func (s *Server) handleStreamOne(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	writer := &flushWriter{w: w, flusher: flusher}
-	// finished is closed when the upper layer closes the connection (via
-	// splitConn.Close -> onClose) or when this handler unwinds below,
-	// whichever happens first. Previously onClose was a no-op and finished
-	// was only closed after the select, so with an asynchronous handler
-	// ServeHTTP hung until the request context was cancelled even though
-	// the connection was already done — the same leak handleDownloadGet
-	// avoids by closing its done channel from onClose.
-	finished := make(chan struct{})
-	var finishedOnce sync.Once
-	signalFinished := func() { finishedOnce.Do(func() { close(finished) }) }
+	var writer io.WriteCloser = &flushWriter{w: w, flusher: flusher}
+	if s.opts.GRPCFraming {
+		writer = newGRPCWriter(writer)
+	}
+	done := make(chan struct{})
 	conn := &splitConn{
-		reader:  r.Body,
+		reader:  reader,
 		writer:  writer,
 		local:   nil,
 		remote:  parseRemote(r),
-		onClose: func() error { signalFinished(); return nil },
+		onClose: func() error { close(done); return nil },
 	}
 
 	ctx := r.Context()
+	finished := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = r.Body.Close()
+			// Close both halves before the HTTP/2 handler returns. Closing only
+			// the request body leaves an upper-layer writer able to race with
+			// net/http's implicit END_STREAM on the response.
+			_ = conn.Close()
 		case <-finished:
 		}
 	}()
 
 	source := sHttp.SourceAddress(r)
-	s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, nil)
+	s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, func(error) { _ = conn.Close() })
 
 	select {
 	case <-ctx.Done():
-	case <-finished:
+	case <-done:
 	}
-	signalFinished()
+	// Join any concurrent close before publishing trailers / END_STREAM.
+	_ = conn.Close()
+	close(finished)
 }
 
 func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessionID string) {
-	var sess *httpSession
-	if sessionID != "" {
-		sess = s.upsertSession(sessionID)
-		sess.markConnected()
-		defer s.deleteSession(sessionID)
+	if sessionID == "" {
+		s.invalid(w, r, http.StatusBadRequest, E.New("download without sessionId"))
+		return
 	}
+	sess := s.upsertSession(sessionID)
+	sess.markConnected()
+	defer s.deleteSession(sessionID)
 
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Cache-Control", "no-store")
@@ -570,10 +635,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 
 	// Build the reader side of the splitConn: either the reorder queue or the
 	// stream-up POST body (if/when it arrives).
-	var reader io.ReadCloser = io.NopCloser(io.Reader(nil))
-	if sess != nil {
-		reader = newLazyStreamReader(sess)
-	}
+	reader := newLazyStreamReader(sess)
 
 	writer := &flushWriter{w: w, flusher: flusher}
 	done := make(chan struct{})
@@ -599,9 +661,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 	go func() {
 		select {
 		case <-ctx.Done():
-			if sess != nil {
-				_ = sess.Close()
-			}
+			_ = sess.Close()
 		case <-finished:
 		}
 	}()
@@ -620,9 +680,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 	// in-flight Write/Flush and rejecting writes from an async upper layer.
 	_ = conn.Close()
 	close(finished)
-	if sess != nil {
-		_ = sess.Close()
-	}
+	_ = sess.Close()
 }
 
 func (s *Server) invalid(w http.ResponseWriter, r *http.Request, code int, err error) {

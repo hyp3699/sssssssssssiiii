@@ -6,11 +6,11 @@ Scope of this port (intentional subset of the upstream):
 
 | Mode | Status | HTTP version |
 |---|---|---|
-| `packet-up` | implemented | H1.1 (plaintext, raw-socket pool), H2, and H3 |
+| `packet-up` | implemented | H1.1 (plaintext or TLS, raw-socket pool), H2, and H3 |
 | `stream-up` | implemented | H2 and H3 (TLS) |
 | `stream-one` | implemented | H2 and H3 (TLS) (REALITY-style single bidirectional stream) |
 | `stream-down` | implemented | H1.1 / H2 / H3 (separate download path/host) |
-| `auto` | implemented | defaults to packet-up, or stream-one if REALITY; H2/H3 with TLS |
+| `auto` | implemented | defaults to packet-up, or stream-one if REALITY; H1.1/H2/H3 with TLS |
 | HTTP/3 | implemented | QUIC transport (client + server), standard TLS only |
 
 HTTP/3 is selected by putting `h3` first in the TLS ALPN list, and requires a
@@ -20,6 +20,12 @@ caller-supplied ClientHello, so uTLS cannot shape a QUIC handshake — and
 REALITY, which is built on uTLS, only speaks HTTP/1.1 or HTTP/2. Asking for
 `h3` together with either is rejected at client construction rather than
 silently falling back to HTTP/2 over TCP.
+
+For HTTP/1.1 over TLS, select `http/1.1` in ALPN. Both the download GET and
+pooled upload POSTs complete the configured TLS handshake before sending HTTP
+data, including on non-default ports. Certificate verification, SNI and
+handshake cancellation use the supplied TLS configuration. Without TLS,
+HTTP/1.1 remains plaintext.
 
 Why stream-up isn't supported on plaintext H1.1: Go's `net/http` client
 buffers chunked request bodies internally, breaking the "never-FIN POST"
@@ -47,6 +53,56 @@ stock Xray server (`xhttp` transport, default config) and vice versa.
 Local tuning defaults (POST sizing / pacing) also match Xray's — see
 [Defaults](#defaults).
 
+### gRPC framing for streaming proxies
+
+Stock XHTTP sends raw bytes even when the upload advertises
+`Content-Type: application/grpc`. This works with some HTTP streaming proxies,
+but is not a gRPC message stream. A proxy that decodes gRPC messages cannot
+forward that body as an RPC. The default raw format remains compatible with
+stock Xray.
+
+For a proxy that requires gRPC, enable `grpc_framing` on **both sing-xhttp
+endpoints** and select `stream-up` or `stream-one`:
+
+```json
+{
+  "mode": "stream-up",
+  "path": "/xhttp",
+  "grpc_framing": true
+}
+```
+
+This is a sing-xhttp extension and cannot communicate with an unmodified Xray
+streaming endpoint. Embedding applications must expose `Options.GRPCFraming`
+before the JSON option is available in their own configuration.
+
+- Each streaming POST targets `/xhttp/Tun` (in general, `/<service>/Tun`) and
+  sends `Content-Type: application/grpc` and `TE: trailers`. `path` names one
+  service, such as `/example.Tunnel`; the empty path uses `/xhttp/Tun`.
+- Bodies use the five-byte gRPC header and a protobuf message with
+  `bytes data = 1`, matching gRPC-lite's schema. Writes are split into at most
+  64 KiB of payload per message; received messages are limited to 4 MiB.
+  Compression is unsupported. Stream-one responses and stream-up reverse
+  heartbeats use the same encoding, with `grpc-status` response trailers.
+- In `stream-up`, the POST carries its session ID in `X-Xhttp-Session`.
+  The download remains an ordinary XHTTP GET using the configured session
+  placement. Route that GET through an HTTP streaming proxy and the POST
+  through the gRPC proxy. A route that accepts only gRPC cannot serve the GET.
+- In `stream-one`, upload and download share one bidirectional RPC. The client
+  allows the first write before receiving response headers, including when
+  the intermediary waits for the first message before forwarding headers.
+- Both peers must use matching framing settings. `no_grpc_header`, non-POST
+  uplinks, header/cookie payload placement, query padding and query strings
+  in the RPC path are incompatible with this option. A server may use
+  `mode: "auto"` to accept both framed streaming modes; a client must resolve
+  to a streaming mode.
+
+Tests cover a grpc-go proxy that decodes and re-encodes every message, a
+standard grpc-go client, HTTP/3 loopback, empty/malformed messages, cancellation
+and trailers. For gRPC middleware, use HTTP/2 on each RPC hop. The same framing
+works between sing-xhttp peers over HTTP/3, but middleware HTTP/3 support,
+request timeouts and buffering limits depend on the deployment.
+
 ## Dependencies
 
 The library has **no sing-box dependency**. Direct imports:
@@ -55,6 +111,9 @@ The library has **no sing-box dependency**. Direct imports:
 - `github.com/sagernet/quic-go` — http2 / h2c / hpack and QUIC (HTTP/3)
 - `golang.org/x/net` — http2 / h2c / hpack
 - `github.com/gofrs/uuid/v5` — session id
+- `google.golang.org/protobuf` — protobuf wire parsing for optional gRPC framing
+- `google.golang.org/grpc` — interoperability tests only; the transport does not
+  use the gRPC runtime
 
 The `ServerTransport` / `ClientTransport` / `ServerHandler` interfaces in
 `xhttp/adapter.go` are structurally identical to sing-box's
@@ -80,7 +139,14 @@ library, your sing-box fork should:
    option struct.
 
 A worked example lives in the author's sing-box fork at
-`transport/v2ray/xhttp.go`. The bridge is roughly 80 lines.
+`transport/v2rayxhttp/bridge.go`.
+
+REALITY TLS configurations must implement the optional `IsReality() bool`
+capability (and return true). Wrappers such as kTLS must forward it. A failure
+to export `STDConfig()` is not a REALITY signal: ordinary uTLS also rejects
+that operation. Without the marker, `auto` selects `packet-up`; marked REALITY
+selects `stream-one`, or `stream-up` with separate download settings. Ordinary
+uTLS honors HTTP/1.1 or HTTP/2 ALPN and remains unsupported over HTTP/3.
 
 Because the `xhttp.ServerTransport` / `xhttp.ClientTransport` /
 `xhttp.ServerHandler` interfaces are structurally identical to
@@ -154,7 +220,7 @@ chunks in headers / cookies, matching Xray's `uplinkDataPlacement`:
 }
 ```
 
-### stream-down (separate download path)
+### Independent download settings
 
 ```jsonc
 "transport": {
@@ -163,10 +229,30 @@ chunks in headers / cookies, matching Xray's `uplinkDataPlacement`:
   "path": "/xhttp",
   "download_settings": {
     "host": "download.example.com",
-    "path": "/dl"
+    "path": "/dl",
+    "headers": {},
+    "session_placement": "header",
+    "session_key": "X-Download-Session",
+    "xmux": { "h_keep_alive_period": -1 }
   }
 }
 ```
+
+`Options.DownloadSettings` (`download_settings` in the library; `download` in
+the sing-box fork) applies to the GET in packet-up, stream-up, or stream-down.
+It can override the GET's Host, path/query, headers, padding, session placement
+and XMUX. The GET carries the same session ID generated for the upload, even
+when its placement differs. Omitted values inherit, while an empty headers or
+XMUX object replaces the inherited one.
+
+Use `NewClientWithDownload` to set a separate dialer, destination and TLS
+configuration. The HTTP Host never replaces the dial address or port. An
+independent endpoint or an explicit download XMUX block gets its own pool.
+Otherwise the GET shares the upload pool. Stream-one has no separate GET.
+
+`Client.Close` releases pooled HTTP/1 uploads, including in-flight I/O, and is
+terminal. `Client.Reset` discards pooled connections for a network change and
+keeps the client available for new sessions.
 
 Note that the `tokenish` method generates base62 strings whose HPACK
 Huffman-encoded byte length targets `x_padding_bytes` (i.e. the *wire*
@@ -359,11 +445,11 @@ non-path placement and key, unknown padding method, and malformed ranges
 (negative bounds or `To < From`). Empty fields are treated as "use default"
 and accepted.
 
-## TODO
+## Integration coverage
 
-- [ ] REALITY integration tests — the library detects REALITY via `Config()`
-      error and auto-resolves to `stream-one`, but needs end-to-end testing
-      with sing-box's REALITY implementation
-- [ ] Fully separate download transport (different TLS/dialer for stream-down)
-      — currently only path/host can differ; the dialer/TLS is shared. A
-      `NewClientWithDownload` constructor could add this if needed
+Independent loopback HTTP/1, HTTP/2 and HTTP/3 routes check separate upload and
+download paths, queries, authorities and dial destinations. Additional regression
+tests cover cancellation before response headers, HTTP/1 pool shutdown/reset,
+XMUX upload rotation, all predefined session ID character tables, missing session
+IDs, unknown-length uploads and invalid header/cookie encodings. The sing-box
+consumer tests exercise its real uTLS and authenticated REALITY configurations.

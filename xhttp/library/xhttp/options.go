@@ -64,6 +64,12 @@ type Options struct {
 	NoGRPCHeader bool `json:"no_grpc_header,omitempty"` // disable Content-Type: application/grpc on stream-up POST
 	NoSSEHeader  bool `json:"no_sse_header,omitempty"`  // disable Content-Type: text/event-stream on download GET
 
+	// GRPCFraming uses gRPC messages containing protobuf bytes field 1 for
+	// stream-up uploads and both directions of stream-one. Both peers must
+	// enable it; stock Xray uses unframed bodies. The RPC is <path>/Tun, with
+	// stream-up's session ID in X-Xhttp-Session. Its download GET is unchanged.
+	GRPCFraming bool `json:"grpc_framing,omitempty"`
+
 	XPaddingBytes        *Range `json:"x_padding_bytes,omitempty"`          // default {100,1000}
 	ScMaxEachPostBytes   *Range `json:"sc_max_each_post_bytes,omitempty"`   // default {1_000_000,1_000_000}
 	ScMaxBufferedPosts   int32  `json:"sc_max_buffered_posts,omitempty"`    // default 30
@@ -102,13 +108,11 @@ type Options struct {
 	SessionIDLength *Range `json:"session_id_length,omitempty"`
 
 	// ServerMaxHeaderBytes limits the size of HTTP request headers accepted
-	// by the server. Default 8192 (http.DefaultMaxHeaderBytes).
+	// by the server. Default 8192 for TCP and http.DefaultMaxHeaderBytes for H3.
 	ServerMaxHeaderBytes int32 `json:"server_max_header_bytes,omitempty"`
 
-	// DownloadSettings configures a separate download transport for stream-down
-	// mode. When set, the client's GET (download) goes to a different path/host
-	// than the POST (upload). The dialer and TLS are shared with the main
-	// transport; for a completely separate transport (different TLS/dialer),
+	// DownloadSettings overrides the separate GET used by packet-up, stream-up
+	// and stream-down. For a different dialer, destination or TLS configuration,
 	// use NewClientWithDownload.
 	DownloadSettings *DownloadConfig `json:"download_settings,omitempty"`
 
@@ -130,10 +134,70 @@ type XmuxConfig struct {
 	HKeepAlivePeriod int32  `json:"h_keep_alive_period,omitempty"` // H2 PING interval in seconds; 0 = 30s default; -1 = disable
 }
 
-// DownloadConfig configures a separate download transport for stream-down mode.
+// DownloadConfig overrides the download GET. Omitted fields inherit the
+// upload request settings (a separate endpoint still derives its own Host
+// when Host is empty). An empty Headers or Xmux object replaces the inherited
+// object. A non-nil range or scalar replaces the inherited value, including
+// zero, false and empty strings. Only the upload generates a session ID.
 type DownloadConfig struct {
-	Host string `json:"host,omitempty"`
-	Path string `json:"path,omitempty"`
+	Host    string               `json:"host,omitempty"`
+	Path    string               `json:"path,omitempty"`
+	Headers badoption.HTTPHeader `json:"headers,omitzero"`
+	Xmux    *XmuxConfig          `json:"xmux,omitempty"`
+
+	XPaddingBytes     *Range  `json:"x_padding_bytes,omitempty"`
+	XPaddingObfsMode  *bool   `json:"x_padding_obfs_mode,omitempty"`
+	XPaddingPlacement *string `json:"x_padding_placement,omitempty"`
+	XPaddingKey       *string `json:"x_padding_key,omitempty"`
+	XPaddingHeader    *string `json:"x_padding_header,omitempty"`
+	XPaddingMethod    *string `json:"x_padding_method,omitempty"`
+	SessionPlacement  *string `json:"session_placement,omitempty"`
+	SessionKey        *string `json:"session_key,omitempty"`
+}
+
+func (d *DownloadConfig) requestOptions(upload Options, path string) Options {
+	// Only copy settings used by the GET. Uplink framing, sequence placement
+	// and session ID generation do not apply to this direction.
+	options := Options{
+		Mode:              upload.Mode,
+		Path:              path,
+		Headers:           upload.Headers,
+		Xmux:              upload.Xmux,
+		XPaddingBytes:     upload.XPaddingBytes,
+		XPaddingObfsMode:  upload.XPaddingObfsMode,
+		XPaddingPlacement: upload.XPaddingPlacement,
+		XPaddingKey:       upload.XPaddingKey,
+		XPaddingHeader:    upload.XPaddingHeader,
+		XPaddingMethod:    upload.XPaddingMethod,
+		SessionPlacement:  upload.SessionPlacement,
+		SessionKey:        upload.SessionKey,
+	}
+	if d == nil {
+		return options
+	}
+	if d.Headers != nil {
+		options.Headers = d.Headers
+	}
+	if d.Xmux != nil {
+		options.Xmux = d.Xmux
+	}
+	if d.XPaddingBytes != nil {
+		options.XPaddingBytes = d.XPaddingBytes
+	}
+	override(&options.XPaddingObfsMode, d.XPaddingObfsMode)
+	override(&options.XPaddingPlacement, d.XPaddingPlacement)
+	override(&options.XPaddingKey, d.XPaddingKey)
+	override(&options.XPaddingHeader, d.XPaddingHeader)
+	override(&options.XPaddingMethod, d.XPaddingMethod)
+	override(&options.SessionPlacement, d.SessionPlacement)
+	override(&options.SessionKey, d.SessionKey)
+	return options
+}
+
+func override[T any](value, replacement *T) {
+	if replacement != nil {
+		*value = *replacement
+	}
 }
 
 func (r *Range) orDefault(from, to int32) Range {

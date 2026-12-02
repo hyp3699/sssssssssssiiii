@@ -1,7 +1,12 @@
 package xhttp
 
 import (
+	"net/http"
+	"strings"
+
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Validate checks an Options for internally inconsistent or unsupported
@@ -16,6 +21,43 @@ func (o Options) Validate() error {
 	case "", ModePacketUp, ModeStreamUp, ModeStreamOne, ModeStreamDown, ModeAuto:
 	default:
 		return E.New("xhttp: unsupported mode: ", o.Mode)
+	}
+	if o.Method != "" && (!httpguts.ValidHeaderFieldName(o.Method) || o.Method == http.MethodOptions || o.Method == http.MethodConnect) {
+		return E.New("xhttp: invalid uplink HTTP method: ", o.Method)
+	}
+	for name, values := range o.Headers {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return E.New("xhttp: invalid header name: ", name)
+		}
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return E.New("xhttp: invalid value for header ", name)
+			}
+		}
+	}
+
+	if o.GRPCFraming {
+		switch o.Mode {
+		case ModeStreamUp, ModeStreamOne, ModeAuto:
+		default:
+			return E.New("xhttp: grpc_framing requires stream-up, stream-one or server auto mode")
+		}
+		if o.NoGRPCHeader {
+			return E.New("xhttp: grpc_framing requires gRPC headers")
+		}
+		if o.Method != "" && o.Method != http.MethodPost {
+			return E.New("xhttp: grpc_framing requires POST")
+		}
+		if o.UplinkDataPlacement != "" && o.UplinkDataPlacement != PlacementBody {
+			return E.New("xhttp: grpc_framing requires body uplink placement")
+		}
+		// Use a stable /Service/Method path that RPC-aware proxies can route.
+		if !validGRPCServicePath(o.Path) {
+			return E.New("xhttp: grpc_framing path must name one gRPC service, for example /xhttp")
+		}
+		if o.XPaddingObfsMode && o.XPaddingPlacement == PlacementQuery {
+			return E.New("xhttp: grpc_framing does not support query padding on the RPC path")
+		}
 	}
 
 	if !validMetaPlacement(o.SessionPlacement) {
@@ -33,7 +75,7 @@ func (o Options) Validate() error {
 	if sessionPlc != PlacementPath && sessionPlc == seqPlc {
 		sk := defaultKey(o.SessionKey, sessionPlc, "X-Session", "x_session")
 		qk := defaultKey(o.SeqKey, seqPlc, "X-Seq", "x_seq")
-		if sk == qk {
+		if sk == qk || sessionPlc == PlacementHeader && strings.EqualFold(sk, qk) {
 			return E.New("xhttp: session and seq share placement ", sessionPlc, " and key ", sk)
 		}
 	}
@@ -63,6 +105,13 @@ func (o Options) Validate() error {
 
 	if err := validRange("session_id_length", o.SessionIDLength); err != nil {
 		return err
+	}
+	table := o.SessionIDTable
+	if predefined, ok := PredefinedTable[table]; ok {
+		table = predefined
+	}
+	if len(table) > 256 {
+		return E.New("xhttp: session_id_table must contain at most 256 bytes")
 	}
 	if o.ServerMaxHeaderBytes < 0 {
 		return E.New("xhttp: server_max_header_bytes must be >= 0")
@@ -103,6 +152,24 @@ func (o Options) Validate() error {
 	}
 
 	return nil
+}
+
+func validGRPCServicePath(path string) bool {
+	if path == "" || path == "/" {
+		return true
+	}
+	service := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/")
+	for _, part := range strings.Split(service, ".") {
+		if part == "" {
+			return false
+		}
+		for i, ch := range part {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch == '_' || i > 0 && ch >= '0' && ch <= '9') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validMetaPlacement reports whether p is a legal placement for session/seq.

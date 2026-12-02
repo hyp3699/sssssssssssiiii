@@ -7,7 +7,8 @@ no longer downloads it from another repository at CI time.
 
 - `library/` — the XHTTP library itself: a full copy of
   [justinwoo280/sing-xhttp](https://github.com/justinwoo280/sing-xhttp)
-  `v0.1.6` (commit `43219ff`), including its tests. Module path stays
+  `v0.1.6` (commit `4d9b1bf`, the upstream HEAD past the `v0.1.6` tag;
+  no newer tag exists yet), including its tests. Module path stays
   `github.com/justinwoo280/sing-xhttp`; the workflows wire it into
   sing-box with a `replace` directive pointing at this directory.
   Local changes on top of upstream are listed in `UPSTREAM.md`.
@@ -39,8 +40,10 @@ library's own test suite in the `Test sing-xhttp library` job
 
 ## Updating the vendored library
 
-Replace `library/` with the new upstream tag's tree (excluding `.git`),
-update `VERSION` and `UPSTREAM.md`, re-check the local fixes listed in
+Replace `library/` with the new upstream tree (a tag, or the HEAD
+commit when no newer tag exists yet — record the commit in
+`UPSTREAM.md`; `VERSION` stays at the latest tag because the workflow
+requires a `vX.Y.Z` value there), re-check the local fixes listed in
 `UPSTREAM.md` still apply, and run:
 
 ```bash

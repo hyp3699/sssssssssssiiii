@@ -21,7 +21,7 @@ type packet struct {
 type uploadQueue struct {
 	mu          sync.Mutex
 	pushed      chan packet
-	done        chan struct{} // closed by Close; never sent on
+	done        chan struct{}
 	heap        uploadHeap
 	nextSeq     uint64
 	closed      bool
@@ -40,23 +40,18 @@ func newUploadQueue(maxBuffered int) *uploadQueue {
 }
 
 func (q *uploadQueue) Push(p packet) error {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return E.New("upload queue closed")
+	}
+	q.mu.Unlock()
 	// Blocking send provides natural back-pressure: when the queue is full,
 	// the server's ServeHTTP POST handler waits, which in turn flow-controls
 	// the H2 stream, which back-pressures the client's Write().
 	//
-	// Selecting on done (instead of closing pushed in Close) is what makes
-	// this race-free: a Push blocked here is released by Close, and no send
-	// can ever land on a closed channel and panic. The previous
-	// implementation checked closed under a mutex, unlocked, and then sent
-	// on pushed — a concurrent Close closed pushed in between, panicking
-	// with "send on closed channel".
-	// Fast path: once Close has returned, Push fails deterministically
-	// instead of racing the send case against the done case in select.
-	select {
-	case <-q.done:
-		return E.New("upload queue closed")
-	default:
-	}
+	// done is separate from pushed: Close must wake blocked producers without
+	// closing a channel that a producer may already be sending to.
 	select {
 	case q.pushed <- p:
 		return nil
@@ -126,9 +121,9 @@ func (q *uploadQueue) Read(b []byte) (int, error) {
 			heap.Push(&q.heap, next)
 		default:
 			// p.seq < nextSeq: stale duplicate, drop it and keep looking
-			// for the next in-order packet. The previous implementation
-			// fell out of the loop here and returned (0, nil), which
-			// violates the io.Reader contract and can spin callers.
+			// for the next in-order packet. Upstream falls out of the loop
+			// here and returns (0, nil), which violates the io.Reader
+			// contract and can spin callers.
 			continue
 		}
 	}
