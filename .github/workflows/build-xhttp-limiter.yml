@@ -462,10 +462,7 @@ jobs:
           test -s release/DEFAULT_BUILD_TAGS
           test -s release/LDFLAGS
 
-          # Drop badlinkname: sing-box v1.14.7 + Go 1.26 fails to link with it
-          # (service/oomkiller/badcleanup.go linknames encoding/json.encoderCache,
-          # removed in Go 1.26); without it the oomkiller JSON-cache cleanup is a no-op.
-          BUILD_TAGS="$(cat release/DEFAULT_BUILD_TAGS | sed 's/,badlinkname//'),with_purego,with_v2ray_api"
+          BUILD_TAGS="$(cat release/DEFAULT_BUILD_TAGS),with_purego,with_v2ray_api"
           OFFICIAL_LDFLAGS="$(cat release/LDFLAGS)"
 
           echo "BUILD_TAGS=${BUILD_TAGS}" >> "${GITHUB_ENV}"
