@@ -35,33 +35,15 @@
 - 与当前工作的直接关联：面板的路径修正若先改了主链接文件、脚本 refresh 后跑，会把节点从用户订阅里丢掉；反过来若脚本 refresh 先跑、面板后修正，面板的 `restoreNodeLinksForMembers` 会补回。两边顺序有竞态，建议面板修正路径后确保订阅重建在脚本 refresh 之前，或脚本 loose 键也排除 `encryption` 和 `path`。
 
 ### P1-2. `install_singbox()` 不固定版本、不校验版本/功能，装错版（官方版/普通版）无法发现
-- 位置：3413–3428 行；校验 3589 行。
-- 原因：取 GitHub API 第一个非预发布、非草稿、以 `-xhttp-limiter` 结尾的 tag，未固定 `v1.14.7-xhttp-limiter`；仓库一旦发新版就自动装未经测试的新版。无 sha256/签名校验；两处 `curl` 均无 `--connect-timeout/--max-time`，网络挂起时无限挂起。装后唯一校验是 3589 行 `sing-box check -C`（只验配置语法）+ `[ -x ... ]`，从不跑 `sing-box version` 核对 tag、不核对 xhttp-limiter/加密特性。
-- 触发：tag 被误标、资产被换成普通版/官方版、下载损坏但恰好能解出可执行文件。
-- 影响：配置校验照样通过，面板 VLESS 加密开关等功能到运行时才失败（官方版不认 `decryption`）。
+把脚本安装的singbox换成 我们仓库的编译版 
 
-### P1-3. 重装正在运行的 sing-box 时不停止/不重载，新二进制不生效
-- 位置：`install_singbox()` 3395–3607 行；主菜单 15727–15731 行；`main_systemd_services()` 3647、3651 行。
-- 原因：`install_singbox()` 全程不 `stop/reload/restart`，直接 `mv -f` 覆盖运行中的二进制；调用方主菜单 systemd 走 `main_systemd_services()`，其 3647 行只 `systemctl start sing-box`（对已运行服务是空操作），3651 行再 `is-active` 检查——检查通过的是旧进程。Alpine 分支则 `rc-service sing-box restart`，两边行为不一致。
-- 触发：已运行状态下重装/修复。
-- 影响：磁盘是新版、内存是旧版，面板以为已升级，加密等新特性实际未生效，直到下次手动重启。
 
 ### P1-4. `add_inbound()` 根本没有 `trojan-ws` 分支，脚本建不出 trojan-ws 节点
-- 位置：7576–8471 行；调用 `add_inbound "trojan-ws"` 落到约 8468 行；添加菜单 7556–7569 行。
-- 原因：函数开头 7598 行还分配了 `trojan_ws_port=$(get_available_port)`，但 case 标签只有 vless-reality/hysteria2/tuic/http-reality/grpc-reality/anytls/socks5/xhttp-reality/vless-xhttp/xhttp-udp-tls/vless-tcp-tls/naiveproxy/vmess-ws/vless-ws，没有 `trojan-ws`；调用落到约 8468 行 `*) red "未知入站类型"`。添加菜单也只有 14 个选项，同样没有 trojan-ws。
-- 影响：trojan-ws 只能来自老 sb.sh 或面板；与此同时 `enable_ws_cdn()`（5702 行）、`enable_ws_argo()`（5899 行）、`qt_refresh_url()`（6050 行）、删除流程（9582 行）都还支持 trojan-ws，说明存量节点存在，但本脚本无法新建。
+- 把代码里的trojan-ws 相关的都删除
 
-### P1-5. `qt_refresh_url()` 没有 `xhttp-udp-tls` 分支，且不校验 UUID/密码/配置
-- 位置：6022–6064 行；入站管理菜单 9163 行；`qt_start()` 6189 行。
-- 原因：case 只有 `vless-ws/vmess-ws/trojan-ws/vless-xhttp`，其余走 `*) red "不支持的入站类型"; return 1`；但入站管理菜单 9163 行明确给 `xhttp-udp-tls` 提供“临时隧道管理”入口；`qt_start()` 调它失败后报“临时隧道启动失败”。6036–6038 行直接 `uuid=$(jq …)`、`password=$(jq …)`、`ws_path=$(jq …)`，无任何非空校验（`ws_path` 为空还会 fallback 成 `/` 继续跑）；随后直接拼链接、删旧链接、追加、`update_sub_file` 更新订阅。对比：`enable_ws_cdn()` 在 5697–5723 行校验了 uuid/password/ws_path/origin_port。
-- 触发：对 `xhttp-udp-tls` 入站开临时隧道；或配置文件丢失/损坏、`users[0]` 无对应字段。
-- 影响：链接永远生成不出来；systemd unit 本身已启动（cloudflared 在跑，`Restart=always`），属于无链接的空跑隧道；配置损坏时会生成 `vless://@<CFIP>:443?…` 这种无 UUID 的坏链接并推进订阅，且由 `ExecStartPost` 自动调用，隧道每次重启都可能重复写一条。
 
 ### P1-6. `add_inbound()` 四个分支从不调 `allow_port()`，开拦截后这些节点端口不放行
-- 位置：`socks5` 8025–8061 行、`vless-xhttp` 8125–8180 行、`vmess-ws` 8347–8405 行、`vless-ws` 8407–8470 行。
-- 原因：`vless-reality`（7674 行）、`hysteria2`（7743 行）、`tuic`（7809 行）等 10 个分支都有 `allow_port`，但上述四个分支全程无 `allow_port` 调用。
-- 触发：仅当防火墙拦截模式开启时（默认策略 accept，拦截只由选项 3 开启）。
-- 影响：拦截模式下这四类新节点的端口留在未放行状态，sing-box 在听、链接字段全对，但流量被墙挡掉。之后若用“修改端口”（6541–6542 行会调 `allow_port`）改一次端口，会顺带修好，容易掩盖此问题。
+- 这几个没有tls的节点默认都不要放行端口  socks5放行端口
 
 ### P1-7. 改端口时把 CDN/argo/QT 链接的 `:443` 也改了（`update_url_file_port()`）
 - 位置：`update_url_file_port()` 5598–5626 行，5621 行。
@@ -69,17 +51,6 @@
 - 触发：入站旧端口恰好是 443（Reality/WS 入站常见）且主链接文件里同时有 CDN/argo/QT 变体行（它们的 host 端口本应永远是 443）。脚本自己分配的端口范围是 10000–65535，所以脚本新建的节点不会触发；只有面板建的或手动改成 443 的入站会触发。
 - 影响：改一次端口，直连链接改对了，CDN/隧道链接的地址端口被一并改坏，CDN/隧道节点断连。
 
-### P1-8. `modify_inbound_port()` 不更新 Cloudflare 回源端口和 Tunnel 路由
-- 位置：6472–6560 行；`set_domain_origin_port()` 仅在 `enable_ws_cdn()`（5784 行）调用；`cf_add_tunnel_route()` 仅在 `enable_ws_argo()`（5867 行）和另一菜单（12765 行）调用。
-- 原因：`set_domain_origin_port()` 仅在 `enable_ws_cdn()` 调用；`cf_add_tunnel_route()` 仅在 `enable_ws_argo()` 和另一菜单调用。
-- 触发：已开 CDN（回源规则由 `set_domain_origin_port` 写死端口）或已开 argo 隧道（路由写死端口+路径）的入站，在菜单里改端口。
-- 影响：直连链接已更新、端口已放行、旧端口已清，但 CDN 回源仍打旧端口、Tunnel 路由仍指旧端口 → CDN/隧道节点超时/拒绝，直连却正常，极易误判为 CDN 或客户端问题。QT 专用入站菜单里已隐藏“改端口”选项，但 argo（非 QT 隧道）入站没有同类保护。
-
-### P1-9. `refresh_user_subscriptions()` 只会“更新已有行、丢弃无匹配行”，永远不把主链接新增的行补进已有用户订阅
-- 位置：5349–5597 行；`enable_ws_cdn()` 尾部 5819 行；`enable_ws_argo()` 尾部 5931 行。
-- 原因：整个函数只遍历各用户旧行，无任何追加未匹配来源行的分支。
-- 触发：入站已有用户之后，再执行“开启 CDN”/“开启隧道”——`enable_ws_cdn()` 尾部、`enable_ws_argo()` 尾部都只调 `update_sub_file`，不调 refresh；且即使之后跑了 refresh，它也只处理用户已有的行，不会把新增的 CDN/argo 行加进去。
-- 影响：新开的 CDN/隧道节点只出现在主链接文件和全局 `sub.txt` 里，所有老用户自己的订阅里永远没有这条节点；只有此后新加的用户（`add_user_menu()` 的 `copy_links` 会全量复制）才能拿到。
 
 ### P1-10. `delete_inbound()` 只清理首用户的流量/限速/v2ray 数据，其他用户残留全留下
 - 位置：9555–9635 行；`manage_single_inbound()` 9094 行附近；`delete_user_traffic_data()` 9513–9530 行；`reset_v2ray_api_user_stats()` 9532 行起。
@@ -203,11 +174,6 @@
 - 触发：主链接文件被删/丢失后改域名或端口。
 - 影响：配置已改并 reload 生效，链接/订阅仍是旧值，操作者得到的却是成功提示。同类问题：`modify_inbound_uuid()` 在链接缺失时至少 `return 1`，但它在返回前也已改了配置并 reload。
 
-### P2-13. `delete_inbound()` 不删 argo Tunnel 路由；QT 链接在 `-qtpending` 里残留；CDN 清理依赖备注且失败静默
-- 位置：9555–9635 行；`cf_remove_cdn_rules` 914 行；`qt_remove()` → `qt_stop()`。
-- 原因：全脚本没有任何删除 Tunnel 路由的函数（`cf_remove_cdn_rules` 只处理 CDN 回源规则+DNS）；`enable_ws_argo()` 建的路由在删入站后永久残留，指向已不存在的本地端口。QT 入站删除时，`qt_remove()` → `qt_stop()` 会把主链接的 QT 行去掉，但 refresh 遇到无来源的 QT 行不是丢弃而是写进各用户的 `<user>-qtpending` 文件暂存；此后若新建任意 QT 入站，`qt_key` 按备注（`临时隧道`/`QuickTunnel-`）匹配，会把旧 QT 行“复活”进订阅。CDN 清理只认备注以 `_cdn` 结尾的行（`get_inbound_cdn_domain`，`grep -E '_cdn$'`），备注被面板改名或手工改过就认不出，直接跳过询问；且 `cf_remove_cdn_rules` 的返回值未被检查，CF API 失败时入站照删、规则照留。
-- 触发：删已开 argo 隧道的入站；删 QT 入站后又新建 QT 入站；删已开 CDN 的入站且备注被改过。
-- 影响：Tunnel 路由永久残留；旧 QT 行可能“复活”进订阅；CDN 规则残留。
 
 ### P2-14. `rotate_sub_token()` 只更新 IP 订阅，域名订阅仍用旧 token，轮换后域名订阅 404
 - 位置：`get_sub_token()` 234–247 行；`rotate_sub_token()` 248–257 行；菜单选项 6 约 5066–5081 行；`add_nginx_conf()` 3737 行起；选项 7 约 5113 行。
@@ -238,45 +204,3 @@
 `enable_ws_cdn()`（5795、5806 行）、`enable_ws_argo()`（5887、5917 行）、`qt_refresh_url()`（6045、6052 行）三处 vless 链接都写死 `encryption=none`，从不读配置里的加密设置。`add_inbound()` 自身建的节点本就没配加密，所以它自己的链接写 `none` 是自洽的；问题只出在面板开过 VLESS 加密的节点上（面板把 decryption 写进配置，脚本生成的 CDN/argo/临时隧道链接仍写 `none`，握手失败）。
 
 ---
-
-## 待确认（有证据但缺最后验证条件）
-
-- **U1 — `enable_ws_cdn()` 的 `xhttp-udp-tls` 链接（5806 行）缺 `alpn=h3`。** 同一入站的直连链接（8226 行）、argo 链接（5917 行）和配置 `tls.alpn: ["h3"]` 都有 `alpn=h3`，只有 CDN 链接没有。不一致是确定的；但 CDN 腿由 Cloudflare 终结 TLS，客户端到 CF 用 h2 也能通，所以该缺失在 CDN 链路上很可能无害；真正待确认的是 CF 回源到只认 h3 的源站时能否协商成功。需一次真实的 CDN + xhttp-udp-tls 握手测试。
-- **U2 — 直连 `vless-ws` TLS 链接（8453 行）缺 `host=`，直连 `vless-xhttp` TLS 链接（8169 行）也缺 `host=`。** `vmess-ws` TLS 直连（8392 行）以及全部四种 CDN/argo/qt 的 vless-ws 链接都有 `host=${domain}`，只有这两条没有，WS Host 头会回落到服务器 IP。sing-box WS 入站是否校验 Host 头未从脚本中证实，需一次直连 TLS 的实测。
-- **U3 — vmess 链接的 base64 处理只认标准带填充格式。** `update_url_file_port()`（约 5610 行）和 `get_inbound_cdn_domain()`（约 6459 行）都用裸 `base64 -d`，不处理 urlsafe（`-_`）、无填充或带 `#fragment` 的形式。脚本自己生成的 vmess 链接是标准带填充、无 fragment，所以对脚本文件没问题；面板写的 vmess 链接是否用 urlsafe/无填充/带备注未知——若是，改端口时会静默跳过该行（原样写回），删 CDN 时会找不到 CDN 域名。需确认面板 vmess 链接的编码格式。
-- **U4 — `naiveproxy` 分支的 H3 链接（8330 行 `naive+quic://…`）。** 配置里无任何 QUIC 相关设置，无法从脚本确认 sing-box naive 入站是否在同一 `listen_port` 上同时提供 QUIC（脚本同时放行了 tcp 和 udp 端口，像是有意为之）。需查 sing-box 文档或实测。
-- **U5 — `install_singbox()` 的 386/armv7/s390x 资产是否存在。** 为这三个架构构造 `sing-box-linux-{386,armv7,s390x}.tar.gz` 下载地址（3400–3410 行）。若 hyp3699/sssssssssssiiii 的 `-xhttp-limiter` 发布只提供 amd64/arm64，则这三个架构永远下载 404（`curl -f` 会失败并报“下载或解压失败”，属可预期失败而非静默错装）。需该仓库某 `-xhttp-limiter` release 的资产列表确认。
-- **U6 — `fanout -version` 的实际输出格式。** `fanout_version()`（13198–13204 行）用 `sed -E 's/.*[[:space:]]//'` 取 `-version` 输出的最后一个空白分隔 token，仅用于显示，未参与任何比较。若实为 `fanout version v1.5.6 (commit …)` 之类多 token 输出，菜单与更新完成提示会显示 commit/hash 而非版本。需在已装面板上跑一次 `$FANOUT_BIN -version` 确认。
-- **U7 — fanout 发布 tar 包的顶层结构。** `fanout_update()`（13888–13896 行）假设解压后 `$tmp/fanout` 即二进制且可执行。若上游改成嵌套目录（如 `fanout-linux-amd64/fanout`），更新将永远报“下载失败”而旧版保留（fail-safe，但功能丧失）。需某次 fanout release 的 tar 包结构确认。
-- **U8 — `add_user_menu()` 的 central 模式不写 `-sub` 文件是 bug 还是约定。** central 模式下（约 7340–7480 行）跳过 `-sub` 文件和 nginx 路由生成。需确认面板调用 `add_user_menu` 时是否传 central 模式、以及面板是否自己生成 per-user 订阅；若面板依赖脚本产 `-sub`，这就是 P1 级缺失。
-- **U9 — 删用户后流量数据是否会被外部流量守护复活。** 本文件内 `delete_user()` 未调 `reset_v2ray_api_user_stats()` 是事实；但 `traffic/state.json` 的写入方是本文件外的流量脚本（`/etc/sing-box/sing-box-name.sh`，本文件只读 state）。需确认该守护是否用 gRPC 轮询 sing-box 内存统计并回写 state.json——若是，被删用户的统计会在守护下次写入时复活，用户名复用即继承旧量。
-- **U10 — `delete_user()` 的 `atomic_write` 把文件改成 0600 是否有影响。** 该 Python（约 9690 行）对每个重写文件 `tmp.chmod(0o600)`，而 `add_user_menu()` 的同类写盘保留了原模式。需确认面板进程和 sing-box 以什么 uid 读这些配置、以及入站配置原来的权限；若面板非 root 读配置，删一次用户后面板即读不到被改过的那批文件。
-- **U11 — `add_user_menu()` 用户名未校验。** bash 与 Python 均无 `^[A-Za-z0-9._-]+$` 检查（`delete_user()` 有，约 9660 行），`force_overwrite=1` 时还会 `shutil.rmtree(user_dir)`。需确认面板在调用前是否已校验用户名；若未校验，含 `/` 或 `..` 的用户名可造成目录穿越删除。交互式调用因自动生成 `test-user-N` 而安全。
-- **U12 — 删入站/改端口时 `purge_port_rules()` 的连带误删。** 按端口号删规则（10210–10225 行），不区分规则归属；443 已豁免。需确认生产上是否存在两个入站/服务共用同一非 443 端口的情况；若无，此条可忽略。
-- **U13 — 卸载保留 fanout 是否有意。** `uninstall_singbox()` 不动面板，`fanout_uninstall()`（14000 行起）最后明确写“sing-box 与 nginx 本身、证书目录都保留”，说明两者卸载是刻意分离的；若用户期望“卸载 sing-box = 整机清理”，则为残留，否则不是 bug。需 huang 确认意图。
-
----
-
-## 核对过、没发现问题的部分
-
-- **随机路径一致**：`vless-ws`、`vmess-ws`、`vless-xhttp`、`xhttp-udp-tls` 建节点时配置与链接用的都是同一变量，无写死路径；全脚本唯一的写死路径是 `xhttp-reality` 的 `/sssisuiu-xhttp`，配置（8104 行）与链接（8115 行）一致。**本次的 `/asasbsbs-vless` 写死问题不在本脚本里**——本脚本的 vless-ws 链接路径是从配置读的（5692/5848/6034 行 `jq .inbounds[0].transport.path`），写死 `/asasbsbs-vless` 的是更老的 sb.sh（其建节点函数里配置写随机路径、链接写死固定路径）。
-- **Reality / hy2 / tuic / anytls / socks / naive / vless-tcp-tls**：pbk/sid/sni/flow/serviceName、密码/UUID、alpn、拥塞控制、`domain` 回落等均与刚写入的配置一致。
-- **CDN/argo/qt**：`ws_path` 均从配置 `.inbounds[0].transport.path` 读取（非写死），端口/SNI/host 与 CF 回源/隧道设置一致；去重按备注匹配。
-- **`show_inbound_url()`**（9441–9494 行）：纯展示，直接 cat 链接文件，不做链接与配置的校对（设计如此，不是 bug）。
-- **`get_inbound_cdn_domain()`**（6441–6471 行）：`_cdn` 后缀匹配与 `sni=` 提取方式与 CDN 链接格式一致，未发现错删/错取（除 U3 的 vmess 编码前提外）。
-- **`modify_inbound_uuid()` / `modify_reality_domain()` 的 `jq … > tmp && mv …` 后判 `$?`**：jq 失败时 mv 不执行，`$?` 即 jq 的非零退出码，能正确进失败分支。
-- **`add_user_menu()` 的 vmess 替换 `base64.b64decode(b64 + "===")`**：本地实测两种样本（含 `==` 尾缀与无尾缀）均正常替换，未复现 padding 故障。
-- **`modify_reality_domain()` 只改 `tls.server_name` + `tls.reality.handshake.server`** 是够的（short_id/pbk 不变）；改端口/改 SNI 后 refresh 的 loose 键已排除 `port` 与 `sni`，这两项能正常自愈。
-- **`edit_inbound()`**（9495–9512 行）是打印“暂未实现”的空壳，但全脚本无任何调用点，属于死代码，不影响现有菜单。
-- **`manage_singbox()`**（12631–12717 行）：菜单项无调用不存在函数、无传错参数；`local singbox_installed=$?`（12633–12634 行）取了 `check_singbox` 退出码后全程未用，菜单不对未安装状态做任何门禁。
-- **抽查**：仅 6 个颜色/`reading` 函数重复定义（23–28 行与 11791–11796 行，后一份覆盖前一份；第二版 `reading` 丢了 `-r` 和 `|| return 1`，属小差异）；全局路径（`work_dir=/etc/sing-box`、`CONF_DIR=/etc/sing-box/conf`、`URL_DIR=/etc/sing-box/url`、`SUB_FILE=/etc/sing-box/sub.txt`）一致；`get_next_inbound_number`、`check_nodes`、`show_inbound_config`、`manage_nodes_menu` 入口处未见明显问题。
-
----
-
-## 建议优先修的前 5 项
-
-1. **P0-1**（改 UUID 导致用户掉线）——改 UUID 后同步更新 `-uuid` 文件。
-2. **P1-1**（refresh loose 键含 encryption/path/frag）——与面板 96635c9 同类，脚本侧仍会丢节点；且与当前面板路径修正工作有直接竞态。
-3. **P0-2**（停服后按菜单 1 全量重装 + Reality 证书轮换）——`check_singbox` 需区分“已装未运行”与“未安装”。
-4. **P1-2 + P1-3**（安装不固定版本、不校验、不重启生效）——固定 `v1.14.7-xhttp-limiter`，装后跑 `sing-box version` 核对，重装时先停服再覆盖、再启动。
-5. **P1-14 + P1-15**（`fanout_update` 无备份/回滚、端口迁移丢端口）——更新前备份二进制，`settings.json` 已存在但无 port 时也写入端口。
