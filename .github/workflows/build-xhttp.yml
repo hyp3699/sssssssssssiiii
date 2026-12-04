@@ -270,6 +270,32 @@ jobs:
           python3 _self/xhttp/apply.py
 
       # ============================================================
+      # Add VLESS encryption
+      # ============================================================
+
+      - name: Apply VLESS encryption
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 _self/vless-encryption/apply.py
+
+          gofmt -w \
+            option/vless.go \
+            protocol/vless/inbound.go \
+            protocol/vless/outbound.go \
+            common/xray \
+            protocol/vless/encryption
+
+          go mod edit -require=lukechampine.com/blake3@$(go list -m -f '{{.Version}}' lukechampine.com/blake3)
+
+          grep -q 'Encryption string' option/vless.go
+          grep -q 'Decryption string' option/vless.go
+          grep -q 'parseClientEncryption' protocol/vless/outbound.go
+          grep -q 'parseServerDecryption' protocol/vless/inbound.go
+          go vet ./protocol/vless/...
+
+      # ============================================================
       # Format
       # ============================================================
 

@@ -1,0 +1,52 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen_port": 1080
+    },
+    {
+      "type": "vless",
+      "tag": "vless-in",
+      "listen": "0.0.0.0",
+      "listen_port": 443,
+      "decryption": "mlkem768x25519plus.native.0s.etwp2cO6F8iysfBkXe6Kj5GohnHq-otEj0BCfU1g_u0NmFYkb_QuFMLytLm6gSQPBCu2TNTQyKteISAkv98x9w",
+      "users": [
+        {
+          "name": "user",
+          "uuid": "9b65b7e1-04c8-4717-8f45-2aa61fd25937"
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "vless",
+      "tag": "vless-out",
+      "server": "example.com",
+      "server_port": 443,
+      "uuid": "9b65b7e1-04c8-4717-8f45-2aa61fd25937",
+      "encryption": "mlkem768x25519plus.native.1rtt.2jcU9NtCFsurZqA7nItroZFYgrvC18oL7LF1csteWIhk_LVCwOQjy4oNuwt29eY1UiWXY8y22vtNu4sWjuBlPPlNLJZ9fZa_L5ofu3tstlHIBIS87tUrYnl7Yzs22sG0lCitanR3BFOh96o814YZImmhxPI_HPmCLrfFq1EocmIWkvY4MdxChNkZrkttcMoKdiSLasRkqWudQ6sArMllGbOC55lmi4GeaAe2hidXBGAB98kP0NgRa5BiquSUtVzE8LXLwiewKLKAMbAhuQdK4DtIrwfClQICkZsSK1ml9sMYbjRkKjjMrXpz2oOaWaJIWdMUSGMFZkHKT8w23FAw4qIGQzA1Vgmaq2kIGhAk7cjBmno6qMK38Ca_a8N312Eq4imdP9AJh_DFYAhTncwdm0g4sJIR95G5IYjJSOG8SDdDFAkapBBSj3twKeMiLCUcO9TDTsuJVJgVmhh5ofdtZSu8ujANAHoZYuaEbXGHxGqaZDYld3qNV4og7OEdvzuFH4BS6tgdyUUrogmBQem2n_qYS8GPLnFd7HpIGUTMfuuFcShntkNtanrGUEZfawiMggWaY2mjTNuDIAsBa_HMfUqkCRK3J7A84WmOONcQiLuD_WaSYxo5T9K-roa6CKsH9IgnnedfdflGJSAYWZLPhQlck-tp0_Gff2RXzotjKgZazvIN4Hx8DFNNOrqdqUt4oqBLrMaTw-oD9Wm3N1xD9HJptIOIYXgf9wgzEKQvUuivEdcXjZxsPiCnp1XB_2hW2EJYGIR7SSulj4GRBLVqr0vB29AqqTtyBep3IlHMPkmL2WVYZ1FY7zrCJMY3aDN25-VD_6YGROwIH2KppIgDKMEQFMUKvTHCTfRq5qQCIvFAetXNn3ett4Gh_yFI7Xq5rEeBPqyEQSBvgeuP9duH6SMepAa6pVinO1Qzi_lWVnQztHJDISOkWhE5D-UJv4V88bito2gkiatMIaZyD9xG2eSqJUmkhjxWKLp0t4eLg3lFNYkdtyIuw8u0jMZLf5ya4HsRqlN18VofuwMrqHotvuMryldd9iOYC1etMLEiGyRaZHaWS3yhcHhH5OqxIxQArGQWr7dkDuEaK7WInbFo5yK3iMpNLcETuPR4Aro5HtR_FhSaDDBp_chFpKfG97NUSGWSpoRYMvVylFzMHHPJcOKfQDWFCjN_UgewBgls0JRLVqNvPJUGHpyYr0Ih3xyQXuoDkYwnqPeWuBxDa8Z0gqJ3bkaJtRqo9ClNWMSfWygOZneFMti8ViN9OaRwUswgxreGVbZYvGB7VRw5u8iOUVBd3XUId2QkrBYpckMoelQI1YyYSDxN_qi4A4VpiAMuacZ3zJFnaCi5nwYVJ2UzRGlIEOo_W-JYAkRb61ZWhmQAyggHVFIZZ-se2gYHTwGkbulbo2EzNXJPIMsYz_s4SFIcqcoEq9jKgHcow7Buqvg77FWriVZPw2ekgOsUKgBVbhpFH5SqS7Jy6Dc1VumUKKsGmXgLmUBt0Uw8RzVSEdw3SSkacOx30OZnZVTOg_kiOR8pVojKUuDdLw-QO5lbInnEXob_uYEdamqlqP19UXs",
+      "packet_encoding": "xudp"
+    },
+    {
+      "type": "vless",
+      "tag": "vless-out-plain",
+      "server": "example.com",
+      "server_port": 443,
+      "uuid": "9b65b7e1-04c8-4717-8f45-2aa61fd25937",
+      "packet_encoding": "xudp"
+    }
+  ],
+  "route": {
+    "final": "direct",
+    "auto_detect_interface": true
+  }
+}
