@@ -72,6 +72,25 @@ New upstream dependencies: `google.golang.org/protobuf` (used by
 6. `xhttp/server.go` — removed a redundant `Cache-Control` set in
    `handlePacketUpPost` (already set for every request in `ServeHTTP`).
    Upstream still has it.
+7. `xhttp/server.go` — **`Server.Close` closes every accepted
+   connection.** `net/http`'s `Server.Close` only closes connections it
+   still owns, but every HTTP/2 connection (TLS ALPN `h2`, served via the
+   `PRI` preface, and h2c prior knowledge) is hijacked by the h2c handler
+   and survived `Close`, still served by the closed server. After a
+   sing-box reload (SIGHUP: old box closed, new box started) a running
+   client kept reusing that connection and got EOF/502 forever until it
+   reconnected. `Serve` now wraps the raw listener in a tracking listener
+   (below TLS; the wrapper keeps `CloseWrite` for REALITY and exposes
+   `Upstream()`), and `Close` closes all tracked connections, tears down
+   every pending session, and closes the QUIC listener it created for
+   HTTP/3 (`http3.Server.Close` does not close a listener it did not
+   create). Upstream untouched.
+8. `test/reload_test.go` — `TestServerCloseDropsClientConnections`
+   (TLS: packet-up / stream-up / stream-one / auto; plaintext:
+   packet-up / auto — the same client must work against a new server on
+   the same address after `Close`) and
+   `TestServerCloseDropsH2CConnections` (h2c prior-knowledge connection
+   is closed by `Close`). Both fail without the fix.
 
 Everything else is byte-identical to upstream HEAD `4d9b1bf`.
 

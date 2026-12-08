@@ -53,6 +53,17 @@ type Server struct {
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*httpSession
+
+	// connsMu guards every connection the server accepted, so Close can tear
+	// them all down. net/http's Server.Close only closes connections it still
+	// owns: HTTP/2 connections (TLS ALPN h2 and h2c prior knowledge) are
+	// hijacked by the h2c handler and would otherwise outlive Close, still
+	// served by this (closed) server — a reloaded sing-box inbound then keeps
+	// failing for every client that reuses such a connection.
+	connsMu      sync.Mutex
+	closed       bool
+	conns        map[*trackedConn]struct{}
+	quicListener io.Closer
 }
 
 type httpSession struct {
@@ -201,6 +212,7 @@ func (s *Server) Serve(listener net.Listener) error {
 		// HTTP/3: use the QUIC listener (ServePacket handles this)
 		return os.ErrInvalid
 	}
+	listener = &trackingListener{Listener: listener, server: s}
 	if s.tlsConfig != nil {
 		if len(s.tlsConfig.NextProtos()) == 0 {
 			s.tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
@@ -228,15 +240,118 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 	if err != nil {
 		return E.Cause(err, "xhttp: QUIC listen")
 	}
+	s.connsMu.Lock()
+	if s.closed {
+		s.connsMu.Unlock()
+		_ = quicListener.Close()
+		return net.ErrClosed
+	}
+	s.quicListener = quicListener
+	s.connsMu.Unlock()
 	return s.h3Server.ServeListener(quicListener)
 }
 
 func (s *Server) Close() error {
+	s.connsMu.Lock()
+	s.closed = true
+	conns := s.conns
+	s.conns = nil
+	quicListener := s.quicListener
+	s.quicListener = nil
+	s.connsMu.Unlock()
+
+	var err error
 	if s.h3Server != nil {
-		return common.Close(common.PtrOrNil(s.h3Server))
+		// http3.Server.Close aborts the QUIC connections it serves but does not
+		// close a listener it did not create.
+		err = s.h3Server.Close()
+		if quicListener != nil {
+			_ = quicListener.Close()
+		}
+	} else {
+		err = s.httpServer.Close()
 	}
-	return common.Close(common.PtrOrNil(s.httpServer))
+	for conn := range conns {
+		_ = conn.Conn.Close()
+	}
+
+	s.sessionsMu.Lock()
+	sessions := s.sessions
+	s.sessions = make(map[string]*httpSession)
+	s.sessionsMu.Unlock()
+	for _, sess := range sessions {
+		_ = sess.Close()
+	}
+	return err
 }
+
+// trackConn registers an accepted connection; it reports false once the
+// server is closed, in which case the caller must close the connection.
+func (s *Server) trackConn(conn *trackedConn) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[*trackedConn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn *trackedConn) {
+	s.connsMu.Lock()
+	delete(s.conns, conn)
+	s.connsMu.Unlock()
+}
+
+// trackingListener registers every accepted raw connection with the server,
+// below TLS, so Close reaches it however net/http or HTTP/2 end up owning it.
+type trackingListener struct {
+	net.Listener
+	server *Server
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tracked := &trackedConn{Conn: conn, server: l.server}
+	if !l.server.trackConn(tracked) {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	return tracked, nil
+}
+
+type trackedConn struct {
+	net.Conn
+	server    *Server
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *trackedConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.server.untrackConn(c)
+		c.closeErr = c.Conn.Close()
+	})
+	return c.closeErr
+}
+
+// CloseWrite keeps half-close available to TLS implementations (REALITY
+// asserts it on the raw connection).
+func (c *trackedConn) CloseWrite() error {
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return os.ErrInvalid
+}
+
+// Upstream exposes the raw connection to sing's unwrapping helpers.
+func (c *trackedConn) Upstream() any { return c.Conn }
 
 func (s *Server) upsertSession(sessionID string) *httpSession {
 	s.sessionsMu.Lock()
