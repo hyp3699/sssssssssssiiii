@@ -854,6 +854,28 @@ jobs:
           ls -lh release/
 
       # ------------------------------------------------------------
+      # Checksums
+      #
+      # fanout's updater verifies the tarball against checksums.txt
+      # ("<sha256>  <name>", sha256sum format) before installing.
+      # ------------------------------------------------------------
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd release
+          sha256sum \
+            sing-box-linux-amd64.tar.gz \
+            sing-box-linux-arm64.tar.gz \
+            > checksums.txt
+
+          cat checksums.txt
+          sha256sum -c checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 2
+
+      # ------------------------------------------------------------
       # Publish
       # ------------------------------------------------------------
 
@@ -895,5 +917,6 @@ jobs:
           files: |
             release/sing-box-linux-amd64.tar.gz
             release/sing-box-linux-arm64.tar.gz
+            release/checksums.txt
 
           fail_on_unmatched_files: true
