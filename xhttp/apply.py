@@ -128,7 +128,7 @@ replace_exact(
     '\t\t}, nil)\n',
 )
 
-# XHTTP option structures. Mirrors sing-xhttp v0.1.6 @ 4d9b1bf (library/xhttp/options.go).
+# XHTTP option structures. Mirrors sing-xhttp v0.1.6 @ c50b496 (library/xhttp/options.go).
 marker = "type V2RayHTTPUpgradeOptions struct {\n"
 
 mirror = dedent(

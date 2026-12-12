@@ -2,7 +2,7 @@
 
 - Repository: https://github.com/justinwoo280/sing-xhttp
 - Version: v0.1.6 (latest tag; no newer tag exists yet)
-- Commit: 4d9b1bf62aa13e754593333bb3200cc9ff832f44 (2026-11-23)
+- Commit: c50b4961b6f046638c3ea56a08e8f407dfb3da83 (2026-12-10)
 - License: see `library/LICENSE` and `library/NOTICE`
 
 Vendored on 2026-11-02 so this repository is self-contained: the build
@@ -41,7 +41,25 @@ Upstream changes in `43219ff..4d9b1bf`:
 New upstream dependencies: `google.golang.org/protobuf` (used by
 `grpc.go`) and `google.golang.org/grpc` (interoperability tests only).
 
-## Local changes vs. upstream HEAD `4d9b1bf`
+## Sync 2026-12-12: HEAD `4d9b1bf` → `c50b496`
+
+One upstream commit past `4d9b1bf`, still no tag newer than v0.1.6,
+so `VERSION` stays `v0.1.6` as before:
+
+- `c50b496` fix(http2): preserve Chromium frame size on Go 1.27 —
+  `newChromeLikeH2Transport` now sets `MaxReadFrameSize: 16384`
+  explicitly. Go 1.27's net/http-backed HTTP/2 transport defaults
+  SETTINGS 0x5 MAX_FRAME_SIZE to 1 MiB when left at zero, while
+  Chromium relies on the RFC default of 16384 (and omits the
+  setting); the chromeH2Conn adapter validates that exact initial
+  value. Dependency bumps only: x/net v0.58.0, x/crypto v0.55.0,
+  x/text v0.41.0 — the same versions sing-box v1.14.9 pins.
+
+The build workflows now compile with Go 1.27.5 (pinned in
+`setup-go` instead of reading a `go.mod`), verified locally against
+sing-box v1.14.9 before this sync.
+
+## Local changes vs. upstream HEAD `c50b496`
 
 1. `xhttp/util.go` — **unbiased `rangeRand`.** The modulo reduction of
    a random uint32 biased results toward small residues and ignored
@@ -92,7 +110,7 @@ New upstream dependencies: `google.golang.org/protobuf` (used by
    `TestServerCloseDropsH2CConnections` (h2c prior-knowledge connection
    is closed by `Close`). Both fail without the fix.
 
-Everything else is byte-identical to upstream HEAD `4d9b1bf`.
+Everything else is byte-identical to upstream HEAD `c50b496`.
 
 ## Local changes withdrawn — now fixed upstream
 
