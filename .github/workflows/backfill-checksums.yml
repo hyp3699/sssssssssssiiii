@@ -1,0 +1,50 @@
+name: Backfill checksums.txt for existing limiter releases
+
+# Manual only. For each tag: download the released tarballs, compute sha256,
+# require them to equal the digest GitHub reports for each asset, then upload
+# checksums.txt ("<sha256>  <name>"). Releases that already have one are skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: Space-separated release tags
+        required: true
+        default: v1.14.9-xhttp-limiter v1.14.8-xhttp-limiter
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAGS: ${{ inputs.tags }}
+    steps:
+      - name: Backfill
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tag in ${TAGS}; do
+            echo "== ${tag}"
+            if gh release view "${tag}" --json assets -q '.assets[].name' | grep -qx checksums.txt; then
+              echo "checksums.txt already present, skipping"
+              continue
+            fi
+            dir="$(mktemp -d)"
+            gh release download "${tag}" -D "${dir}" -p 'sing-box-linux-amd64.tar.gz' -p 'sing-box-linux-arm64.tar.gz'
+            ( cd "${dir}" && sha256sum sing-box-linux-amd64.tar.gz sing-box-linux-arm64.tar.gz > checksums.txt )
+            cat "${dir}/checksums.txt"
+            gh api "repos/${GH_REPO}/releases/tags/${tag}" \
+              -q '.assets[] | select(.name|endswith(".tar.gz")) | "\(.digest|sub("^sha256:";""))  \(.name)"' \
+              | sort -k2 > "${dir}/api.txt"
+            cat "${dir}/api.txt"
+            test "$(wc -l < "${dir}/api.txt")" -eq 2
+            if ! diff <(sort -k2 "${dir}/checksums.txt") "${dir}/api.txt"; then
+              echo "ERROR: sha256 differs from GitHub asset digest for ${tag}"
+              exit 1
+            fi
+            gh release upload "${tag}" "${dir}/checksums.txt"
+            echo "uploaded checksums.txt to ${tag}"
+          done
