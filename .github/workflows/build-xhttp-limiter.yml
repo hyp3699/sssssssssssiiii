@@ -309,6 +309,8 @@ jobs:
             option/vless.go \
             protocol/vless/inbound.go \
             protocol/vless/outbound.go \
+            protocol/vless/vision_encryption.go \
+            protocol/vless/vision_encryption_test.go \
             common/xray \
             protocol/vless/encryption
 
@@ -319,6 +321,10 @@ jobs:
           grep -q 'parseClientEncryption' protocol/vless/outbound.go
           grep -q 'parseServerDecryption' protocol/vless/inbound.go
           go vet ./protocol/vless/...
+          # Vision over VLESS encryption hooks sing-vmess' unexported tlsRegistry
+          grep -q 'var tlsRegistry \[\]func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)' \
+            "$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-vmess)/vless/vision.go"
+          go test -count=1 ./protocol/vless/...
 
       # ============================================================
       # Format
@@ -488,7 +494,7 @@ jobs:
           test -s release/DEFAULT_BUILD_TAGS
           test -s release/LDFLAGS
 
-          BUILD_TAGS="$(cat release/DEFAULT_BUILD_TAGS),with_purego,with_v2ray_api"
+          BUILD_TAGS="$(cat release/DEFAULT_BUILD_TAGS),with_purego,with_v2ray_api,with_vless_vision_encryption"
           OFFICIAL_LDFLAGS="$(cat release/LDFLAGS)"
 
           echo "BUILD_TAGS=${BUILD_TAGS}" >> "${GITHUB_ENV}"
@@ -595,6 +601,8 @@ jobs:
           echo "Checking expected version..."
 
           dist/sing-box version | grep -F "${VERSION}"
+          # fanout 据此判断内核支持 Vision + VLESS 加密
+          dist/sing-box version | grep -F "with_vless_vision_encryption"
 
           echo
           echo "Binary version verification passed."
@@ -910,9 +918,13 @@ jobs:
             - per user (auth_user) and per inbound
             - see bandwidth-limiter/README.md
 
+            VLESS encryption (mlkem768x25519plus, Xray-compatible),
+            incl. XTLS Vision over encryption (TLS / REALITY / raw TCP).
+
             Additional build tags:
             - with_purego
             - with_v2ray_api
+            - with_vless_vision_encryption (marker: Vision + VLESS encryption supported)
 
           files: |
             release/sing-box-linux-amd64.tar.gz

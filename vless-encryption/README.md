@@ -70,9 +70,10 @@ patches the integration points:
 
 ## Changes vs. upstream (deliberately not ported)
 
-- VISION (`vision` field, `common/vision`, `setupVision`,
-  `visionConnWrapper`, `findEncryptionLayer`) — not ported. Encryption
-  works standalone; Vision stays as official sing-box implements it.
+- Upstream's VISION rework (`vision` field, `common/vision`, `setupVision`,
+  `visionConnWrapper`, `findEncryptionLayer`) — not ported. Instead
+  `protocol/vless/vision_encryption.go` makes stock sing-vmess Vision work
+  over the encryption layer the way Xray-core does (see below).
 - `UpdateUsers` method — unrelated, not ported.
 - The `muxOpts` flow-clearing hunk (`options.Flow = ""` when multiplex
   is enabled) — unrelated, not ported.
@@ -85,6 +86,33 @@ patches the integration points:
   bypass the encryption layer (the only `splice` mentions are inside
   `common/ktls`). The inbound therefore keeps the stock
   `h.service.NewConnection(...)` call.
+
+## Vision (`xtls-rprx-vision`) + encryption
+
+Stock sing-vmess Vision only accepts a TLS/uTLS/REALITY connection directly
+under it, so `flow` + `encryption` failed with `vision: not a valid
+supported TLS connection: *encryption.CommonConn`.
+`protocol/vless/vision_encryption.go` registers `*encryption.CommonConn`
+first in sing-vmess' (unexported, reached via `go:linkname`) Vision TLS
+registry, exactly mirroring Xray-core (`target = commonConn` in
+proxy/vless/inbound+outbound, `UnwrapRawConn` stopping at
+`commonConn.Conn`):
+
+- Vision reads the encryption layer's `input`/`rawInput` buffers (they
+  mirror crypto/tls.Conn's fields for this purpose) when it switches to
+  direct mode;
+- the direct copy then uses `CommonConn.Conn`: only the VLESS encryption
+  layer is skipped for inner TLS 1.3 traffic, the outer TLS/REALITY (or the
+  XorConn of `xorpub`/`random`, or the raw TCP connection) stays.
+
+Works for TCP+TLS, REALITY and plain TCP (no TLS) with encryption, all
+modes (native/xorpub/random, 1rtt/0rtt), interoperable with Xray-core
+(tested against Xray 26.11.9 as client and server). Vision without
+encryption is unchanged (still requires TLS/REALITY). Both ends need this
+build: an older binary still rejects Vision + encryption. The workflows add
+the marker build tag `with_vless_vision_encryption` (shown in `sing-box
+version` → `Tags:`) so tools such as fanout can tell the builds apart: the
+version string itself is unchanged.
 
 ## Dependencies
 

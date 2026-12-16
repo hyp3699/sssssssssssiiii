@@ -2,8 +2,10 @@
 """Apply VLESS encryption (ported from shtorm-7/sing-box-extended) to an
 official SagerNet/sing-box source tree.
 
-Only the encryption parts are ported. Deliberately NOT ported from the
-upstream diff: VISION (vision field, common/vision, setupVision), the
+Only the encryption parts are ported, plus protocol/vless/vision_encryption.go
+(Vision over encryption, Xray-core style, on stock sing-vmess). Deliberately
+NOT ported from the upstream diff: upstream's VISION rework (vision field,
+common/vision, setupVision), the
 UpdateUsers method, the muxOpts flow-clearing hunk, and the
 v2ray.NewClientTransport logger-signature change.
 
