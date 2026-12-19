@@ -1,0 +1,173 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// 节点 IP 限制判定：按「节点+用户」分组，与用户级叠加取严。
+func TestNodeIPLimitKicks(t *testing.T) {
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local)
+	conns := []clashConn{
+		// alice 在 vless-1 上 3 个 IP（节点上限 2 → 踢第 3 个）
+		{ID: "a1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base},
+		{ID: "a2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(time.Minute)},
+		{ID: "a3", User: "alice", Node: "vless-1", SourceIP: "3.3.3.3", Start: base.Add(2 * time.Minute)},
+		// alice 在 tuic-1 上同 3 个 IP，tuic-1 没设节点上限 → 不踢
+		{ID: "t1", User: "alice", Node: "tuic-1", SourceIP: "1.1.1.1", Start: base},
+		{ID: "t2", User: "alice", Node: "tuic-1", SourceIP: "2.2.2.2", Start: base},
+		{ID: "t3", User: "alice", Node: "tuic-1", SourceIP: "3.3.3.3", Start: base},
+		// bob 在 vless-1 上 2 个 IP，上限内不踢
+		{ID: "b1", User: "bob", Node: "vless-1", SourceIP: "9.9.9.9", Start: base},
+		{ID: "b2", User: "bob", Node: "vless-1", SourceIP: "8.8.8.8", Start: base.Add(time.Minute)},
+	}
+	kick, _ := ipLimitKicks(conns, nil, map[string]int{"vless-1": 2})
+	if strings.Join(kick, ",") != "a3" {
+		t.Fatalf("节点上限应只踢 a3，实际 %v", kick)
+	}
+	// 叠加用户级上限 1：alice 全节点合计 3 个 IP，第 2、3 个 IP 的连接全踢
+	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 1}, map[string]int{"vless-1": 2})
+	joined := strings.Join(kick, ",")
+	for _, want := range []string{"a2", "a3", "t2", "t3"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("叠加用户级上限应踢 %s，实际 %v", want, kick)
+		}
+	}
+	if strings.Contains(joined, "b") {
+		t.Fatalf("bob 不应被踢: %v", kick)
+	}
+	// 节点上限比用户级严：用户级 3、节点 1 → vless-1 上每用户只留 1 个 IP
+	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 3}, map[string]int{"vless-1": 1})
+	if strings.Join(kick, ",") != "a2,a3,b2" {
+		t.Fatalf("节点上限更严时应踢 a2,a3,b2，实际 %v", kick)
+	}
+}
+
+// parseClashConns 认节点 tag（metadata.type 后半段）。
+func TestParseClashConnsNode(t *testing.T) {
+	blob := []byte(`{"connections":[
+		{"id":"id1","rule":"auth_user=alice => route(limit-users)","start":"2026-12-18T08:44:32Z",
+		 "metadata":{"sourceIP":"203.0.113.7","type":"vless/vless-1"}},
+		{"id":"id2","rule":"inbound=tuic-1 auth_user=alice => route(limit-users)","start":"2026-12-18T08:44:33Z",
+		 "metadata":{"sourceIP":"203.0.113.8","type":"tuic/tuic-1"}}]}`)
+	conns := parseClashConns(blob)
+	if len(conns) != 2 || conns[0].Node != "vless-1" || conns[0].User != "alice" {
+		t.Fatalf("节点/用户解析不对: %+v", conns)
+	}
+	if conns[1].Node != "tuic-1" || conns[1].User != "alice" {
+		t.Fatalf("复合规则解析不对: %+v", conns[1])
+	}
+}
+
+// 受限节点上的全部用户进 limiter 占位名单（认连接用）。
+func TestLimiterDocIncludesNodeLimitedUsers(t *testing.T) {
+	lp := setupExpiryUser(t)
+	st := &userLimitStore{
+		Users: map[string]*userLimitEntry{},
+		Nodes: map[string]int{"vless-1.json": 2},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	doc := buildLimiterDoc(lp.ConfDir, nil)
+	if doc == nil {
+		t.Fatal("有节点 IP 限制时 limiter 文档不应为空")
+	}
+	blob, _ := json.Marshal(doc)
+	s := string(blob)
+	// vless-1 上的 alice、bob 都要进；tuic-1 只有 alice（已在）
+	for _, want := range []string{`"name":"alice"`, `"name":"bob"`, `"auth_user":["alice"]`, `"auth_user":["bob"]`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("limiter 文档缺 %s: %s", want, s)
+		}
+	}
+	if got := nodeIPLimitOf("vless-1.json"); got != 2 {
+		t.Fatalf("节点上限读回不对: %d", got)
+	}
+	if got := nodeLimitsByTag()["vless-1"]; got != 2 {
+		t.Fatalf("按 tag 换算不对: %v", nodeLimitsByTag())
+	}
+	// 关闭后文档回到 nil（存量行为不变）
+	_ = os.Remove(userLimitsPath())
+	if doc := buildLimiterDoc(lp.ConfDir, nil); doc != nil {
+		t.Fatalf("无限制时应返回 nil: %v", doc)
+	}
+}
+
+// 设置拦截：WG / CDN / 隧道 / Snell / SS 单用户不存假限制；
+// 无 limiter 内核明确报错；范围校验。
+func TestSetNodeIPLimitGuards(t *testing.T) {
+	lp := setupExpiryUser(t)
+	_ = lp
+	if err := setNodeIPLimit("vless-1.json", 101); err == nil {
+		t.Fatal("上限超范围应报错")
+	}
+	if err := setNodeIPLimit("nope-1.json", 2); err == nil {
+		t.Fatal("节点不存在应报错")
+	}
+	// 测试环境无 bandwidth-limiter 内核：普通节点设上限应明确报错且不落盘
+	if err := setNodeIPLimit("vless-1.json", 2); err == nil || !strings.Contains(err.Error(), "bandwidth-limiter") {
+		t.Fatalf("无 limiter 内核应报错，实际 %v", err)
+	}
+	if got := nodeIPLimitOf("vless-1.json"); got != 0 {
+		t.Fatalf("报错后不应落盘，实际 %d", got)
+	}
+	// 关闭（0）永远允许
+	if err := setNodeIPLimit("vless-1.json", 0); err != nil {
+		t.Fatalf("关闭限制应允许: %v", err)
+	}
+	// 拦截口径逐项
+	cases := []struct {
+		n    *node
+		want string
+	}{
+		{&node{Kind: wgKind}, "WireGuard"},
+		{&node{Kind: "vless-ws", Quick: true}, "cf 隧道"},
+		{&node{Kind: "vless-ws", CDNDomains: []string{"cdn.example.com"}}, "CDN"},
+		{&node{Kind: "vless-ws", Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}}, "固定隧道"},
+		{&node{Kind: "vless-reality", SelfSteal: true, SelfStealMode: selfStealModeSNI}, "SNI 分流"},
+		{&node{Kind: "snell"}, "Snell"},
+		{&node{Kind: "shadowsocks", Method: "none"}, "单用户"},
+		{&node{Kind: "shadowsocks", Method: "2022-blake3-chacha20-poly1305"}, "单用户"},
+		{&node{Kind: "vless-reality"}, ""},
+		{&node{Kind: "hysteria2"}, ""},
+		{&node{Kind: "shadowsocks", Method: "aes-256-gcm"}, ""},
+	}
+	for _, c := range cases {
+		got := nodeIPLimitBlockReason(c.n)
+		if c.want == "" && got != "" {
+			t.Errorf("%s 不应被拦: %s", c.n.Kind, got)
+		}
+		if c.want != "" && !strings.Contains(got, c.want) {
+			t.Errorf("%s 应被拦（%s），实际 %q", c.n.Kind, c.want, got)
+		}
+	}
+	// WG 节点走完整设置路径也拦（不依赖内核检查顺序）
+	writeTestNode(t, lp, "wireguard-1.json",
+		`{"endpoints":[{"type":"wireguard","tag":"wireguard-1","listen_port":51820,"address":["10.66.66.1/24"],"private_key":"x","peers":[]}]}`)
+	if err := setNodeIPLimit("wireguard-1.json", 2); err == nil || !strings.Contains(err.Error(), "WireGuard") {
+		t.Fatalf("WG 节点设上限应报错，实际 %v", err)
+	}
+}
+
+// 删节点清掉节点 IP 限制记录。
+func TestDeleteNodePurgesNodeIPLimit(t *testing.T) {
+	lp := setupExpiryUser(t)
+	st := &userLimitStore{
+		Users: map[string]*userLimitEntry{},
+		Nodes: map[string]int{"tuic-1.json": 3},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := deleteNode("tuic-1.json", false); err != nil {
+		t.Fatalf("删节点失败: %v", err)
+	}
+	if got := nodeIPLimitOf("tuic-1.json"); got != 0 {
+		t.Fatalf("删节点后限制记录应清掉，实际 %d", got)
+	}
+	_ = lp
+}

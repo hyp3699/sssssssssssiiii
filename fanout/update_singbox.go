@@ -1,0 +1,417 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 系统页 sing-box 网页更新（v1.5.24）：只升版本号，版本类型不变——
+// 永远取 hyp3699/sssssssssssiiii 的最新 -xhttp-limiter Release
+// （带流量统计 + 限速的那个版本），不换普通 xhttp 版、不换官方原版、
+// 不钉死 v1.14.7。releases/latest 不可靠（普通 xhttp 版可能更新），
+// 所以列 releases 挑最新 -xhttp-limiter 结尾的正式版。
+//
+// 校验分三档（S5，v1.7.10）：Release 自带 checksums.txt 就用它验；
+// 没有就用 GitHub API 资产的 digest（sha256，和 release JSON 一起经 TLS 拿到）；
+// 再没有就用代码里钉死的固定哈希表；都没有就拒绝安装，绝不裸装。
+// 校验必须在执行包里任何二进制之前做——下面的版本/配置两道校验
+// 跑的都是下载来的二进制，哈希不过就根本不跑它。
+//
+// singboxPinnedHashes 是 sing-box limiter 版发布包的固定 SHA256 表（S5）：
+// key 是 "tag/linux-架构"，值是发布包的 SHA256。
+// 新版本发布后，要先在可信环境里下载核对哈希再加进来；
+// 表里没有的版本一律拒绝安装。
+// 2026-12-08 已核对 v1.14.8-xhttp-limiter：从 hyp3699/sssssssssssiiii 的
+// Release 直接下载（browser_download_url，大小与 API 一致）并算 SHA256。
+// 2026-12-19 已核对 v1.14.10-xhttp-limiter：Release checksums.txt 与
+// GitHub API 资产 digest 一致。
+var singboxPinnedHashes = map[string]string{
+	"v1.14.8-xhttp-limiter/linux-amd64":  "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
+	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
+	"v1.14.10-xhttp-limiter/linux-amd64": "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
+	"v1.14.10-xhttp-limiter/linux-arm64": "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
+}
+
+// verifySingboxTarball 校验下载的 tarball（S5），来源顺序：
+// Release 的 checksums.txt → GitHub API 资产 digest（sha256）→ 固定哈希表；
+// 都没有就拒绝。
+func verifySingboxTarball(rel *releaseInfo, assetName, tarPath string) error {
+	tag := strings.TrimSpace(rel.TagName)
+	pinned := singboxPinnedHashes[tag+"/linux-"+assetArch()]
+	err := verifyReleaseAsset(rel, assetName, tarPath, pinned)
+	if err == errNoChecksum {
+		return fmt.Errorf("sing-box %s 没有可用的校验和（无 checksums.txt、无 API digest、无固定哈希），拒绝安装", tag)
+	}
+	if err != nil {
+		return fmt.Errorf("sing-box 包%w", err)
+	}
+	return nil
+}
+
+const singboxRepo = "hyp3699/sssssssssssiiii"
+const singboxReleaseSuffix = "-xhttp-limiter"
+
+// githubAPI 是 GitHub API 根地址，单测里可以指到 httptest 服务器。
+var githubAPI = "https://api.github.com"
+
+// SingboxUpdateStatus 回给界面：当前/最新版本、有没有新版、更新内容。
+type SingboxUpdateStatus struct {
+	Current   string `json:"current"`
+	Latest    string `json:"latest"`
+	HasUpdate bool   `json:"has_update"`
+	Notes     string `json:"notes"`
+	URL       string `json:"url"`
+}
+
+var reSingboxVersionLine = regexp.MustCompile(`sing-box version\s+(\S+)`)
+var reSemverToken = regexp.MustCompile(`v?\d+\.\d+\.\d+`)
+
+// parseSingboxVersionString 从 `sing-box version` 的输出里取版本字符串
+// （第一行 "sing-box version v1.14.7"，只要 v1.14.7）；读不懂返回 ""。
+// 数字比对用 singbox.go 里现成的 parseSingboxVersion（返回 [3]int）。
+func parseSingboxVersionString(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if m := reSingboxVersionLine.FindStringSubmatch(line); m != nil {
+			return strings.TrimSpace(m[1])
+		}
+	}
+	if m := reSemverToken.FindString(out); m != "" {
+		return m
+	}
+	return ""
+}
+
+// singboxCurrentVersion 跑当前二进制取版本号；二进制不在就报错。
+func singboxCurrentVersion() (string, error) {
+	lp := panelPaths()
+	if !haveCmd(lp.Bin) {
+		return "", fmt.Errorf("找不到 sing-box 可执行文件 %s", lp.Bin)
+	}
+	out, err := adminExec(lp.Bin, "version")
+	if err != nil {
+		return "", fmt.Errorf("读 sing-box 版本失败：%s", trimOut(out))
+	}
+	v := parseSingboxVersionString(out)
+	if v == "" {
+		return "", fmt.Errorf("读不懂 sing-box version 输出：%s", trimOut(out))
+	}
+	return v, nil
+}
+
+// fetchSingboxReleases 拉 ssssssssssiiii 的 releases 列表（最新 10 个）。
+func fetchSingboxReleases() ([]releaseInfo, error) {
+	url := githubAPI + "/repos/" + singboxRepo + "/releases?per_page=10"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "fanout-updater")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
+	}
+	var rels []releaseInfo
+	if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
+		return nil, err
+	}
+	return rels, nil
+}
+
+// pickSingboxRelease 从 releases 列表里挑最新 -xhttp-limiter 正式版：
+// 跳过草稿与预发布；releases API 本来就按时间倒序，所以第一个命中的就是最新。
+func pickSingboxRelease(rels []releaseInfo) *releaseInfo {
+	for i := range rels {
+		r := &rels[i]
+		if r.Draft || r.Prerelease {
+			continue
+		}
+		if !strings.HasSuffix(strings.TrimSpace(r.TagName), singboxReleaseSuffix) {
+			continue
+		}
+		return r
+	}
+	return nil
+}
+
+// checkSingboxUpdate 比对当前 sing-box 版本与最新 -xhttp-limiter Release。
+func checkSingboxUpdate() (*SingboxUpdateStatus, error) {
+	rels, err := fetchSingboxReleases()
+	if err != nil {
+		return nil, err
+	}
+	rel := pickSingboxRelease(rels)
+	if rel == nil {
+		return nil, fmt.Errorf("没有找到 -xhttp-limiter 正式版")
+	}
+	cur, err := singboxCurrentVersion()
+	if err != nil {
+		return nil, err
+	}
+	latest := strings.TrimSpace(rel.TagName)
+	has := versionLess(cur, latest)
+	// v1.7.28：同版本号重发的新构建（Release 说明里带 Vision + 加密标记 tag）也算有更新——
+	// 本机内核还是没标记的老构建时提示更新（版本号一样，光比版本号永远不会提示）。
+	if !has && !versionLess(latest, cur) && strings.Contains(rel.Body, visionEncBuildTag) && !visionEncSupported() {
+		has = true
+	}
+	return &SingboxUpdateStatus{
+		Current:   cur,
+		Latest:    latest,
+		HasUpdate: has,
+		Notes:     strings.TrimSpace(rel.Body),
+		URL:       rel.HTMLURL,
+	}, nil
+}
+
+// ---- 更新作业：下载要花时间，后台跑、前端轮询看阶段 ----
+
+type updateJob struct {
+	Kind       string `json:"kind"` // fanout | sing-box
+	Stage      string `json:"stage"`
+	Detail     string `json:"detail,omitempty"`
+	Done       bool   `json:"done"`
+	Err        string `json:"error,omitempty"`
+	Latest     string `json:"latest,omitempty"`
+	Restarting bool   `json:"restarting,omitempty"`
+
+	mu sync.Mutex
+}
+
+func (j *updateJob) setStage(stage, detail string) {
+	j.mu.Lock()
+	j.Stage = stage
+	j.Detail = detail
+	j.mu.Unlock()
+}
+
+// setLatest 在后台作业 goroutine 里写最新版本号（L1-13：直接写 j.Latest
+// 与 snapshot() 的读构成数据竞争，必须走锁）。
+func (j *updateJob) setLatest(latest string) {
+	j.mu.Lock()
+	j.Latest = latest
+	j.mu.Unlock()
+}
+
+func (j *updateJob) finish(err error) {
+	j.mu.Lock()
+	j.Done = true
+	if err != nil {
+		j.Err = err.Error()
+		j.Stage = "失败"
+	} else {
+		j.Stage = "已完成"
+	}
+	j.mu.Unlock()
+}
+
+func (j *updateJob) snapshot() *updateJob {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return &updateJob{
+		Kind: j.Kind, Stage: j.Stage, Detail: j.Detail,
+		Done: j.Done, Err: j.Err, Latest: j.Latest, Restarting: j.Restarting,
+	}
+}
+
+var updateJobsMu sync.Mutex
+var updateJobs = map[string]*updateJob{}
+
+// startUpdateJob 起一个更新作业；同类作业正在跑就拒绝。
+func startUpdateJob(kind, latest string, fn func(j *updateJob)) (*updateJob, error) {
+	updateJobsMu.Lock()
+	defer updateJobsMu.Unlock()
+	if old := updateJobs[kind]; old != nil {
+		old.mu.Lock()
+		running := !old.Done
+		old.mu.Unlock()
+		if running {
+			return nil, fmt.Errorf("已有更新在进行，请等它结束")
+		}
+	}
+	j := &updateJob{Kind: kind, Stage: "准备中", Latest: latest}
+	updateJobs[kind] = j
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				j.finish(fmt.Errorf("更新异常退出: %v", r))
+			}
+		}()
+		fn(j)
+	}()
+	return j, nil
+}
+
+func updateJobStatus(kind string) *updateJob {
+	updateJobsMu.Lock()
+	defer updateJobsMu.Unlock()
+	if j := updateJobs[kind]; j != nil {
+		return j.snapshot()
+	}
+	return nil
+}
+
+// restartSingboxForUpdate 换二进制后重启 sing-box 让新二进制生效
+// （与“开关加密只能 reload”不冲突：那条只针对开关加密；配置原样保留）。
+// 服务模式走 controlService；托管模式走面板后端 runner 的 restart。
+// 单测里可以替换成假实现。
+var restartSingboxForUpdate = func() error {
+	if detectService(singbox.Service) != "" {
+		return controlService(singbox.Service, "restart")
+	}
+	p, err := openPanel()
+	if err != nil {
+		return fmt.Errorf("没有找到 sing-box 的服务，也打不开面板后端：%v", err)
+	}
+	n, ok := p.(*Native)
+	if !ok {
+		return fmt.Errorf("面板后端不是 Native，没法重启 sing-box")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.refreshAdopted()
+	return n.runner.restart()
+}
+
+// applySingboxUpdate 下载最新 -xhttp-limiter 包、校验、备份、替换、重启。
+// 任何一步失败都不动线上二进制；重启后 check 不过则回滚旧二进制并再重启。
+func applySingboxUpdate(j *updateJob) {
+	err := applySingboxUpdateInner(j)
+	if err != nil {
+		recordOp("更新 sing-box", j.Latest, err)
+		j.finish(err)
+		return
+	}
+	recordOp("更新 sing-box", j.Latest, nil)
+	j.mu.Lock()
+	j.Restarting = true
+	j.mu.Unlock()
+	j.finish(nil)
+}
+
+func applySingboxUpdateInner(j *updateJob) error {
+	rels, err := fetchSingboxReleases()
+	if err != nil {
+		return err
+	}
+	rel := pickSingboxRelease(rels)
+	if rel == nil {
+		return fmt.Errorf("没有找到 -xhttp-limiter 正式版")
+	}
+	arch := assetArch()
+	assetName := fmt.Sprintf("sing-box-linux-%s.tar.gz", arch)
+	var assetURL string
+	for _, a := range rel.Assets {
+		if a.Name == assetName {
+			assetURL = a.URL
+			break
+		}
+	}
+	if assetURL == "" {
+		return fmt.Errorf("最新版里找不到适配 %s 的包", arch)
+	}
+	latest := strings.TrimSpace(rel.TagName)
+	j.setLatest(latest)
+	wantVer := ""
+	if m := reSemverToken.FindString(latest); m != "" {
+		wantVer = strings.TrimPrefix(m, "v")
+	}
+
+	tmp, err := os.MkdirTemp("", "singbox-update-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+
+	j.setStage("正在下载", "正在下载 "+assetName)
+	tarPath := filepath.Join(tmp, assetName)
+	if err := downloadFile(assetURL, tarPath); err != nil {
+		return fmt.Errorf("下载失败: %w", err)
+	}
+
+	// S5：先验包的哈希，再解包、再跑里面的二进制。
+	// 以前是先解包先跑 version/check，哈希根本没有——
+	// 恶意包在版本校验之前就已经被执行过了。
+	j.setStage("正在校验", "正在验证下载包的校验和")
+	if err := verifySingboxTarball(rel, assetName, tarPath); err != nil {
+		return err
+	}
+
+	j.setStage("正在校验", "正在验证新二进制")
+	newBin := filepath.Join(tmp, "sing-box")
+	if err := extractBinary(tarPath, "sing-box", newBin); err != nil {
+		return fmt.Errorf("解包失败: %w", err)
+	}
+	// 校验 1：新二进制能跑，且 version 输出的版本号就是目标版本。
+	out, err := exec.Command(newBin, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("新二进制跑不起来: %s", trimOut(string(out)))
+	}
+	gotNums := parseSingboxVersion(string(out))
+	wantNums, ok := parseSemver(wantVer)
+	if !ok || gotNums != wantNums {
+		return fmt.Errorf("新二进制版本是 %v，不是目标 %s", gotNums, wantVer)
+	}
+	// 校验 2：新二进制认得当前配置目录。
+	lp := panelPaths()
+	out, err = exec.Command(newBin, "check", "-C", lp.ConfDir).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("新二进制校验当前配置失败：%s", trimOut(string(out)))
+	}
+
+	self := lp.Bin
+	// 备份旧二进制（只留一份 .bak）；替换失败或重启失败都能拿它回滚。
+	j.setStage("正在备份", "正在备份旧二进制")
+	backup := self + ".bak"
+	if err := copyFileMode(self, backup, 0755); err != nil {
+		return fmt.Errorf("备份旧二进制失败: %w", err)
+	}
+	// 原子替换：先写到同目录临时文件再 rename，避免替一半崩了留下坏二进制。
+	j.setStage("正在替换", "正在替换二进制")
+	staged := self + ".new"
+	if err := copyFileMode(newBin, staged, 0755); err != nil {
+		return fmt.Errorf("写入新版本失败: %w", err)
+	}
+	if err := os.Rename(staged, self); err != nil {
+		os.Remove(staged)
+		return fmt.Errorf("替换二进制失败: %w", err)
+	}
+
+	j.setStage("正在重启", "正在重启 sing-box 载入新版本")
+	if err := restartSingboxForUpdate(); err != nil {
+		// 重启失败：回滚旧二进制再重启一次，服务不能挂着。
+		// 回滚走 .new + rename：新版进程可能已在跑，原地覆盖会 ETXTBSY
+		// （M2②，与 cloudflared 同款）；回滚失败要明说，不能谎报"已回滚"。
+		if rbErr := replaceBinaryAtomic(backup, self); rbErr != nil {
+			return fmt.Errorf("重启 sing-box 失败（%v），回滚旧版本也失败: %v", err, rbErr)
+		}
+		_ = restartSingboxForUpdate()
+		return fmt.Errorf("重启 sing-box 失败，已回滚旧版本: %w", err)
+	}
+	// 重启后确认一次新二进制确实在跑且配置没坏。
+	if err := singboxCheck(); err != nil {
+		// 此时新版 sing-box 正在跑 self，原地覆盖必撞 ETXTBSY，
+		// 同样走原子回滚并检查错误（M2②）。
+		if rbErr := replaceBinaryAtomic(backup, self); rbErr != nil {
+			return fmt.Errorf("新版本启动后配置校验失败（%v），回滚旧版本也失败: %v", err, rbErr)
+		}
+		_ = restartSingboxForUpdate()
+		return fmt.Errorf("新版本启动后配置校验失败，已回滚旧版本：%s", err.Error())
+	}
+	return nil
+}

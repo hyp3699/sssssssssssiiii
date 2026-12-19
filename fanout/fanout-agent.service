@@ -1,0 +1,15 @@
+[Unit]
+Description=fanout agent - 多 VPS 子机
+After=network-online.target sing-box.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fanout agent run --dir /var/lib/fanout
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,641 @@
+/* 网页面板新增部分的样式：标签页、卡片、徽章、操作面板。
+   手机（Android Chrome，360–430px）优先：所有行都能换行，不出现横向滚动。 */
+
+.tabs{display:flex;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);
+  background:var(--panel);position:sticky;top:0;z-index:30;overflow-x:auto;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{background:transparent;border:1px solid transparent;color:var(--dim);
+  padding:6px 11px;border-radius:999px;font-size:12px;flex:none}
+.tabs button.on{background:rgba(74,158,218,.14);border-color:rgba(74,158,218,.45);color:var(--text)}
+.tabs .tabdot{width:6px;height:6px;border-radius:50%;background:var(--warn);display:none}
+.tabs button.alert .tabdot{display:inline-block}
+.pane{display:none}
+.pane.on{display:block}
+
+.card{border:1px solid var(--line);background:var(--panel);border-radius:8px;
+  padding:11px 12px;margin-bottom:8px;min-width:0}
+.card.plain{background:transparent}
+.card .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+/* 证书卡片：三标签（剩 X 天 / CA 签发 / 自动续期）在域名下一行，同一行不换行 */
+.card .certtags{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;margin-top:6px;min-width:0}
+.card .certtags .badge{flex:none}
+.card .name{font-weight:600;font-size:13px;overflow-wrap:anywhere}
+.card .sub{color:var(--dim);font-size:11px;margin-top:5px;overflow-wrap:anywhere}
+.card .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.card .acts button{font-size:11px;padding:4px 9px}
+.card .acts .spacer{flex:1}
+/* v1.5.29：cf隧道卡片里多条隧道之间用细分隔线隔开，不再每条套框 */
+.card .qitem + .qitem{border-top:1px solid var(--line);margin-top:9px;padding-top:9px}
+.card .nrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px}
+.card .nbadges{display:flex;align-items:center;gap:5px;flex-wrap:wrap;flex:1;min-width:0}
+.card .nacts{display:flex;gap:6px;margin-left:auto}
+.card .nacts button{font-size:11px;padding:4px 9px}
+
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:10px;line-height:1;
+  padding:4px 7px;border-radius:999px;border:1px solid var(--line);color:var(--dim);
+  background:#0e1116;white-space:nowrap}
+.badge.ok{color:#7fd3a3;border-color:rgba(63,166,107,.45);background:rgba(63,166,107,.10)}
+.badge.warn{color:#e0b064;border-color:rgba(201,144,58,.45);background:rgba(201,144,58,.10)}
+.badge.bad{color:#e58e8a;border-color:rgba(194,84,80,.45);background:rgba(194,84,80,.10)}
+.badge.acc{color:#8cc6ee;border-color:rgba(74,158,218,.45);background:rgba(74,158,218,.10)}
+
+.kvgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin:0}
+.kvgrid .kvitem{background:#0e1116;border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.kvgrid .kvitem b{display:block;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+.kvgrid .kvitem b.bad{color:var(--bad)}
+.kvgrid .kvitem span{display:block;color:var(--dim);font-size:10px;margin-top:3px}
+
+.sec{border-top:1px solid var(--line);margin-top:14px;padding-top:13px}
+.sec h3{font-size:12px;margin:0 0 9px;color:var(--text);display:flex;align-items:center;gap:7px}
+.sec h3 .badge{margin-left:auto}
+.field{display:block;margin-bottom:11px}
+/* v1.7.54：添加入站/节点参数表单按功能分组（.fgrp），组间一条细分隔线，
+   开关与子字段同组不加线；sec 标题下第一组不画线（sec 本身已有线）。 */
+.fgrp{border-top:1px solid var(--line);padding:10px 0 2px}
+.sec>h3+.fgrp,.sec>.fgrp:first-child{border-top:0;padding-top:0}
+.fgrp>label.chk{margin-bottom:9px}
+.fgrp>h3{font-size:12px;margin:0 0 9px;color:var(--text);display:flex;align-items:center;gap:7px}
+.field>span{display:block;color:var(--dim);font-size:11px;margin-bottom:5px}
+.field input,.field select,.field textarea{width:100%}
+.field input[type=checkbox],.field input[type=radio],label.chk input,.inchk input{width:auto;flex:none}
+.checklist label{justify-content:flex-start;text-align:left}
+.checklist label .dim{margin-left:auto}
+.inchk{flex-direction:column;align-items:flex-start}
+.inchk label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+select{max-width:100%;text-overflow:ellipsis}
+#ngxsite .sheet{height:min(86vh,900px)}
+#ngxsite .body{flex:1;display:flex;flex-direction:column;min-height:0}
+#ngxsite textarea.code{flex:1;min-height:0;height:auto;resize:none}
+@media (max-width:640px){ #ngxsite .sheet{height:100%;height:100dvh} }
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.rowbtn{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.rowbtn .spacer{flex:1}
+
+textarea.code{min-height:180px;font-size:11.5px;line-height:1.7}
+.linkbox{background:#0e1116;border:1px solid var(--line);border-radius:6px;padding:8px 10px;
+  font-size:11px;line-height:1.7;word-break:break-all;white-space:pre-wrap;max-height:190px;overflow:auto}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+.dlist{display:flex;flex-direction:column;gap:6px}
+.drow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid var(--line);
+  border-radius:6px;padding:7px 9px;background:#0e1116;font-size:12px;min-width:0}
+.drow .grow{flex:1;min-width:120px;overflow-wrap:anywhere}
+.drow .dim{color:var(--dim);font-size:11px}
+
+.checklist{display:flex;flex-direction:column;gap:6px;max-height:230px;overflow:auto;
+  border:1px solid var(--line);border-radius:6px;padding:8px}
+.checklist label{display:flex;gap:8px;align-items:center;font-size:12px;cursor:pointer}
+
+.oplist{font-size:11px;line-height:1.6;max-height:260px;overflow:auto}
+.oplist .op{display:flex;gap:7px;padding:4px 0;border-bottom:1px dashed var(--line);
+  align-items:flex-start;flex-wrap:wrap}
+.oplist .op .t{color:var(--dim);flex:none}
+.oplist .op .a{font-weight:600;flex:none}
+.oplist .op .d{color:var(--dim);overflow-wrap:anywhere}
+.oplist .op .e{color:var(--bad);overflow-wrap:anywhere;flex-basis:100%}
+
+.warnline{color:var(--warn);font-size:11px;margin-top:6px;overflow-wrap:anywhere}
+.errline{color:var(--bad);font-size:11px;margin-top:6px;overflow-wrap:anywhere}
+.hintline{color:var(--dim);font-size:11px;margin-top:6px;overflow-wrap:anywhere}
+
+.spin{animation:rot 1s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+/* hidden 属性要压过 .field{display:block} 这类作者样式 */
+[hidden]{display:none !important}
+
+/* 手机上把弹窗变成底部抽屉，好点按 */
+@media (max-width:640px){
+  header{padding:8px 12px;gap:10px}
+  header h1{font-size:12px}
+  header .links{display:none}
+  main{padding:10px 10px 60px}
+  /* 手机上弹窗铺满整屏，不再缩在屏幕下半截 */
+  .modal{padding:0;align-items:stretch;justify-content:stretch}
+  .sheet{width:100%;height:100%;height:100dvh;max-height:none;border-radius:0;border:0}
+  .sheet .head{border-radius:0;padding:12px 12px}
+  .sheet .body{flex:1;min-height:0}
+  .sheet .foot{border-radius:0;flex-wrap:wrap;padding:10px 10px calc(14px + env(safe-area-inset-bottom))}
+  input[type=text],input[type=search],input[type=password],select,textarea{font-size:16px}
+  .row2,.row3{grid-template-columns:1fr}
+  .bar{gap:8px}
+  .bar h2{font-size:11px}
+  .card .acts button{flex:1;justify-content:center}
+  .kvgrid{grid-template-columns:1fr 1fr}
+}
+@media (max-width:380px){
+  .tabs button{padding:6px 9px;font-size:11px}
+}
+
+/* 只读文本弹窗（链接 / 配置 / 日志）：文本框撑满弹窗 */
+.tbox .sheet{height:min(86vh,900px)}
+.tbox .sheet .body{flex:1;min-height:0}
+#logbox .body{flex:1;display:flex;min-height:0}
+#logbox textarea.code{flex:1;min-height:0;height:auto;resize:none}
+@media (min-width:641px){ .sheet{min-height:min(60vh,520px)} }
+@media (max-width:640px){ .tbox .sheet{height:100%;height:100dvh} }
+
+/* v1.5.20：确认框（confirmbox）与只读文本框（logbox）在手机上不再铺满整屏。
+   根因：上面手机端媒体查询把所有 .modal 改成 stretch、所有 .sheet 强制
+   height:100dvh + .sheet .body{flex:1}——小确认框也被拉成满屏高（文案在顶、
+   按钮在底、中间一大片空白），链接/配置框也被顶到左上、不居中。
+   这里用 ID 选择器把这两个小对话框豁免出来，恢复居中对话框；尺寸不动
+   （确认框内容多高框就多高，比原来矮约 75%；logbox 仍是 480px 宽、上限
+   72vh、文本框撑满）。 */
+#confirmbox.modal{padding:20px;align-items:center;justify-content:center}
+#confirmbox .sheet{height:auto;max-height:72vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#confirmbox .sheet .body{flex:none}
+#confirmbox .sheet .foot{border-radius:0 0 6px 6px}
+.tbox.modal{padding:20px;align-items:center;justify-content:center}
+.tbox .sheet{border-radius:6px;border:1px solid var(--line)}
+.tbox .sheet .head{border-radius:6px 6px 0 0}
+
+/* v1.5.26：三个更新弹窗（updbox）只改这三个，其他弹窗不动。
+   跟 v1.5.20 的 confirmbox 同款豁免：手机上不再铺满整屏，恢复居中、
+   高度由内容定。 */
+#updbox.modal{padding:20px;align-items:center;justify-content:center}
+#updbox .sheet{height:auto;max-height:72vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#updbox .sheet .body{flex:none}
+#updbox .sheet .foot{border-radius:0 0 6px 6px}
+
+/* 二维码弹窗：同 confirmbox 豁免手机全屏抽屉，居中小对话框 */
+#qrbox.modal{padding:20px;align-items:center;justify-content:center}
+#qrbox .sheet{width:min(380px,calc(100vw - 48px));height:auto;max-height:86vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#qrbox .sheet .body{flex:none;text-align:center}
+#qrbox .sheet .foot{border-radius:0 0 6px 6px}
+#qrbox .qrimg{width:min(280px,70vw);height:auto;background:#fff;padding:10px;border-radius:6px}
+#qrbox .qrshare{margin-top:10px;text-align:left}
+
+/* 用户详情弹窗：手机端分组卡片布局。居中对话框、高度随内容（内部滚动兜底），
+   不再内容在顶、按钮在底、中间大片黑空白。订阅信息独立卡片（URL 可复制/
+   二维码 + 修改订阅域名入口），节点/限制/操作分组排布，底部两键等宽对称。 */
+#submgr.modal{padding:20px;align-items:center;justify-content:center}
+#submgr .sheet{width:min(520px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#submgr .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0}
+#submgr .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column;gap:10px}
+#submgr .sheet .body>.fgrp{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px;margin:0}
+#submgr .sheet .body>.fgrp>h3{font-size:11px;font-weight:600;color:var(--dim);letter-spacing:.5px;margin:0 0 9px}
+#submgr .linkbox{max-height:none;font-size:12px;line-height:1.6;padding:9px 10px;border-radius:8px}
+#submgr #smURL,#submgr #smJSONURL{margin:0}
+#submgr #smURL.empty{color:var(--dim)}
+#submgr .smactions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px}
+#submgr .smactions.smsingle{grid-template-columns:1fr}
+#submgr .smactions.smops{grid-template-columns:repeat(3,minmax(0,1fr))}
+#submgr .smactions button{width:100%;min-height:36px;justify-content:center;padding:6px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#submgr .smdomain{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);font-size:11px;color:var(--dim);min-width:0}
+#submgr .smdomaintext{flex:1 1 120px;min-width:0;overflow-wrap:anywhere}
+#submgr .smdomaintext b{color:var(--text);font-weight:600}
+#submgr #smDomainBtn{flex:none;font-size:11px;min-height:30px;padding:4px 10px;border-radius:7px}
+#submgr #smJSONWrap{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)}
+#submgr #smJSONWrap .linkbox{margin:0}
+#submgr #smJSONHint{margin-top:8px}
+#submgr .smbadges{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+#submgr .smbadges .badge{white-space:normal}
+#submgr .smlinks{color:var(--dim);font-size:11px;margin-top:7px}
+#submgr .smkv{display:flex;align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12px;min-width:0}
+#submgr .smkv:first-child{padding-top:0}
+#submgr .smkv:last-child{border-bottom:0;padding-bottom:0}
+#submgr .smkv>span{flex:0 0 54px;color:var(--dim);font-size:11px;line-height:1.6}
+#submgr .smkv>b{flex:1;min-width:0;font-weight:500;line-height:1.6;overflow-wrap:anywhere}
+#submgr .smfoot{border-radius:0 0 10px 10px}
+#submgr .smfoot .danger{color:var(--bad);border-color:rgba(194,84,80,.35)}
+@media (max-width:640px){
+  #submgr.modal{padding:10px}
+  #submgr .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}
+  #submgr .sheet .head{border-radius:12px 12px 0 0}
+  #submgr .sheet .body{padding:10px;gap:8px}
+  #submgr .sheet .body>.fgrp{padding:11px}
+  #submgr .smfoot{border-radius:0 0 12px 12px}
+  #submgr .smactions.smops{grid-template-columns:1fr 1fr}
+  #submgr .smactions.smops button:last-child{grid-column:1 / -1}
+  #submgr .smactions button{min-height:40px;font-size:13px}
+  #submgr #smDomainBtn{min-height:36px;font-size:12px}
+}
+
+/* 修改订阅域名弹窗：同 confirmbox 在手机端居中、高度随内容 */
+#subsitebox.modal{padding:20px;align-items:center;justify-content:center}
+#subsitebox .sheet{width:min(460px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#subsitebox .sheet .body{flex:none;overflow:auto}
+#subsitebox .sheet .head{border-radius:10px 10px 0 0}
+#subsitebox .sheet .foot{border-radius:0 0 10px 10px}
+
+/* 出口导出到手机弹窗：同 qrbox 豁免手机全屏抽屉，居中小对话框。
+   v1.7.33：body 必须能收缩（flex:1 + min-height:0）内部滚动，head/foot 固定不被顶走。
+   之前 body 是 flex:none，长内容把按钮区顶出屏幕，手机上点不到复制按钮。 */
+#ovpnbox.modal{padding:20px;align-items:center;justify-content:center}
+#ovpnbox .sheet{width:min(560px,calc(100vw - 48px));height:auto;max-height:86vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#ovpnbox .sheet .head,#ovpnbox .sheet .foot{flex:none}
+#ovpnbox .sheet .body{flex:1 1 auto;min-height:0;overflow:auto}
+#ovpnbox .sheet .foot{border-radius:0 0 6px 6px;flex-wrap:wrap}
+#ovpnbox textarea.code{width:100%;box-sizing:border-box;min-height:160px;max-height:50vh}
+/* 二维码弹窗里的链接预览同样封顶，长链接不把关闭按钮顶走 */
+#qrbox .qrshare{max-height:76px;overflow:auto}
+/* WARP/节点链接卡的链接预览封顶（JS 已截断，这里兜底） */
+.lcard .share,.client .share{max-height:76px;overflow:auto}
+
+/* v1.5.35：CF 管理的四个子弹窗（添加隧道 / 域名管理 / 新增或修改解析 / 新建回源规则）
+   也豁免手机全屏抽屉，跟 confirmbox / updbox 同款：居中、高度由内容定。
+   域名管理弹窗内容多（解析记录列表），body 保持 flex:1 内部滚动，不压扁。
+   v1.5.36：隧道的“管理”也改成弹窗，#cfmtundetail（路由列表）与 #cfmtunroute
+   （添加路由表单）加入同一组豁免；前者同域名管理弹窗（宽、上限 86vh、内部滚动），
+   后者同表单类弹窗（480px、高度由内容定）。 */
+#cfmtunnew.modal,#cfmtundetail.modal,#cfmtunroute.modal,#cfmdnsdetail.modal,#cfmdnsform.modal,#cfmornew.modal{padding:20px;align-items:center;justify-content:center}
+#cfmtunnew .sheet,#cfmtunroute .sheet,#cfmdnsform .sheet,#cfmornew .sheet{height:auto;max-height:72vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#cfmtunnew .sheet .body,#cfmtunroute .sheet .body,#cfmdnsform .sheet .body,#cfmornew .sheet .body{flex:none}
+#cfmtunnew .sheet .foot,#cfmtunroute .sheet .foot,#cfmdnsform .sheet .foot,#cfmornew .sheet .foot{border-radius:0 0 6px 6px}
+#cfmdnsdetail .sheet,#cfmtundetail .sheet{height:auto;max-height:86vh;min-height:0;border-radius:6px;border:1px solid var(--line)}
+#cfmdnsdetail .sheet .head,#cfmtundetail .sheet .head{border-radius:6px 6px 0 0}
+details.cfonce{border:1px solid var(--line);border-radius:5px;padding:8px 10px;margin-bottom:12px}
+details.cfonce summary{cursor:pointer;color:var(--dim);font-size:11px}
+details.cfonce[open] summary{margin-bottom:10px}
+.ulim{font-size:11px;color:var(--dim)}
+
+/* 多 VPS */
+.srvsel{flex:0 1 300px;min-width:0}
+.srvsel .dsel-btn,.srvsel select{width:100%;max-width:300px}
+.srvrow{margin-bottom:8px;display:grid;grid-template-rows:20px 22px 30px 30px 26px;row-gap:7px;height:180px;box-sizing:border-box;overflow:hidden}
+.srvrow.cur{border-color:var(--accent)}
+.srvtop{display:flex;align-items:center;gap:8px;min-width:0}
+.srvtop strong,.srvtop .spacer+span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.srvtop .spacer+span{flex:0 1 auto;font-size:12px}
+.srvrow .ok,.srvres .ok{color:var(--ok)}
+.srvrow .bad,.srvres .bad{color:var(--bad)}
+.srvrow .acts .danger{color:var(--bad)}
+.srvpick{display:flex;flex-wrap:wrap;gap:6px 14px}
+.srvres{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:4px 0 10px}
+.srvresrow{padding:2px 0;overflow-wrap:anywhere}
+#srvConn{width:100%;font:inherit;word-break:break-all}
+@media (max-width:640px){
+  header .srvbtn span{display:none}
+  header:has(#srvSelWrap:not([hidden])) #panel{display:none}
+  .srvsel{flex-basis:220px}
+  .srvsel .dsel-btn,.srvsel select{max-width:220px}
+}
+
+/* v1.7.0 网页终端 */
+.termview{position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100vh;height:100dvh;z-index:45;background:#0b0e12;display:flex;flex-direction:column;overflow:hidden;contain:layout paint}
+.termview[hidden]{display:none}
+.termbar{display:flex;align-items:center;gap:10px;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto}
+.termbar .dim{font-size:11px}
+/* v1.7.18：名字太长省略，「文件」「关闭」始终在屏幕内 */
+.termbar #tvName{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.termbar #tvState{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.termbar .spacer{flex:1 1 0;min-width:0}
+.termbar button{flex:0 0 auto}
+/* 从别的弹窗里开终端：那个弹窗先藏起来，关终端后原样回来 */
+.modal.open.underterm{display:none}
+/* v1.7.22：多会话标签条（网页终端 + SSH 终端都在这里切） */
+.termtabs{flex:0 0 auto;display:flex;gap:6px;padding:4px 8px;overflow-x:auto;overflow-y:hidden;white-space:nowrap;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch;border-bottom:1px solid var(--line);background:#0f1218}
+.termtabs[hidden]{display:none}
+.termtabs::-webkit-scrollbar{display:none}
+.termtab{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;max-width:42vw;padding:3px 8px;border:1px solid var(--line);
+  border-radius:8px;background:#161a21;color:var(--dim);font-size:11px;line-height:1.6;cursor:pointer}
+.termtab.on{background:#1f2733;color:var(--fg);border-color:#34506e}
+.termtab .ttn{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.termtab .ttk{flex:0 0 auto;font-size:9px;opacity:.75;border:1px solid var(--line);border-radius:4px;padding:0 3px}
+.termtab .ttx{flex:0 0 auto;opacity:.6;padding:0 2px;font-size:10px}
+.termtab.add{font-size:13px;padding:1px 9px}
+/* 每个标签一个容器，切走的 display:none，连着的会话在后台不动 */
+.termbox{flex:1;min-height:0;padding:0;position:relative;overflow:hidden;touch-action:none;overscroll-behavior:contain}
+.termhost{position:absolute;top:0;left:0;right:0;bottom:0;padding:4px 6px}
+.termhost[hidden]{display:none}
+/* 收起终端回到面板后右下角浮一个入口，点回去接上所有会话 */
+.termfloat{position:fixed;right:12px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:44;display:inline-flex;align-items:center;gap:5px;
+  padding:8px 14px;border-radius:22px;border:1px solid #34506e;background:#1f2733;color:var(--fg);font-size:12px;
+  box-shadow:0 4px 14px rgba(0,0,0,.45);cursor:pointer}
+.termfloat[hidden]{display:none}
+.termfloat span:not(:empty){background:#34506e;border-radius:9px;padding:0 5px;font-size:10px}
+/* v1.7.9：有字的行也不交给浏览器 / xterm 自己滚；行里的 span 会被重绘换掉，不让它们当触摸目标 */
+.termbox .xterm,.termbox .xterm-screen,.termbox .xterm-viewport,.termbox .xterm-rows,.termbox .xterm-rows *,.termbox canvas,.termbox .xterm-helper-textarea{touch-action:none}
+.termbox .xterm-rows{pointer-events:none}
+.termview{overscroll-behavior:contain}
+.termkeys{flex:0 0 auto;display:flex;gap:5px;padding:4px 6px calc(4px + env(safe-area-inset-bottom));overflow-x:auto;overflow-y:hidden;
+  overscroll-behavior-x:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch;border-top:1px solid var(--line);background:#12151a}
+.termkeys::-webkit-scrollbar{display:none}
+.termkeys button{flex:0 0 auto;min-width:42px;height:36px;padding:0 9px;white-space:nowrap;font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  touch-action:manipulation;-webkit-user-select:none;user-select:none}
+.termkeys button:focus{border-color:var(--line)}
+@media (hover:hover){.termkeys button:hover:not(:disabled){border-color:var(--line)}}
+.termkeys button.on,.termkeys button.on:hover:not(:disabled){color:#0b0e12;background:var(--accent,#4ea1ff);border-color:var(--accent,#4ea1ff)}
+.termview.kbd .termkeys{padding-bottom:4px}
+.termsheet{position:absolute;inset:0;z-index:2;background:#0b0e12;display:flex;flex-direction:column}
+.termsheet[hidden]{display:none}
+.termsheet-bar{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto}
+.termsheet textarea{flex:1;min-height:0;width:100%;resize:none;border:0;border-radius:0;margin:0;padding:8px 10px;background:#0b0e12;color:#e6e6e6;
+  font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre;overflow:auto;-webkit-user-select:text;user-select:text}
+.termsheet #tpText{font-size:16px;white-space:pre-wrap}
+html.termopen,body.termopen{overflow:hidden;overscroll-behavior:none}
+
+/* v1.7.0 跨 VPS 用户：表单里按 VPS 分组 */
+.checklist .xgrp{font-size:12px;margin-top:6px;padding-bottom:2px;border-bottom:1px solid var(--line)}
+.checklist .xgrp:first-child{margin-top:0}
+/* v1.7.1 VPS 卡片：服务状态、资源、子机安装命令 */
+.dot.warn{background:var(--warn)}
+.srvrow .warn{color:var(--warn)}
+.srvchips{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;align-items:center;min-width:0}
+.srvchips .badge{display:block;text-align:center;overflow:hidden;text-overflow:ellipsis;min-width:0;padding:4px 5px}
+.srvstats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 10px;font-size:11px;min-width:0}
+.srvstats .st{display:flex;flex-direction:column;justify-content:center;min-width:0}
+.srvstats .st span{color:var(--dim)}
+.srvstats .st span,.srvstats .st b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srvstats .st b{font-weight:500}
+.srvrow .acts{margin-top:0;flex-wrap:nowrap;align-items:center;overflow:hidden}
+.cmdrow{display:flex;align-items:center;gap:6px;margin-top:6px}
+.cmdrow code{flex:1;min-width:0;font-size:11px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere;word-break:break-all}
+.cmdrow button{flex:none;font-size:11px;padding:4px 9px}
+#settings .foot .danger{color:var(--bad)}
+
+/* v1.7.17 文件管理（终端标题栏「文件」）：电脑上大弹窗，手机上满屏（沿用 .sheet 手机规则） */
+.termbar button:not(.icon){font-size:11px;padding:3px 10px}
+@media (min-width:641px){
+  #fmbox .sheet,#fmedit .sheet{width:min(900px,calc(100vw - 48px));height:min(86vh,900px)}
+}
+#fmbox .sheet .body{display:flex;flex-direction:column;min-height:0;flex:1}
+.fmbar{display:flex;gap:6px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+.fmbar input[type=text]{flex:1;min-width:0}
+.fmbar button{font-size:11px;padding:4px 10px}
+.fmlist{flex:1;min-height:0;overflow:auto;border:1px solid var(--line);border-radius:6px}
+.fmrow{display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.fmrow:last-child{border-bottom:0}
+.fmrow{content-visibility:auto;contain-intrinsic-size:auto 44px}
+.fmmore{display:block;width:100%;margin:6px 0;font-size:12px}
+.fmname{display:flex;align-items:center;gap:6px;flex:1 1 200px;min-width:0;background:transparent;border:0;padding:2px 0;text-align:left;color:var(--text);cursor:pointer}
+.fmname span{overflow:hidden;text-overflow:ellipsis;white-space:pre}
+.fmname svg{width:16px;height:16px;flex:none;fill:none;stroke:var(--dim);stroke-width:2}
+.fmname.dir svg{stroke:var(--accent)}
+@media (hover:hover){.fmname:hover span{color:var(--accent)}}
+.fmmeta{color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.fmacts{display:flex;gap:4px;margin-left:auto}
+.fmacts button{font-size:11px;padding:3px 8px}
+.fmacts button.danger{color:#e58e8a}
+#fmedit .sheet .body{display:flex;flex:1;min-height:0;padding:0}
+#fmeText{flex:1;width:100%;min-height:0;height:auto;resize:none;border:0;border-radius:0;padding:10px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;white-space:pre;tab-size:4}
+.hintline.bad{color:var(--bad)}
+@media (max-width:640px){
+  .fmname{flex-basis:100%}
+  .fmmeta{flex:1}
+  #fmeText{font-size:16px}
+}
+
+/* v1.7.17 防火墙管理 */
+.card .top .fwmgrbtn{margin-left:auto;font-size:11px;padding:4px 9px}
+.fwsec{margin-top:16px}
+.fwsec h3{font-size:12px;font-weight:600;margin:0 0 8px;display:flex;align-items:center;gap:8px}
+.fwbtns{display:flex;flex-wrap:wrap;gap:6px}
+.fwbtns button{font-size:11px;padding:5px 10px}
+#fwmgrBody .drow button,#fwkeysBody .drow button{font-size:11px;padding:3px 8px}
+#fwkeysBody .fwbtns{align-items:center}
+#fwkeysBody .fwbtns .grow{flex:1 1 0}
+#fwkeysBody .drow .danger{color:#e58e8a}
+#fwkeysBody .drow b{font-weight:600}
+#fwpm .sheet,#fwf2b .sheet{width:min(420px,calc(100vw - 48px))}
+/* 手机端端口限制/Fail2ban 表单铺满整屏（与其它 VPS 弹窗一致）：原宽度规则漏到手机上会把内容挤在左侧、右侧露 48px 底层页面 */
+@media (max-width:640px){ #fwpm .sheet,#fwf2b .sheet{width:100%} }
+@media (min-width:641px){ #fwpm .sheet,#fwf2b .sheet{min-height:0} }
+@media (max-width:640px){ .fwbtns button{flex:1 1 calc(50% - 6px)} #fwkeysBody .fwbtns button{flex:0 0 auto} }
+
+/* v1.7.21：「VPS / 设置」的 12 小时安全验证窗（小、居中；手机上也不占满屏） */
+#unlockbox.modal{padding:20px;align-items:center;justify-content:center}
+#unlockbox .sheet{height:auto;max-height:78vh;min-height:0;width:min(380px,calc(100vw - 40px));border-radius:6px;border:1px solid var(--line)}
+#unlockbox .sheet .body{flex:none}
+#unlockbox .sheet .foot{border-radius:0 0 6px 6px}
+#unlockbox .hint{margin:0 0 14px}
+.pkst{color:var(--dim);font-size:11px;text-align:center;margin-top:8px}
+.unlockalt{margin-top:10px;text-align:center}
+.linkbtn{background:none;border:0;color:var(--accent);font-size:11px;padding:4px;cursor:pointer}
+.linkbtn:active{opacity:.7}
+button.wide{width:100%;justify-content:center;padding:9px}
+.unlockerr{color:var(--bad);font-size:11px;min-height:14px;margin-top:10px}
+
+/* v1.7.21：SSH 机器卡片（跟 VPS 卡片同一个 .card 底子，地址一行等宽） */
+.sshrow{margin-bottom:8px}
+.sshrow .addr{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;
+  color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:6px}
+/* SSH 模式标记固定宽度，名字再长先省略名字，按钮不被挤走 */
+.termbar #tvMode{flex:0 0 auto}
+
+/* v1.7.23 新终端选择器：VPS / SSH 两组 */
+.tpgrp{margin-bottom:12px}
+.tpgrp h3{font-size:12px;color:var(--dim);font-weight:600;margin:0 0 6px}
+.tprow{display:flex;align-items:center;gap:8px;min-height:40px;padding:4px 0;border-bottom:1px solid var(--line);min-width:0}
+.tprow:last-child{border-bottom:0}
+.tprow .dot{flex:0 0 8px}
+.tprow .tpn{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.tprow .tpn b,.tprow .tpn small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tprow .tpn b{font-weight:600}
+.tprow .tpn small{font-size:11px;color:var(--dim)}
+.tprow .badge{flex:0 0 auto}
+.tprow button{flex:0 0 auto;min-height:32px}
+/* v1.7.25：终端「常用命令」弹窗，贴在快捷键栏上方（键盘弹起时栏在键盘上方，弹窗跟着） */
+.termcmds{position:absolute;right:6px;bottom:45px;z-index:3;width:min(340px,calc(100% - 12px));max-height:min(62%,440px);display:flex;flex-direction:column;
+  background:#161a21;border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.55);overflow:hidden}
+.termcmds[hidden]{display:none}
+.tcm-list{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:6px}
+.tcm-list button,.tcm-bar button,.tcm-add button{touch-action:manipulation;-webkit-user-select:none;user-select:none}
+.tcm-list button{min-width:0;height:34px;padding:0 8px;text-align:left;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tcm-list button.own{border-color:#34506e}
+.tcm-list button.join{grid-column:1/-1;color:var(--accent,#4ea1ff)}
+.tcm-list button.off{opacity:.4;text-decoration:line-through}
+.tcm-add{display:flex;gap:5px;padding:6px;border-top:1px solid var(--line)}
+.tcm-add[hidden]{display:none}
+.tcm-add input{min-width:0;margin:0;font-size:16px;padding:5px 7px}
+.tcm-add #tcmName{flex:0 0 30%}
+.tcm-add #tcmCmd{flex:1 1 auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tcm-add #tcmUrlIn{flex:1 1 auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tcm-add button{flex:0 0 auto}
+.tcm-bar{display:flex;align-items:center;gap:6px;padding:5px 6px;border-top:1px solid var(--line);background:#12151a}
+.tcm-bar .spacer{flex:1}
+.tcm-bar button{height:30px;padding:0 12px;font-size:12px}
+.tcm-bar button.on{color:#0b0e12;background:var(--accent,#4ea1ff);border-color:var(--accent,#4ea1ff)}
+
+/* WARP 节点卡片（v1.7.29）：链接框 + endpoint 优选结果 */
+.card .share{margin-top:8px;overflow-wrap:anywhere;word-break:break-all}
+.card .wprobe{margin-top:9px;border-top:1px solid var(--line);padding-top:9px}
+.card .wprobe .hint{margin:0 0 8px}
+.card .wprobe .wpres{display:flex;gap:6px;flex-wrap:wrap}
+.card .wprobe .wpres button{font-size:11px;padding:4px 9px}
+/* v1.7.36：WARP 卡片按钮固定三行网格，任何屏宽都不换行；文字放不下就省略号 */
+.card .wacts{display:grid;gap:6px;margin-top:9px}
+.card .wrow{display:grid;grid-template-columns:repeat(var(--n,2),minmax(0,1fr));gap:6px}
+.card .wrow button{min-width:0;width:100%;height:28px;line-height:18px;justify-content:center;font-size:11px;padding:4px 4px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;text-align:center;
+  -webkit-tap-highlight-color:transparent}
+.card .wrow button.icon{display:flex;align-items:center;justify-content:center;
+  background:#222833;border-color:var(--line);color:var(--dim);padding:4px}
+.card .wrow button:focus{outline:none}
+.card .wrow button:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
+/* 触屏没有真正的悬停：点过的按钮不留高亮边框 */
+@media (hover:none){
+  .card .wrow button:hover:not(:disabled){border-color:var(--line)}
+  .card .wrow button.icon:hover:not(:disabled){color:var(--dim)}
+  .card .wprobe .wpres button:hover:not(:disabled){border-color:var(--line)}
+}
+@media (max-width:360px){.card .wrow button{font-size:10px;padding:4px 1px}}
+/* 手机弹窗修复：锁住底层页面防滚动穿透（地址栏收起导致弹窗被顶出屏幕/横向错位）、弹窗高度跟随 fixed 容器而非 100dvh、首个分区不画分隔线 */
+html{max-width:100%;overflow-x:hidden}
+body{max-width:100%;overflow-x:clip}
+/* 手机上整页只许上下滑：横向拖动不再带着整个面板左右晃（可横滑的标签栏等滚动容器自己不受影响） */
+body{touch-action:pan-y pinch-zoom}
+html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body{overflow:hidden;overscroll-behavior:none}
+.sheet .body{overscroll-behavior:contain}
+.sheet .head,.sheet .foot{flex:none}
+@media (max-width:640px){
+  .sheet{height:100%;max-height:100%}
+  .tbox .sheet,#ngxsite .sheet{height:100%}
+}
+#ncSrvWrap[hidden]+#ncResult[hidden]+#ncProtoSec,
+.sheet .body>.sec:first-child{border-top:0;margin-top:0;padding-top:0}
+/* 手机上自定义下拉与输入框同字号同高（输入框为防 iOS 缩放已是 16px，下拉原来只有 12px，表单里一大一小） */
+@media (max-width:640px){ .dsel-btn{font-size:16px} }
+/* 系统页：概览格子与下面服务卡片之间留缝（原来贴在一起） */
+#sysinfo{margin-bottom:8px}
+/* cf隧道卡片的「更新」与其他服务卡片按钮同尺寸 */
+.card .qupd button{font-size:11px;padding:4px 9px}
+/* 偷自己伪装站操作按钮：两行等宽网格 */
+.ssacts{display:grid;gap:8px;margin-top:4px}
+.ssacts button{justify-content:center;padding-left:4px;padding-right:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 手机全屏弹窗：铺满整个视口（inset:0 + height:auto，跟随浏览器动态视口）。
+   之前用 height:100svh 定高，地址栏收起时 100svh 小于实际视口，弹窗底部悬空、漏出底层页面（2026-12-18 截图）。
+   VPS 弹窗（srv*/ssh*/term*/fw*/fm*/unlockbox）底栏保持原有样式不变。 */
+@media (max-width:640px){
+  .modal{inset:0;height:auto;overscroll-behavior:contain;touch-action:pan-y}
+  #srvbox .sheet .foot,#srvadd .sheet .foot,#srvedit .sheet .foot,#srvrev .sheet .foot,#sshbox .sheet .foot,#sshedit .sheet .foot,#termpick .sheet .foot,#fwf2b .sheet .foot{
+    position:relative;padding:10px 26px calc(10px + 2.5svh + env(safe-area-inset-bottom)) 10px}
+}
+
+/* v1.7.59 Cloudflare 管理（#cfmanage 及 #cfmtunnew/#cfmtundetail/#cfmtunroute/#cfmdnsdetail/#cfmdnsform/#cfmornew）
+   手机优先：卡片分组、键值对齐、长域名/ID 自动换行、底部两键等宽对称。 */
+@media (min-width:641px){ #cfmanage .sheet{width:min(760px,calc(100vw - 40px))} }
+#cfmanage .sheet .body{padding:12px;display:flex;flex-direction:column;gap:12px}
+#cfmbody>*{flex:0 0 auto}
+.cfcred{border:1px solid var(--line);border-radius:10px;background:#12161d;padding:11px 12px;min-width:0}
+.cfcred>h3{font-size:11px;font-weight:600;color:var(--dim);margin:0 0 8px;letter-spacing:.4px}
+.cfcred .field{margin:0}
+.cfempty{border:1px dashed var(--line);border-radius:10px;padding:16px 12px;text-align:center;color:var(--dim);font-size:12px;line-height:1.6}
+.cfempty b{display:block;color:var(--text);font-size:13px;margin-bottom:4px}
+.cfnav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0}
+.cfnav button{flex-direction:column;gap:3px;min-width:0;min-height:56px;padding:9px 6px;justify-content:center;
+  border-radius:10px;white-space:normal;line-height:1.25;background:#16212d;border:1px solid rgba(74,158,218,.35);color:var(--text)}
+.cfnav button b{font-size:12px;font-weight:600;color:#8cc6ee}
+.cfnav button small{font-size:10px;font-weight:400;opacity:.72}
+.cfsec-head{display:flex;align-items:center;gap:8px;margin:2px 0 8px;min-width:0}
+.cfsec-head h3{font-size:12px;font-weight:600;margin:0;color:var(--text)}
+.cfhint{margin-left:auto;font-size:10px;color:var(--dim);white-space:nowrap}
+.cftoolbar{display:flex;gap:8px;margin-bottom:10px;min-width:0}
+.cftoolbar>button{flex:1 1 0;min-width:0;min-height:36px;justify-content:center;padding:6px 8px;
+  border-radius:8px;font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.cftoolbar>button:first-child{flex:0 0 auto;padding:6px 12px}
+.cftoolbar>button:only-child{flex:1 1 auto}
+.cf-list{gap:8px}
+.cf-list>.hintline{margin-top:0}
+.cf-list>.errline{padding:8px 10px;border:1px solid rgba(194,84,80,.35);border-radius:8px;
+  background:rgba(194,84,80,.08);white-space:normal;overflow-wrap:anywhere;line-height:1.55}
+.cfitem{border:1px solid var(--line);border-radius:10px;background:#12161d;padding:10px 12px;min-width:0}
+.cfitem.off{opacity:.62}
+.cfitem-inline{display:flex;align-items:center;gap:10px;padding:10px 12px}
+.cfitem-inline .cfitem-title{flex:1;min-width:0}
+.cfitem-inline button{flex:none;min-width:76px;min-height:34px;justify-content:center;border-radius:8px}
+.cfitem-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.cfitem-title{font-weight:600;font-size:13px;min-width:0;overflow-wrap:anywhere;line-height:1.45}
+.cfitem-head .grow{flex:1;min-width:0}
+.cfid{font-size:10px;color:var(--dim);margin-top:4px;overflow-wrap:anywhere;line-height:1.5}
+.cfitem-body{margin-top:7px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.cfkv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 10px;font-size:11px;line-height:1.55;align-items:start;min-width:0}
+.cfkv>span{color:var(--dim);white-space:nowrap}
+.cfkv>b{font-weight:500;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.cfkv-bad>b{color:var(--bad)}
+.cfval{font-size:12px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere;word-break:break-word;color:var(--text)}
+.cfbadges{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.cfbadges .badge{white-space:normal}
+.cfitem .badge{white-space:normal}
+.cfitem-acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:8px;margin-top:10px}
+.cfitem-acts button{min-width:0;min-height:36px;justify-content:center;padding:6px 8px;border-radius:8px;
+  font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cfitem-acts.solo{grid-template-columns:minmax(92px,auto);justify-content:end}
+.cfitem-acts .danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
+.cfactions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.cfactions button{min-height:40px;justify-content:center;border-radius:8px;font-size:13px}
+.cfactions .danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
+.cfcard{border:1px solid var(--line);border-radius:10px;background:#12161d;padding:11px 12px;margin-bottom:10px;min-width:0}
+.cfcard>h3{font-size:12px;margin:0 0 9px;color:var(--text);display:flex;align-items:center;gap:7px}
+.cfcard .field{margin-bottom:10px}
+.cfcard .field:last-child{margin-bottom:0}
+.cfsslrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end;margin-top:9px}
+.cfsslrow .field{margin:0}
+.cfsslrow button{min-height:36px;justify-content:center;padding:6px 12px;border-radius:8px;white-space:nowrap}
+.cfmanbtn{margin-bottom:10px}
+.cfmanbtn button{min-height:34px;flex:1;justify-content:center;border-radius:8px;font-size:12px}
+.cfmodal .sheet .body>.cfcard:last-child{margin-bottom:0}
+.cfmodal .row2{gap:10px;margin-bottom:10px}
+.cfmodal .row2 .field{margin-bottom:0}
+.cfmodal .row2:last-child{margin-bottom:0}
+.cfmodal .sheet .body{padding:12px}
+@media (max-width:360px){
+  .cfnav button b{font-size:11px}
+  .cfnav button small{font-size:9px}
+  .cfsslrow{grid-template-columns:1fr}
+  .cfsslrow button{width:100%}
+}
+
+/* v1.7.59 添加节点（#nodecreate）：散乱分隔线升级为圆角暗底卡片分组 + 小标题 */
+#nodecreate .sheet .body{padding:12px;display:flex;flex-direction:column;gap:10px}
+#nodecreate .sheet .body>*{flex:0 0 auto}
+#nodecreate #ncHy2Wrap{display:flex;flex-direction:column;gap:10px}
+#nodecreate .fgrp{margin:0;border:1px solid var(--line);border-radius:10px;background:#12161d;padding:12px}
+#nodecreate .fgrp>h3{font-size:12px;font-weight:600;color:var(--text);margin:0 0 10px;
+  display:flex;align-items:center;gap:7px;line-height:1.4}
+#nodecreate .fgrp>h3::before{content:"";width:3px;height:12px;border-radius:2px;background:var(--accent);flex:none}
+#nodecreate .fgrp>h3 .dim{font-weight:400;font-size:11px}
+#nodecreate .fgrp .fgrp{background:#0e1116;border:1px solid var(--line);border-radius:8px;padding:10px;margin:10px 0 0}
+#nodecreate .field{margin-bottom:10px}
+#nodecreate .field>span{font-size:11px;margin-bottom:5px}
+#nodecreate .field:last-child,#nodecreate .nclast{margin-bottom:0}
+#nodecreate .ncgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:10px;align-items:start;min-width:0}
+#nodecreate .ncgrid>.field,#nodecreate .ncgrid>div>.field,#nodecreate .ncgrid>div{margin-bottom:0;min-width:0}
+#nodecreate .nccheck{margin:2px 0 10px}
+#nodecreate .ncquick{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+#nodecreate .ncquick button{min-height:30px;padding:3px 9px;font-size:11px;border-radius:7px;white-space:nowrap}
+#nodecreate .ncsub{margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)}
+#nodecreate .ncsub:first-child,#nodecreate .ncsub.ncf{margin-top:0;padding-top:0;border-top:0}
+#nodecreate .chk{font-size:12px;line-height:1.5}
+#nodecreate .hintline{margin-top:8px;line-height:1.6}
+#nodecreate .srvres{margin:0}
+/* v1.7.63：传输/TLS/Reality 细项与出站/嗅探/限额默认折叠，第一屏保持清爽 */
+#nodecreate .ncdetails>summary{list-style:none;cursor:pointer;font-size:12px;font-weight:600;color:var(--text);
+  display:flex;align-items:center;gap:7px;line-height:1.4}
+#nodecreate .ncdetails>summary::-webkit-details-marker{display:none}
+#nodecreate .ncdetails>summary::before{content:"";width:3px;height:12px;border-radius:2px;background:var(--accent);flex:none}
+#nodecreate .ncdetails>summary::after{content:"展开";margin-left:auto;flex:none;font-size:11px;font-weight:400;color:var(--dim)}
+#nodecreate .ncdetails[open]>summary::after{content:"收起"}
+#nodecreate .ncdetails[open]>summary{margin-bottom:10px}
+#nodecreate .ncdetails>summary .dim{font-weight:400;font-size:11px}
+.certfp{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:#0e1116;padding:9px 10px;font-size:11px;line-height:1.55}
+.certfp .fplabel{color:var(--dim);font-size:10px;margin-bottom:2px}
+.certfp .fpval{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;color:var(--text)}
+.certfp .fprow{margin-top:6px}
+.certfp .fpbtns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.certfp .fpbtns button{flex:1 1 40%;min-height:34px;padding:6px 8px;font-size:11px;border-radius:8px}
+.certfp .fphint{color:var(--dim);line-height:1.6}
+#certs .certfp{margin-top:8px;background:#0e1116}
+#nodebody .certfp{margin-top:8px;background:#0e1116}
+/* v1.7.60：全站非 VPS 弹窗底栏统一成图 1（添加入站）的等宽大按钮风格：
+   左右对称 12px 边距、可见按钮等宽撑满、隐藏按钮/占位 spacer 不占位、单按钮整行；
+   端口管理 #fwmanage、放行端口 #fwalllow、端口流量网速 新增/修改 #fwpm 也并入本规则；
+   其余 VPS 弹窗（#srvbox/#srvadd/#srvedit/#srvrev/#sshbox/#sshedit/#termpick/#fwmgr/
+   #fwkeys/#fwf2b/#fmbox/#fmedit/#unlockbox）用 :not() 严格排除。 */
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox) .sheet .foot{
+  display:flex;flex-wrap:wrap;align-items:stretch;gap:10px;
+  padding:10px 12px calc(12px + env(safe-area-inset-bottom));
+}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox) .sheet .foot>.spacer{display:none}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox) .sheet .foot>button{
+  flex:1 1 0;min-width:0;width:auto;min-height:42px;padding:10px 14px;
+  justify-content:center;border-radius:10px;font-size:14px;font-weight:500;
+  overflow:hidden;text-overflow:ellipsis;
+}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox) .sheet .foot>.count:not(:empty){
+  flex:1 1 100%;min-width:0;margin:0;white-space:normal;line-height:1.5;text-align:left;
+}
