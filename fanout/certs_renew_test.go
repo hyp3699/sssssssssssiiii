@@ -1113,11 +1113,7 @@ func TestIssueIPCertUsesHardenedPort80Flow(t *testing.T) {
 // ---- sb.sh 内嵌脚本与 Go 常量保持一致，且不再是 exit 0 的空恢复 ----
 
 func TestSbShHardenedPort80ScriptsMatchGo(t *testing.T) {
-	sb, err := os.ReadFile("sb.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := string(sb)
+	orig := readMainScript(t)
 	extractAll := func(marker string) []string {
 		var out []string
 		sep := "<<'" + marker + "'\n"

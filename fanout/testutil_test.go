@@ -16,6 +16,17 @@ import (
 	"time"
 )
 
+// readMainScript 读取仓库唯一的主脚本 scripts/sing-box-08.sh（fanout/sb.sh 副本已删除）。
+// 文件缺失时直接失败，不跳过契约测试。
+func readMainScript(t *testing.T) string {
+	t.Helper()
+	blob, err := os.ReadFile("../scripts/sing-box-08.sh")
+	if err != nil {
+		t.Fatalf("读取 ../scripts/sing-box-08.sh 失败: %v", err)
+	}
+	return string(blob)
+}
+
 // testSelfSignedCert 生成一张自签证书给测试用（仿 sb.sh 生成的 cert.pem / private.key）。
 func testSelfSignedCert(t *testing.T, serverName string) (certFile, keyFile string) {
 	t.Helper()

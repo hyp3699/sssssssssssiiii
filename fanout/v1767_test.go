@@ -452,11 +452,7 @@ func TestV1767Release80ExcludeDockerAndSbTraps(t *testing.T) {
 	if !strings.Contains(release80Script, "docker|docker.service") {
 		t.Fatal("release_80.sh discover_services 未排除 docker.service")
 	}
-	sb, err := os.ReadFile("sb.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(sb)
+	body := readMainScript(t)
 	// 新版 sb.sh 在恢复 80 端口服务后还会 _reset_int_trap 还原主循环的 Ctrl+C 处理。
 	want := `trap '"$restore_80" >/dev/null 2>&1; _reset_int_trap; red "已取消，正在恢复 80 端口服务"; exit 130' INT TERM`
 	if got := strings.Count(body, want); got < 2 {

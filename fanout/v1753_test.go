@@ -233,19 +233,16 @@ func TestExpireDaysLeftLastHour(t *testing.T) {
 // 细节：sb.sh 内嵌 SPEEDPY 与 speed_limit_sync.py 必须一致，
 // 防菜单操作把面板装的新版覆盖回旧版。
 func TestSbShSpeedPyInSync(t *testing.T) {
-	sh, err := os.ReadFile("sb.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
+	sh := readMainScript(t)
 	py, err := os.ReadFile("speed_limit_sync.py")
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := strings.Index(string(sh), "<<'SPEEDPY'\n")
+	start := strings.Index(sh, "<<'SPEEDPY'\n")
 	if start < 0 {
 		t.Fatal("sb.sh 里找不到 SPEEDPY heredoc")
 	}
-	rest := string(sh)[start+len("<<'SPEEDPY'\n"):]
+	rest := sh[start+len("<<'SPEEDPY'\n"):]
 	end := strings.Index(rest, "\nSPEEDPY\n")
 	if end < 0 {
 		t.Fatal("sb.sh 里 SPEEDPY heredoc 没结束")
