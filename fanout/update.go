@@ -166,11 +166,17 @@ func assetArch() string {
 	}
 }
 
-// fetchLatestRelease 拉取最新 release 元数据。
-// 不能用 /releases/latest：同一个仓库里还有 sing-box 的 -xhttp-limiter Release，
-// 那个才是“最新”；这里列最近 30 条，筛出最新一条正式 fanout-v* Release。
-func fetchLatestRelease() (*releaseInfo, error) {
-	url := fmt.Sprintf("%s/repos/%s/releases?per_page=30", strings.TrimRight(githubAPI, "/"), updateRepo)
+// 同仓库同时放 fanout 与 sing-box 的 Release，发版多了以后单页可能全是
+// 另一类 Release，所以每页取满 100 条并支持安全翻页。
+const releasePageSize = 100
+
+// releaseMaxPages 是最多翻几页（5 页 × 100 条），防止异常情况下无限翻页。
+const releaseMaxPages = 5
+
+// fetchReleasePage 取 repo 的 releases 列表第 page 页（每页 releasePageSize 条）。
+func fetchReleasePage(repo string, page int) ([]releaseInfo, error) {
+	url := fmt.Sprintf("%s/repos/%s/releases?per_page=%d&page=%d",
+		strings.TrimRight(githubAPI, "/"), repo, releasePageSize, page)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -191,11 +197,27 @@ func fetchLatestRelease() (*releaseInfo, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return nil, err
 	}
-	rel := pickFanoutRelease(list)
-	if rel == nil {
-		return nil, fmt.Errorf("没有找到 %s* 的正式 Release", updateTagPrefix)
+	return list, nil
+}
+
+// fetchLatestRelease 拉取最新 release 元数据。
+// 不能用 /releases/latest：同一个仓库里还有 sing-box 的 -xhttp-limiter Release，
+// 那个才是“最新”；这里每页 100 条、最多翻 5 页，筛出最新一条正式 fanout-v* Release，
+// 命中或返回不足一页就停。
+func fetchLatestRelease() (*releaseInfo, error) {
+	for page := 1; page <= releaseMaxPages; page++ {
+		list, err := fetchReleasePage(updateRepo, page)
+		if err != nil {
+			return nil, err
+		}
+		if rel := pickFanoutRelease(list); rel != nil {
+			return rel, nil
+		}
+		if len(list) < releasePageSize {
+			break
+		}
 	}
-	return rel, nil
+	return nil, fmt.Errorf("没有找到 %s* 的正式 Release", updateTagPrefix)
 }
 
 // checkUpdate 比对当前版本与最新 release。

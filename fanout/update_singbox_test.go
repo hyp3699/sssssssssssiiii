@@ -296,3 +296,116 @@ func TestStartUpdateJobRejectsConcurrent(t *testing.T) {
 		t.Errorf("前一个作业结束后应能再启动: %v", err)
 	}
 }
+
+// fetchSingboxReleases 每页 100 条；第一页被 fanout-v* 占满时继续翻页，
+// 草稿/预发布的 -xhttp-limiter 不算命中，不会让翻页提前停下。
+func TestFetchSingboxReleasesPaginates(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+	var pages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/hyp3699/sssssssssssiiii/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		if pp := r.URL.Query().Get("per_page"); pp != "100" {
+			t.Errorf("per_page 应为 100，实际 %q", pp)
+		}
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		var out []map[string]any
+		if page == "1" {
+			for i := 0; i < 98; i++ {
+				out = append(out, map[string]any{"tag_name": "fanout-v1.7.68"})
+			}
+			out = append(out, map[string]any{"tag_name": "v1.14.11-xhttp-limiter", "draft": true})
+			out = append(out, map[string]any{"tag_name": "v1.14.11-xhttp-limiter", "prerelease": true})
+		} else {
+			out = append(out, map[string]any{"tag_name": "v1.14.10-xhttp-limiter"})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	githubAPI = srv.URL
+	rels, err := fetchSingboxReleases()
+	if err != nil {
+		t.Fatalf("fetchSingboxReleases: %v", err)
+	}
+	if rel := pickSingboxRelease(rels); rel == nil || rel.TagName != "v1.14.10-xhttp-limiter" {
+		t.Fatalf("应翻到第 2 页找到 v1.14.10-xhttp-limiter，实际 %+v", rel)
+	}
+	if len(pages) != 2 || pages[0] != "1" || pages[1] != "2" {
+		t.Fatalf("应依次请求第 1、2 页，实际 %v", pages)
+	}
+}
+
+// 第一页命中目标后不再翻第 2 页（即使第一页刚好 100 条）。
+func TestFetchSingboxReleasesStopsOnHit(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		out := make([]map[string]any, 0, 100)
+		for i := 0; i < 99; i++ {
+			out = append(out, map[string]any{"tag_name": "fanout-v1.7.68"})
+		}
+		out = append(out, map[string]any{"tag_name": "v1.14.10-xhttp-limiter"})
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	githubAPI = srv.URL
+	rels, err := fetchSingboxReleases()
+	if err != nil {
+		t.Fatalf("fetchSingboxReleases: %v", err)
+	}
+	if rel := pickSingboxRelease(rels); rel == nil || rel.TagName != "v1.14.10-xhttp-limiter" {
+		t.Fatalf("第一页就应命中目标，实际 %+v", rel)
+	}
+	if requests != 1 {
+		t.Fatalf("命中后不应再翻页，实际请求 %d 次", requests)
+	}
+}
+
+// 返回不足 100 条即到底；每页都满且没命中时最多翻 5 页。
+func TestFetchSingboxReleasesStopsAtShortPageAndMaxPages(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"tag_name": "fanout-v1.7.68"}})
+	}))
+	githubAPI = srv.URL
+	rels, err := fetchSingboxReleases()
+	srv.Close()
+	if err != nil || len(rels) != 1 {
+		t.Fatalf("不足一页应正常返回 1 条，实际 %d 条 err=%v", len(rels), err)
+	}
+	if requests != 1 {
+		t.Fatalf("不足一页应立即停止，实际请求 %d 次", requests)
+	}
+
+	requests = 0
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		out := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			out = append(out, map[string]any{"tag_name": "fanout-v1.7.68"})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv2.Close()
+	githubAPI = srv2.URL
+	rels, err = fetchSingboxReleases()
+	if err != nil {
+		t.Fatalf("fetchSingboxReleases: %v", err)
+	}
+	if len(rels) != 500 {
+		t.Fatalf("最多应翻 5 页共 500 条，实际 %d 条", len(rels))
+	}
+	if requests != 5 {
+		t.Fatalf("最多应请求 5 页，实际 %d 次", requests)
+	}
+}

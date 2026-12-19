@@ -1,17 +1,13 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 )
 
 // 系统页 sing-box 网页更新（v1.5.24）：只升版本号，版本类型不变——
@@ -107,30 +103,23 @@ func singboxCurrentVersion() (string, error) {
 	return v, nil
 }
 
-// fetchSingboxReleases 拉 ssssssssssiiii 的 releases 列表（最新 10 个）。
+// fetchSingboxReleases 拉 ssssssssssiiii 的 releases 列表：每页 100 条、最多翻 5 页，
+// 避免面板 fanout-v* 发版多了把 sing-box 的 Release 挤出首页；
+// 已经挑到可用的 -xhttp-limiter 正式版，或返回不足一页（到底了）就停。
+// 草稿/预发布的 -xhttp-limiter 不算命中，会继续往下翻。
 func fetchSingboxReleases() ([]releaseInfo, error) {
-	url := githubAPI + "/repos/" + singboxRepo + "/releases?per_page=10"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
+	var all []releaseInfo
+	for page := 1; page <= releaseMaxPages; page++ {
+		rels, err := fetchReleasePage(singboxRepo, page)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rels...)
+		if pickSingboxRelease(all) != nil || len(rels) < releasePageSize {
+			break
+		}
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "fanout-updater")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
-	}
-	var rels []releaseInfo
-	if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
-		return nil, err
-	}
-	return rels, nil
+	return all, nil
 }
 
 // pickSingboxRelease 从 releases 列表里挑最新 -xhttp-limiter 正式版：

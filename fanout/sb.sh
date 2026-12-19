@@ -4577,7 +4577,7 @@ install_singbox() {
     chmod 755 "${work_dir}"
     # 下载sing-box,cloudflared
     latest_tag=$(curl -fsSL --connect-timeout 10 --max-time 30 \
-    "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases" |
+    "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" |
     jq -r '[.[] |
         select(.prerelease==false) |
         select(.draft==false) |
@@ -16589,7 +16589,7 @@ _fanout_goarch() {
 # 非 draft/prerelease、tag_name 以 fanout-v 开头的最新一条，返回完整 tag（如 fanout-v1.7.68）。
 _fanout_latest_tag() {
     curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
-        "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=30" 2>/dev/null |
+        "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" 2>/dev/null |
         python3 -c 'import json, sys
 try:
     rels = json.load(sys.stdin)

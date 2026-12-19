@@ -177,8 +177,8 @@ func TestFetchLatestReleaseFiltersFanout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchLatestRelease: %v", err)
 	}
-	if gotPath != "/repos/hyp3699/sssssssssssiiii/releases" || gotPerPage == "" {
-		t.Fatalf("应查询 releases 列表并带分页，实际 path=%q per_page=%q", gotPath, gotPerPage)
+	if gotPath != "/repos/hyp3699/sssssssssssiiii/releases" || gotPerPage != "100" {
+		t.Fatalf("应查询 releases 列表并每页取 100 条，实际 path=%q per_page=%q", gotPath, gotPerPage)
 	}
 	if rel.TagName != "fanout-v1.7.68" {
 		t.Fatalf("应取 fanout-v1.7.68，实际 %q", rel.TagName)
@@ -203,5 +203,89 @@ func TestCheckBinaryVersionFanoutTag(t *testing.T) {
 	}
 	if err := checkBinaryVersion(bin, "fanout-v1.7.69"); err == nil {
 		t.Fatal("版本对不上应拒绝")
+	}
+}
+
+// fetchLatestRelease 每页 100 条；第一页全是别的 Release 时继续翻到第二页。
+func TestFetchLatestReleasePaginates(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+	var pages, perPages []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/hyp3699/sssssssssssiiii/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		perPages = append(perPages, r.URL.Query().Get("per_page"))
+		var out []map[string]any
+		if page == "1" {
+			for i := 0; i < 100; i++ {
+				out = append(out, map[string]any{"tag_name": "v1.14.10-xhttp-limiter"})
+			}
+		} else {
+			out = append(out, map[string]any{"tag_name": "fanout-v1.7.68"})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	githubAPI = srv.URL
+	rel, err := fetchLatestRelease()
+	if err != nil {
+		t.Fatalf("fetchLatestRelease: %v", err)
+	}
+	if rel.TagName != "fanout-v1.7.68" {
+		t.Fatalf("应翻页取到 fanout-v1.7.68，实际 %q", rel.TagName)
+	}
+	if len(pages) != 2 || pages[0] != "1" || pages[1] != "2" {
+		t.Fatalf("应依次请求第 1、2 页，实际 %v", pages)
+	}
+	for i, pp := range perPages {
+		if pp != "100" {
+			t.Fatalf("第 %d 次请求 per_page 应为 100，实际 %q", i+1, pp)
+		}
+	}
+}
+
+// 返回不足 100 条说明到底了，不再翻页。
+func TestFetchLatestReleaseStopsAtShortPage(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"tag_name": "v1.14.10-xhttp-limiter"}})
+	}))
+	defer srv.Close()
+	githubAPI = srv.URL
+	if _, err := fetchLatestRelease(); err == nil {
+		t.Fatal("没有 fanout-v* 时应报错")
+	}
+	if requests != 1 {
+		t.Fatalf("不足一页应立即停止，实际请求 %d 次", requests)
+	}
+}
+
+// 每页都满 100 条且没命中时，最多翻 5 页就停。
+func TestFetchLatestReleaseMaxPages(t *testing.T) {
+	oldAPI := githubAPI
+	defer func() { githubAPI = oldAPI }()
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		out := make([]map[string]any, 0, 100)
+		for i := 0; i < 100; i++ {
+			out = append(out, map[string]any{"tag_name": "v1.14.10-xhttp-limiter"})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+	githubAPI = srv.URL
+	if _, err := fetchLatestRelease(); err == nil {
+		t.Fatal("翻完上限仍没找到 fanout-v* 应报错")
+	}
+	if requests != 5 {
+		t.Fatalf("最多应翻 5 页，实际请求 %d 次", requests)
 	}
 }

@@ -232,7 +232,7 @@ else
   # 先拿最新版本号再按版本号下载：latest/download 的跳转有缓存，刚发版时可能拿到上一版。
   # 同一个仓库里还有 sing-box 的 Release，不能用 /releases/latest；
   # 从列表里筛最新一条非 draft/prerelease 的 fanout-v* Release。
-  TAG=$(curl -fsSL --max-time 15 "https://api.github.com/repos/${REPO}/releases?per_page=30" 2>/dev/null \
+  TAG=$(curl -fsSL --max-time 15 "https://api.github.com/repos/${REPO}/releases?per_page=100" 2>/dev/null \
         | { if command -v python3 >/dev/null 2>&1; then
               python3 -c 'import json, sys
 try:
@@ -306,9 +306,9 @@ EOF
 SB_TAG="${SINGBOX_TAG:-}"
 if [[ -n "${SINGBOX_VERSION:-}" ]]; then SB_TAG="v${SINGBOX_VERSION#v}-xhttp-limiter"; fi
 if [[ -z "$SB_TAG" ]]; then
-  SB_TAG=$(curl -fsSL "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=30" 2>/dev/null \
+  SB_TAG=$(curl -fsSL "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" 2>/dev/null \
     | grep -o '"tag_name": *"v[0-9][^"]*-xhttp-limiter"' | head -1 | sed 's/.*"\(v[^"]*\)"/\1/')
-  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.9-xhttp-limiter
+  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.10-xhttp-limiter
 fi
 SB_ASSET="sing-box-linux-${GOARCH}.tar.gz"
 SB_URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${SB_TAG}/${SB_ASSET}"

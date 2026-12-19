@@ -110,7 +110,7 @@ get_latest_prerelease() {
 }
 get_latest_xhttp_v2rayapi() {
     curl -fsSL \
-        "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases" |
+        "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" |
     jq -r '[.[] |
         select(.prerelease==false) |
         select(.draft==false) |

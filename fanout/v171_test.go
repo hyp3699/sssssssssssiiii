@@ -774,9 +774,18 @@ func TestV171AgentInstallPieces(t *testing.T) {
 	if !strings.Contains(string(sh), "--agent") || !strings.Contains(string(sh), "agent install") {
 		t.Fatal("install.sh 应支持 --agent")
 	}
-	wf, _ := os.ReadFile(".github/workflows/release.yml")
-	if !strings.Contains(string(wf), "fanout-agent.service") {
-		t.Fatal("发布包应带 fanout-agent.service")
+	// 打包用的是仓库根目录的 release-fanout.yml（fanout/.github 下的旧 release.yml 已删除）；
+	// 单独拷出 fanout 目录测试时可能两者都不在，跳过这条发布包检查。
+	wf, err := os.ReadFile("../.github/workflows/release-fanout.yml")
+	if os.IsNotExist(err) {
+		wf, err = os.ReadFile(".github/workflows/release.yml")
+	}
+	if err == nil {
+		if !strings.Contains(string(wf), "fanout-agent.service") {
+			t.Fatal("发布包应带 fanout-agent.service")
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("读取发布工作流失败: %v", err)
 	}
 	if h := firewallOpenHint(24999); !strings.Contains(h, "24999") {
 		t.Fatalf("放行命令: %s", h)
