@@ -1,0 +1,141 @@
+name: Release fanout panel
+
+# fanout 面板的 Release 统一用 fanout-v* tag（如 fanout-v1.7.68），
+# 与同仓库 sing-box 的 vX.Y.Z-xhttp-limiter Release 分开：
+# 更新器从 releases 列表里只筛 fanout-v*，不会把 sing-box 当成面板新版，
+# 也不会互相顶掉 /releases/latest。
+on:
+  push:
+    tags:
+      - 'fanout-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag（fanout-vX.Y.Z；只填 vX.Y.Z 会自动补 fanout- 前缀）'
+        required: true
+        default: ''
+
+permissions:
+  contents: write
+
+# Two runs must not race on the same release/tag: queue instead of cancelling.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build fanout (${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.tag.outputs.release_tag }}
+      version: ${{ steps.tag.outputs.version }}
+    strategy:
+      matrix:
+        include:
+          - goarch: amd64
+          - goarch: arm64
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: tag
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="${INPUT_TAG//[[:space:]]/}"
+          fi
+          # 允许手动只填 vX.Y.Z，统一补上 fanout- 前缀
+          if [[ "$TAG" == v* ]]; then
+            TAG="fanout-$TAG"
+          fi
+          if [[ "$TAG" != fanout-v* ]]; then
+            echo "ERROR: tag must look like fanout-vX.Y.Z (got '$TAG')" >&2
+            exit 1
+          fi
+          # 注入二进制的版本号不带 fanout- 前缀：./fanout -version 输出 "fanout vX.Y.Z"
+          VERSION="${TAG#fanout-}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG version=$VERSION"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: fanout/go.sum
+
+      - name: Build
+        working-directory: fanout
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o fanout .
+          ls -lh fanout
+
+      - name: Package
+        working-directory: fanout
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          tar czf "fanout-linux-${GOARCH}.tar.gz" \
+            fanout install.sh fanout.service fanout-agent.service
+          ls -lh "fanout-linux-${GOARCH}.tar.gz"
+          tar -tzf "fanout-linux-${GOARCH}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fanout-linux-${{ matrix.goarch }}
+          path: fanout/fanout-linux-${{ matrix.goarch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum fanout-linux-amd64.tar.gz fanout-linux-arm64.tar.gz > checksums.txt
+          cat checksums.txt
+          sha256sum -c checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          name: fanout ${{ needs.build.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: false
+          overwrite_files: true
+          body: |
+            fanout ${{ needs.build.outputs.version }}（linux amd64 + arm64）
+          files: |
+            release/fanout-linux-amd64.tar.gz
+            release/fanout-linux-arm64.tar.gz
+            release/checksums.txt
+          fail_on_unmatched_files: true
