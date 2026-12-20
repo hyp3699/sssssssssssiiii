@@ -1062,6 +1062,83 @@ assert(certHTML.includes('<div class="top"><span class="name">node.example.com</
 }
 assert(el('#cfbox').innerHTML.includes('Token abcd'), 'CF 凭证提示（脱敏）');
 
+// ---- v1.7.73：证书列表收进 #certmgr 弹窗，Nginx 栏「测试配置」左边新增「证书」按钮 ----
+{
+  const webGoCert = fs.readFileSync('web.go', 'utf8');
+  const infraStart = webGoCert.indexOf('<section class="pane" id="pane-infra">');
+  const infraEnd = webGoCert.indexOf('</section>', infraStart);
+  const infraHTML = webGoCert.slice(infraStart, infraEnd);
+  const certBtnPos = infraHTML.indexOf('id="certMgrOpen"');
+  const ngxTestPos = infraHTML.indexOf('id="ngxTest"');
+  const ngxReloadPos = infraHTML.indexOf('id="ngxReload"');
+  const ngxNewPos = infraHTML.indexOf('id="ngxNew"');
+  assert(infraStart !== -1 && certBtnPos !== -1 && infraHTML.includes('<button id="certMgrOpen">证书</button>'),
+    '#pane-infra 的 Nginx 栏有「证书」按钮 #certMgrOpen');
+  assert(certBtnPos < ngxTestPos && ngxTestPos < ngxReloadPos && ngxReloadPos < ngxNewPos,
+    '按钮顺序：证书（#certMgrOpen）紧挨在测试配置（#ngxTest）左边，随后重载、反代站点');
+  assert(!infraHTML.includes('id="certs"') && !infraHTML.includes('id="certNew"') && !infraHTML.includes('<h2>证书</h2>'),
+    '#pane-infra 主体不再直接平铺证书标题栏与 #certs/#certNew');
+  assert(infraHTML.includes('id="ngxstatus"') && infraHTML.includes('id="ngxsites"') && infraHTML.includes('id="cfbox"') &&
+    !infraHTML.includes('id="certcount"'), '#pane-infra 只保留 Nginx 与 Cloudflare 两块');
+
+  const mgrStart = webGoCert.indexOf('<div class="modal" id="certmgr">');
+  const mgrEnd = webGoCert.indexOf('<div class="modal" id="certnew">');
+  assert(mgrStart !== -1 && mgrEnd > mgrStart, '有证书管理弹窗 #certmgr');
+  const mgrHTML = webGoCert.slice(mgrStart, mgrEnd);
+  assert(mgrHTML.includes('<div class="sheet">') && mgrHTML.includes('<div class="head">') && mgrHTML.includes('<div class="body">'),
+    '#certmgr 与其它手机弹窗同构：.sheet / .head / .body');
+  assert(mgrHTML.includes('<h2>证书</h2>') && mgrHTML.includes('<span class="count" id="certcount"></span>') &&
+    mgrHTML.includes('data-close="certmgr"'), '#certmgr 头部有「证书」标题、数量 #certcount 与关闭图标');
+  assert(mgrHTML.includes('<div id="certs"></div>'), '证书列表 #certs 在 #certmgr 弹窗内');
+  assert(mgrHTML.includes('class="primary" id="certNew">申请证书</button>'), '「申请证书」#certNew 在 #certmgr 弹窗底栏内');
+  assert(mgrHTML.includes('<div class="foot">') && mgrHTML.includes('<button data-close="certmgr">关闭</button>'),
+    '#certmgr 底栏有「关闭」与「申请证书」两个等宽按钮');
+  const certNewPos = webGoCert.indexOf('<div class="modal" id="certnew">');
+  const certRenewPos = webGoCert.indexOf('<div class="modal" id="certrenew">');
+  assert(mgrStart < certNewPos && certNewPos < certRenewPos,
+    '#certnew / #certrenew 在 DOM 中排在 #certmgr 之后（openModal 追加到 body 末尾时同样后画、层级在上）');
+
+  const certCss = fs.readFileSync('web/admin.css', 'utf8');
+  assert(certCss.includes('#certmgr.modal{padding:20px;align-items:center;justify-content:center}') &&
+    certCss.includes('#certmgr .sheet{width:min(520px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}') &&
+    certCss.includes('#certmgr .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto'),
+    '#certmgr 与 WARP 管理弹窗同款：居中圆角卡片、高度随内容、内容多时 .body 内部滚动不漏底');
+  assert(certCss.includes('#certmgr.modal{padding:10px}') &&
+    certCss.includes('#certmgr .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}'),
+    '#certmgr 手机端居中不铺满整屏（左右留 10px、最高 92svh）');
+  assert(certCss.includes('#pane-infra>.ngxbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:center}') &&
+    certCss.includes('#pane-infra>.ngxbar>.spacer{display:none}') &&
+    certCss.includes('#pane-infra>.ngxbar>button{width:100%;min-width:0;min-height:36px'),
+    '手机窄屏 Nginx 栏 4 个按钮两列两行排齐不溢出（证书 | 测试配置）');
+  const certFootSel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)';
+  assert(!certFootSel.includes(':not(#certmgr)'), '#certmgr 并入全站非 VPS 等宽大按钮底栏规则');
+
+  // 行为：点「证书」打开弹窗，列表与数量正常渲染；从弹窗里开申请/续期子弹窗时叠加在上层，关掉子弹窗回到列表
+  ctx.closeModal('certmgr'); ctx.closeModal('certnew'); ctx.closeModal('certrenew');
+  el('#certMgrOpen').onclick();
+  assert(el('#certmgr').classList.contains('open'), '点 #certMgrOpen 打开 #certmgr 弹窗');
+  assert(el('#certcount').textContent === '3 张', '#certcount 在 renderCerts() 后显示证书数量');
+  assert(el('#certs').innerHTML.includes('node.example.com') && el('#certs').innerHTML.includes('剩 400 天'),
+    '#certmgr 弹窗内的 #certs 正常渲染证书卡片');
+  el('#certNew').onclick();
+  assert(el('#certnew').classList.contains('open') && el('#certmgr').classList.contains('open'),
+    '从 #certmgr 点「申请证书」打开 #certnew 且 #certmgr 留在后面不丢列表');
+  const ch1 = ctx.document.body.children;
+  assert(ch1.lastIndexOf(el('#certmgr')) < ch1.lastIndexOf(el('#certnew')),
+    '#certnew 追加在 #certmgr 之后（同一 z-index 下画在上层）');
+  ctx.closeModal('certnew');
+  assert(!el('#certnew').classList.contains('open') && el('#certmgr').classList.contains('open'),
+    '关闭申请证书弹窗后回到仍打开的 #certmgr 列表');
+  await ctx.openRenewModal('node.example.com');
+  assert(el('#certrenew').classList.contains('open') && el('#certmgr').classList.contains('open'),
+    '从 #certmgr 点续期打开 #certrenew 且 #certmgr 仍在后面');
+  const ch2 = ctx.document.body.children;
+  assert(ch2.lastIndexOf(el('#certmgr')) < ch2.lastIndexOf(el('#certrenew')),
+    '#certrenew 追加在 #certmgr 之后（画在上层）');
+  ctx.closeModal('certrenew'); ctx.closeModal('certmgr');
+  assert(!el('#certmgr').classList.contains('open'), '关闭证书弹窗');
+}
+
 // ---- 系统 ----
 ctx.sysState = {
   overview: { version: 'v1.3.0', singbox_version: '1.14.4', public_ip: '203.0.113.9', hostname: 'vps', node_count: 2, user_count: 1, conf_count: 5, firewall: 'drop' },
@@ -1511,14 +1588,14 @@ assert(adminCss.includes('#updbox .sheet .body'), '更新弹窗 body 不再拉�
 // v1.5.36：隧道的“管理”也改成弹窗，#cfmtundetail（路由列表）与 #cfmtunroute（添加路由表单）
 // 加入同一组豁免；六个 id 共用一条合并的居中规则。
 assert(adminCss.includes('#cfmtunnew.modal,#cfmtundetail.modal,#cfmtunroute.modal,#cfmdnsdetail.modal,#cfmdnsform.modal,#cfmornew.modal{padding:20px'), 'CF 子弹窗在手机端恢复居中（六 id 共用一条规则）');
-assert((adminCss.match(/\.modal\{padding:20px/g) || []).length === 10, '手机端豁免的弹窗是 confirmbox、logbox、updbox、CF 子弹窗组、安全验证窗、二维码弹窗 qrbox、出口导出 ovpnbox、用户详情 submgr、修改订阅域名弹窗 subsitebox 与 WARP 管理弹窗 warpmanage');
+assert((adminCss.match(/\.modal\{padding:20px/g) || []).length === 11, '手机端豁免的弹窗是 confirmbox、logbox、updbox、CF 子弹窗组、安全验证窗、二维码弹窗 qrbox、出口导出 ovpnbox、用户详情 submgr、修改订阅域名弹窗 subsitebox、WARP 管理弹窗 warpmanage 与证书管理弹窗 certmgr');
 {
   // v1.7.60：手机弹窗铺满整个视口，不再用 100svh 定高导致底部漏出底层页面
   assert(!/\.modal\{[^}]*100svh/.test(adminCss), '弹窗不再用 100svh 定高（地址栏收起时底部漏底）');
   assert(adminCss.includes('.modal{inset:0;height:auto;overscroll-behavior:contain;touch-action:pan-y}'), '手机弹窗 inset:0 铺满整个视口');
   const footSel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)';
   assert(adminCss.includes(footSel + ' .sheet .foot{'), '非 VPS 弹窗统一底栏选择器排除所有 VPS 弹窗');
-  for (const id of ['confirmbox', 'updbox', 'promptbox', 'qrbox', 'ovpnbox', 'certrenew', 'cfmtunnew', 'cfmdnsform', 'submgr', 'subsitebox', 'nodecreate', 'settings', 'certnew'])
+  for (const id of ['confirmbox', 'updbox', 'promptbox', 'qrbox', 'ovpnbox', 'certrenew', 'certmgr', 'cfmtunnew', 'cfmdnsform', 'submgr', 'subsitebox', 'nodecreate', 'settings', 'certnew'])
     assert(!footSel.includes(':not(#' + id + ')'), '非 VPS 弹窗不被排除：' + id);
   for (const id of ['fwmanage', 'fwalllow', 'fwpm'])
     assert(!footSel.includes(':not(#' + id + ')'), 'v1.7.61：' + id + ' 不再按 VPS 弹窗排除，改用统一等宽大按钮底栏');

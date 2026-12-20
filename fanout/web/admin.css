@@ -707,3 +707,31 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 .modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox) .sheet .foot>.count:not(:empty){
   flex:1 1 100%;min-width:0;margin:0;white-space:normal;line-height:1.5;text-align:left;
 }
+
+/* v1.7.73：证书列表从 Nginx 页签收进弹窗 #certmgr（与用户详情 / WARP 管理弹窗同款居中卡片：
+   手机端不铺满整屏，高度随内容，内容多时 .body 内部滚动不漏底）。 */
+#certmgr.modal{padding:20px;align-items:center;justify-content:center}
+#certmgr .sheet{width:min(520px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#certmgr .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0;gap:8px;min-width:0}
+#certmgr .sheet .head h2{flex:none}
+#certmgr .sheet .head .icon{flex:none}
+#certmgr .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column;gap:10px}
+#certmgr #certs{display:flex;flex-direction:column;gap:8px}
+#certmgr #certs .card{margin-bottom:0}
+#certmgr .sheet .foot{border-radius:0 0 10px 10px}
+@media (max-width:640px){
+  #certmgr.modal{padding:10px}
+  #certmgr .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}
+  #certmgr .sheet .head{border-radius:12px 12px 0 0}
+  #certmgr .sheet .body{padding:10px;gap:8px}
+  #certmgr .sheet .foot{border-radius:0 0 12px 12px}
+}
+/* v1.7.73：Nginx 栏新增「证书」后共 4 个按钮，手机窄屏排成两列两行：
+   第一行 证书 | 测试配置，第二行 重载 | 反代站点，证书明确在测试配置左边且不溢出。 */
+@media (max-width:640px){
+  #pane-infra>.ngxbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:center}
+  #pane-infra>.ngxbar>h2{grid-column:1}
+  #pane-infra>.ngxbar>#ngxcount{grid-column:2;justify-self:end}
+  #pane-infra>.ngxbar>.spacer{display:none}
+  #pane-infra>.ngxbar>button{width:100%;min-width:0;min-height:36px;justify-content:center;padding:6px 8px;font-size:12px}
+}

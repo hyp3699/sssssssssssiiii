@@ -194,24 +194,17 @@ const indexTemplate = `<!DOCTYPE html>
   </section>
 
   <section class="pane" id="pane-infra">
-    <div class="bar">
+    <div class="bar ngxbar">
       <h2>Nginx</h2>
       <span class="count" id="ngxcount"></span>
       <span class="spacer"></span>
+      <button id="certMgrOpen">证书</button>
       <button id="ngxTest">测试配置</button>
       <button id="ngxReload">重载</button>
       <button class="primary" id="ngxNew">反代站点</button>
     </div>
     <div id="ngxstatus"></div>
     <div id="ngxsites"></div>
-
-    <div class="bar" style="margin-top:22px">
-      <h2>证书</h2>
-      <span class="count" id="certcount"></span>
-      <span class="spacer"></span>
-      <button class="primary" id="certNew">申请证书</button>
-    </div>
-    <div id="certs"></div>
 
     <div class="bar" style="margin-top:22px">
       <h2>Cloudflare</h2>
@@ -1557,6 +1550,27 @@ const indexTemplate = `<!DOCTYPE html>
       <span class="spacer"></span>
       <button id="pxCancel">取消</button>
       <button class="primary" id="pxGo">创建</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="certmgr">
+  <div class="sheet">
+    <div class="head">
+      <h2>证书</h2>
+      <span class="count" id="certcount"></span>
+      <span class="spacer"></span>
+      <button class="icon" data-close="certmgr" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body">
+      <div id="certs"></div>
+    </div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="certmgr">关闭</button>
+      <button class="primary" id="certNew">申请证书</button>
     </div>
   </div>
 </div>

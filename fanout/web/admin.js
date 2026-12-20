@@ -5134,6 +5134,7 @@ function initAdmin(){
     closeModal('ngxsite'); toast('已删除'); loadInfra();
   };
 
+  $('#certMgrOpen').onclick = () => openModal('certmgr');
   $('#certNew').onclick = openCertIssue;
   $('#ciCancel').onclick = () => closeModal('certnew');
   $('#ciGo').onclick = submitCertIssue;
