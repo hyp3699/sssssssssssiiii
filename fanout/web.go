@@ -1005,7 +1005,8 @@ const indexTemplate = `<!DOCTYPE html>
   <div class="sheet">
     <div class="head">
       <h2>Cloudflare</h2>
-      <span class="spacer"></span>
+      <!-- v1.7.70：凭证下拉从 body 的 .cfcred 卡片挪到顶部栏，紧凑一行；无已保存凭证时由 JS 留空。 -->
+      <div class="cfmcred" id="cfmHeadCred"></div>
       <button class="icon" data-close="cfmanage" title="关闭">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
@@ -1139,25 +1140,36 @@ const indexTemplate = `<!DOCTYPE html>
 <div class="modal cfmodal" id="cfmornew">
   <div class="sheet">
     <div class="head">
-      <h2>新建回源规则</h2>
+      <h2 id="cfmORTitle">新建回源规则</h2>
       <span class="spacer"></span>
       <button class="icon" data-close="cfmornew" title="关闭">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
     </div>
     <div class="body">
-      <div class="cfcard"><h3>域名</h3>
+      <!-- 新建模式：选域名 + 前缀。 -->
+      <div class="cfcard" id="cfmORNewCard"><h3>域名</h3>
         <div class="row2"><label class="field"><span>Cloudflare 域名</span><select id="cfmORZone"><option value="">加载中…</option></select></label>
         <label class="field"><span>域名前缀</span><input id="cfmORPrefix" type="text" placeholder="cdn" autocapitalize="off" spellcheck="false"></label></div>
       </div>
+      <!-- v1.7.70：管理模式（点列表「管理」进来）：回显规则字段并可改域名/端口/启用状态。 -->
+      <div class="cfcard" id="cfmOREditCard" hidden><h3>规则</h3>
+        <div class="row2"><label class="field"><span>匹配域名</span><input id="cfmOREDomain" type="text" placeholder="cdn.example.com" autocapitalize="off" spellcheck="false"></label>
+        <label class="field"><span>状态</span><select id="cfmOREEnabled"><option value="1">启用</option><option value="0">停用</option></select></label></div>
+        <div class="cfkv"><span>所属域名</span><b class="mono" id="cfmOREZone"></b></div>
+        <div class="cfkv"><span>匹配表达式</span><b class="mono" id="cfmOREExpr"></b></div>
+        <div class="hintline" id="cfmOREDesc"></div>
+      </div>
       <div class="cfcard"><h3>回源</h3>
         <div class="row2"><label class="field"><span>回源端口</span><input id="cfmORPort" type="number" inputmode="numeric" placeholder="8080"></label>
-        <label class="field"><span>SSL 模式 <span class="dim" id="cfmORSSLNow"></span></span><select id="cfmORSSL"><option value="keep">保持当前</option><option value="full">完全（Full）</option><option value="flexible">灵活（Flexible）</option></select></label></div>
+        <label class="field" id="cfmORSSLField"><span>SSL 模式 <span class="dim" id="cfmORSSLNow"></span></span><select id="cfmORSSL"><option value="keep">保持当前</option><option value="full">完全（Full）</option><option value="flexible">灵活（Flexible）</option></select></label></div>
       </div>
     </div>
     <div class="foot">
       <button data-close="cfmornew">取消</button>
+      <button class="danger" id="cfmORDelete" hidden>删除规则</button>
       <button class="primary" id="cfmORAdd">新建规则</button>
+      <button class="primary" id="cfmORSave" hidden>保存修改</button>
     </div>
   </div>
 </div>

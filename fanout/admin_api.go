@@ -195,6 +195,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/cf/manage/origin-list", handleCFManageOriginList)
 	mux.HandleFunc("/api/cf/manage/origin-list-all", handleCFManageOriginListAll)
 	mux.HandleFunc("/api/cf/manage/origin-add", handleCFManageOriginAdd)
+	mux.HandleFunc("/api/cf/manage/origin-update", handleCFManageOriginUpdate)
 	mux.HandleFunc("/api/cf/manage/origin-delete", handleCFManageOriginDelete)
 	mux.HandleFunc("/api/cf/manage/server-ip", handleCFManageServerIP)
 	// WARP 节点生成（Throne 式，流量不经过服务器）

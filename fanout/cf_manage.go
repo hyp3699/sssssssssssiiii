@@ -45,6 +45,7 @@ func originRuleView(index int, rule any) map[string]any {
 		"index":       index,
 		"id":          str(o["id"]),
 		"description": str(o["description"]),
+		"expression":  str(o["expression"]),
 		"domain":      parseOriginRuleDomain(str(o["expression"])),
 		"port":        port,
 		"enabled":     enabled,
@@ -74,10 +75,12 @@ type cfManageBody struct {
 	Prefix     string         `json:"prefix"`
 	SSL        string         `json:"ssl"` // keep / full / flexible（新建回源规则用）；off / flexible / full / strict（改域名 SSL 用）
 	Index      int            `json:"index"`
-	Domain     string         `json:"domain"`  // 删回源规则时核对用
-	RuleID     string         `json:"rule_id"` // 删回源规则时核对用（可空）
-	Force      bool           `json:"force"`   // 删本机正在用的隧道时确认过
-	Refresh    bool           `json:"refresh"` // 列表查询：点刷新时强制重查，绕过短时缓存
+	Domain     string         `json:"domain"`     // 删/改回源规则时核对用（旧域名）
+	NewDomain  string         `json:"new_domain"` // 改回源规则：改后的匹配域名（空 = 不改）
+	RuleID     string         `json:"rule_id"`    // 删/改回源规则时核对用（可空）
+	Enabled    *bool          `json:"enabled"`    // 改回源规则：启用/停用（nil = 不改）
+	Force      bool           `json:"force"`      // 删本机正在用的隧道时确认过
+	Refresh    bool           `json:"refresh"`    // 列表查询：点刷新时强制重查，绕过短时缓存
 }
 
 // needTunnelID 校验请求里的 Tunnel id（拼进 API 路径前必须过）。
@@ -1032,6 +1035,109 @@ func handleCFManageOriginAdd(w http.ResponseWriter, r *http.Request) {
 		ssl = "保持当前"
 	}
 	c.ok(map[string]any{"domain": domain, "port": body.Port, "ssl": ssl})
+}
+
+// handleCFManageOriginUpdate 修改回源规则（v1.7.70）：按序号定位（核对域名/规则 id
+// 与前端看到的一致才改），可改匹配域名（同步改写 expression 里的 http.host）、
+// 回源端口与启用状态；整份 PUT 走 cfPutOriginRules，写后清 3 分钟列表缓存。
+func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	var body cfManageBody
+	if !c.decode(&body) {
+		return
+	}
+	if !validPort(body.Port) {
+		c.fail(http.StatusBadRequest, "端口无效")
+		return
+	}
+	want := strings.ToLower(strings.Trim(strings.TrimSpace(body.Domain), "."))
+	newDomain := strings.ToLower(strings.Trim(strings.TrimSpace(body.NewDomain), "."))
+	if want == "" && strings.TrimSpace(body.RuleID) == "" {
+		c.fail(http.StatusBadRequest, "缺少规则域名，请刷新")
+		return
+	}
+	if newDomain != "" && !validDomain(newDomain) {
+		c.fail(http.StatusBadRequest, "域名无效：%s", newDomain)
+		return
+	}
+	var view map[string]any
+	err := withCFOnce(body.cfOnce, func(cr *cfCreds) error {
+		zone, ok := body.decodeZone(c, cr)
+		if !ok {
+			return errZoneResolve
+		}
+		rules, err := cfGetOriginRules(cr, zone.ID)
+		if err != nil {
+			return err
+		}
+		if body.Index < 0 || body.Index >= len(rules) {
+			return fmt.Errorf("规则已变化，请刷新")
+		}
+		rule := obj(rules[body.Index])
+		if rule == nil {
+			return fmt.Errorf("无法读取回源规则")
+		}
+		oldDomain := parseOriginRuleDomain(str(rule["expression"]))
+		// 列表可能过期：序号对应的规则必须还是前端看到的那条，否则不改。
+		if (want != "" && !strings.EqualFold(oldDomain, want)) ||
+			(body.RuleID != "" && str(rule["id"]) != body.RuleID) {
+			return fmt.Errorf("规则已变化，请刷新")
+		}
+		updated := map[string]any{}
+		for k, v := range rule {
+			updated[k] = v
+		}
+		if newDomain != "" && !strings.EqualFold(newDomain, oldDomain) {
+			expr := str(rule["expression"])
+			if reOriginHost.MatchString(expr) {
+				updated["expression"] = reOriginHost.ReplaceAllString(expr, `http.host eq "`+newDomain+`"`)
+			} else {
+				updated["expression"] = `(http.host eq "` + newDomain + `")`
+			}
+		}
+		ap := map[string]any{}
+		if oldAP := obj(rule["action_parameters"]); oldAP != nil {
+			for k, v := range oldAP {
+				ap[k] = v
+			}
+		}
+		org := map[string]any{}
+		if oldOrg := obj(ap["origin"]); oldOrg != nil {
+			for k, v := range oldOrg {
+				org[k] = v
+			}
+		}
+		org["port"] = body.Port
+		ap["origin"] = org
+		updated["action_parameters"] = ap
+		if body.Enabled != nil {
+			updated["enabled"] = *body.Enabled
+		}
+		kept := append([]any{}, rules...)
+		kept[body.Index] = updated
+		if err := cfPutOriginRules(cr, zone.ID, kept); err != nil {
+			return err
+		}
+		view = originRuleView(body.Index, updated)
+		view["zone"] = zone.Name
+		return nil
+	})
+	logged := newDomain
+	if logged == "" {
+		logged = want
+	}
+	recordOp("修改回源规则", logged, err)
+	if err != nil {
+		if err == errZoneResolve {
+			return
+		}
+		c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
+		return
+	}
+	c.ok(map[string]any{"rule": view, "domain": view["domain"], "port": view["port"], "enabled": view["enabled"]})
 }
 
 // handleCFManageOriginDelete 删除回源规则：按序号删一条（核对域名/规则 id

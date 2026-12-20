@@ -509,11 +509,19 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 /* v1.7.59 Cloudflare 管理（#cfmanage 及 #cfmtunnew/#cfmtundetail/#cfmtunroute/#cfmdnsdetail/#cfmdnsform/#cfmornew）
    手机优先：卡片分组、键值对齐、长域名/ID 自动换行、底部两键等宽对称。 */
 @media (min-width:641px){ #cfmanage .sheet{width:min(760px,calc(100vw - 40px))} }
+/* v1.7.70：CF 管理弹窗顶部栏放凭证下拉（原来在 body 的 .cfcred 卡片），紧凑一行；
+   手机窄屏下标题、下拉框、关闭按钮协调不溢出，长凭证名省略号显示，不把 × 挤出屏幕。 */
+#cfmanage .sheet .head{gap:8px;min-width:0}
+#cfmanage .sheet .head h2{flex:none;white-space:nowrap}
+#cfmanage .sheet .head .icon{flex:none}
+.cfmcred{flex:1 1 auto;min-width:0;display:flex;justify-content:flex-end}
+.cfmcred select{width:100%;min-width:0;max-width:100%;font-size:13px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.cfmcred .dsel{flex:1 1 0;min-width:0;width:auto}
+.cfmcred .dsel-btn{padding:4px 8px;font-size:13px;min-width:0}
+.cfmcred .dsel-txt{min-width:0}
+@media (max-width:640px){ .cfmcred select,.cfmcred .dsel-btn{font-size:13px} }
 #cfmanage .sheet .body{padding:12px;display:flex;flex-direction:column;gap:12px}
 #cfmbody>*{flex:0 0 auto}
-.cfcred{border:1px solid var(--line);border-radius:10px;background:#12161d;padding:11px 12px;min-width:0}
-.cfcred>h3{font-size:11px;font-weight:600;color:var(--dim);margin:0 0 8px;letter-spacing:.4px}
-.cfcred .field{margin:0}
 .cfempty{border:1px dashed var(--line);border-radius:10px;padding:16px 12px;text-align:center;color:var(--dim);font-size:12px;line-height:1.6}
 .cfempty b{display:block;color:var(--text);font-size:13px;margin-bottom:4px}
 .cfnav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0}
@@ -557,6 +565,7 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cfitem-acts.solo{grid-template-columns:minmax(92px,auto);justify-content:end}
 .cfitem-acts .danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
+#cfmornew .sheet .foot>button.danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
 .cfactions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
 .cfactions button{min-height:40px;justify-content:center;border-radius:8px;font-size:13px}
 .cfactions .danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}

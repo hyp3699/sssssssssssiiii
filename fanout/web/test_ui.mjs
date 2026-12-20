@@ -1964,9 +1964,15 @@ const adminJs1534 = fs.readFileSync('web/admin.js', 'utf8');
   const settingsHTML = webGo.slice(webGo.indexOf('<div class="modal" id="settings">'), webGo.indexOf('<div class="modal"', webGo.indexOf('<div class="modal" id="settings">') + 10));
   assert(settingsHTML.includes('id="logoutBtn"') && settingsHTML.includes('退出登录'), '退出登录在设置里');
   assert(webGo.includes('id="cfmanage"'), '有 Cloudflare 管理弹窗 #cfmanage');
+  const cfManageHTML = webGo.slice(webGo.indexOf('<div class="modal cfmanage" id="cfmanage">'), webGo.indexOf('<div class="modal', webGo.indexOf('<div class="modal cfmanage" id="cfmanage">') + 10));
+  const iCFH2 = cfManageHTML.indexOf('<h2>Cloudflare</h2>');
+  const iCFHeadCred = cfManageHTML.indexOf('id="cfmHeadCred"');
+  const iCFClose = cfManageHTML.indexOf('data-close="cfmanage"');
+  assert(iCFH2 >= 0 && iCFH2 < iCFHeadCred && iCFHeadCred < iCFClose, 'v1.7.70：CF 凭证下拉容器在弹窗顶部栏（Cloudflare 标题与关闭按钮之间）');
+  assert(!cfManageHTML.includes('class="cfcred"'), 'v1.7.70：CF 管理弹窗不再有 .cfcred 凭证卡片');
   assert(adminJs1534.includes("$('#cfBtn').onclick = openCFManage;"), 'CF 按钮绑 openCFManage');
 }
-// 顶层：凭证选择器 + 三个按钮，不再把 6 项全摊开。
+// 顶层：凭证选择器（移进顶部栏）+ 三个按钮，不再把 6 项全摊开。
 ctx.infraState.cfCreds = { creds: [
   { id: 'c1', name: '主站', kind: 'token', hint: '****56' },
   { id: 'c2', name: '备用', kind: 'token', hint: '****02' },
@@ -1978,11 +1984,18 @@ for (const t of ['隧道管理', 'DNS 管理', '回源管理']) {
 for (const t of ['查看隧道', '添加隧道路由', '添加 DNS 解析', '删除 DNS 解析', '新建回源规则', '删除回源规则']) {
   assert(!cfmHTML.includes(t), 'CF 管理顶层不再直接摆“' + t + '”');
 }
-assert(cfmHTML.includes('id="cfmCred"'), 'CF 管理弹窗顶部有凭证选择器');
-assert(cfmHTML.includes('主站') && cfmHTML.includes('备用'), '凭证选择器列出已保存的命名凭证');
-assert(cfmHTML.includes('cfnav') && cfmHTML.includes('cfcred'), 'v1.7.59：CF 顶层用凭证卡 + 三栏导航卡片');
+assert(!cfmHTML.includes('id="cfmCred"'), 'v1.7.70：凭证选择器已移出 #cfmbody');
+assert(cfmHTML.includes('cfnav') && !cfmHTML.includes('cfcred'), 'v1.7.70：CF 顶层直接渲染三栏导航，不再有 .cfcred 凭证卡片');
+const cfmHeadHTML = ctx.cfmHeadCredHTML();
+assert(cfmHeadHTML.includes('id="cfmCred"'), 'v1.7.70：CF 管理弹窗顶部栏有凭证选择器');
+assert(cfmHeadHTML.includes('主站') && cfmHeadHTML.includes('备用'), '凭证选择器列出已保存的命名凭证');
+assert(cfmHeadHTML.includes('Token') && cfmHeadHTML.includes('****56'), '凭证选项带类型与掩码');
 {
   const cfCss = fs.readFileSync('web/admin.css', 'utf8');
+  assert(cfCss.includes('.cfmcred{flex:1 1 auto;min-width:0'), 'v1.7.70：顶部凭证栏 flex 收窄可挤');
+  assert(cfCss.includes('.cfmcred select{width:100%;min-width:0;max-width:100%;font-size:13px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}'), 'v1.7.70：顶部凭证下拉长名省略号、不把 × 挤出屏幕');
+  assert(cfCss.includes('@media (max-width:640px){ .cfmcred select,.cfmcred .dsel-btn{font-size:13px} }'), 'v1.7.70：手机端顶部凭证下拉字号收紧');
+  assert(!cfCss.includes('.cfcred{'), 'v1.7.70：移除旧 .cfcred 卡片样式');
   assert(cfCss.includes('.cfnav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))'), 'CF 三个管理入口等宽网格');
   assert(cfCss.includes('.cfitem{border:1px solid var(--line);border-radius:10px'), 'CF 列表行用圆角卡片');
   assert(cfCss.includes('.cfkv{display:grid;grid-template-columns:auto minmax(0,1fr)'), 'CF 信息键值对对齐并自动换行');
@@ -1992,11 +2005,12 @@ assert(cfmHTML.includes('cfnav') && cfmHTML.includes('cfcred'), 'v1.7.59：CF �
     assert(cfGo.includes('<div class="modal cfmodal" id="' + id + '"'), 'CF 子弹窗统一 .cfmodal：' + id);
   assert(cfGo.includes('<div class="cfcard"><h3>记录</h3>') && cfGo.includes('<div class="cfcard"><h3>回源</h3>'), 'CF 子弹窗表单用卡片分组');
 }
-// 无已保存凭证时只提示先去设置凭证，不摆三个按钮。
+// 无已保存凭证时只提示先去设置凭证，不摆三个按钮，顶部栏也不放下拉。
 ctx.infraState.cfCreds = { creds: [] };
 cfmHTML = ctx.cfManageBoxHTML();
 assert(cfmHTML.includes('还没有已保存的凭证'), '无凭证时提示先去设置凭证');
 assert(!cfmHTML.includes('隧道管理'), '无凭证时不摆三个管理按钮');
+assert(ctx.cfmHeadCredHTML() === '', '无凭证时顶部栏不渲染凭证下拉');
 // 行为：桩好接口，打开弹窗，点进隧道管理页。
 async function flush(n) { for (let i = 0; i < n; i++) await Promise.resolve(); }
 responses['api/cf/creds'] = { creds: [
@@ -2012,6 +2026,8 @@ el('#cfmCred').value = 'c1';
 await ctx.openCFManage();
 await flush(20);
 assert(el('#cfmanage').classList.contains('open'), '点 CF 按钮打开管理弹窗');
+assert(el('#cfmHeadCred').innerHTML.includes('id="cfmCred"') && el('#cfmHeadCred').innerHTML.includes('主站') && el('#cfmHeadCred').innerHTML.includes('备用'), '打开 CF 管理弹窗时顶部栏渲染凭证下拉并列出凭证');
+assert(!el('#cfmbody').innerHTML.includes('cfcred'), 'v1.7.70：打开后 #cfmbody 里没有 .cfcred 卡片');
 assert(el('#cfmbody').innerHTML.includes('隧道管理'), '管理弹窗顶层有三个按钮');
 assert(!el('#cfmbody').innerHTML.includes('id="cfmTunList"'), '没进隧道页时不渲染隧道列表');
 // 点进隧道管理：有添加隧道按钮与隧道列表。
@@ -2244,8 +2260,8 @@ await flush(20);
 assert(el('#toast').textContent.includes('小黄云已关闭'), '点小黄云开关后提示已关闭');
 // 回源管理：点进来直接列出所有规则（带所属域名与 SSL 模式）。
 responses['api/cf/manage/origin-list-all'] = { rules: [
-  { index: 0, description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.example.com', domain: 'cdn.example.com', port: 8080, enabled: true, zone: 'example.com', ssl: 'full' },
-  { index: 0, description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.other.org', domain: 'cdn.other.org', port: 9090, enabled: true, zone: 'other.org', ssl: 'flexible' },
+  { index: 0, id: 'rule-abc', description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.example.com', expression: '(http.host eq "cdn.example.com")', domain: 'cdn.example.com', port: 8080, enabled: true, zone: 'example.com', ssl: 'full' },
+  { index: 0, id: 'rule-def', description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.other.org', expression: '(http.host eq "cdn.other.org")', domain: 'cdn.other.org', port: 9090, enabled: true, zone: 'other.org', ssl: 'flexible' },
 ] };
 el('#cfmNavOR').onclick();
 await flush(20);
@@ -2253,6 +2269,8 @@ assert(el('#cfmORAllList').innerHTML.includes('cdn.example.com'), '回源管理�
 assert(el('#cfmORAllList').innerHTML.includes('端口 8080'), '回源规则列出端口');
 assert(el('#cfmORAllList').innerHTML.includes('example.com'), '回源规则标明所属域名');
 assert(el('#cfmORAllList').innerHTML.includes('完全'), '回源规则显示 SSL 模式');
+assert(!el('#cfmORAllList').innerHTML.includes('data-cfmordel='), 'v1.7.70：回源列表不再直接放删除按钮');
+assert(el('#cfmORAllList').innerHTML.includes('data-cfmormng=') && el('#cfmORAllList').innerHTML.includes('>管理<'), 'v1.7.70：回源列表每条规则改成「管理」按钮');
 // v1.5.35：新建回源规则按钮移到 返回、刷新 后面；点开弹弹窗，不再内嵌表单。
 {
   const orHTML = ctx.cfmORPageHTML();
@@ -2266,6 +2284,9 @@ assert(el('#cfmORAllList').innerHTML.includes('完全'), '回源规则显示 SSL
 responses['api/cf/manage/origin-add'] = { domain: 'cdn.example.com' };
 el('#cfmORNew').onclick();
 assert(el('#cfmornew').classList.contains('open'), '点新建回源规则弹出新建窗口');
+assert(el('#cfmORTitle').textContent === '新建回源规则', '新建模式标题正确');
+assert(!el('#cfmORNewCard').hidden && el('#cfmOREditCard').hidden && !el('#cfmORSSLField').hidden, '新建模式显示域名前缀卡与 SSL 选择、隐藏管理卡');
+assert(!el('#cfmORAdd').hidden && el('#cfmORDelete').hidden && el('#cfmORSave').hidden, '新建模式底栏只有取消与新建规则');
 el('#cfmORZone').value = 'example.com';
 el('#cfmORPrefix').value = 'cdn';
 el('#cfmORPort').value = '8080';
@@ -2273,6 +2294,44 @@ await el('#cfmORAdd').onclick();
 await flush(20);
 assert(el('#toast').textContent.includes('cdn.example.com'), '新建回源规则成功提示带域名');
 assert(!el('#cfmornew').classList.contains('open'), '新建回源规则成功后弹窗关闭');
+// v1.7.70：回源规则「管理」弹窗回显字段，可保存修改，也可在弹窗内删除。
+{
+  const sentOR = {};
+  const realFetchOR = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if (opts && opts.body) { try { sentOR[url] = JSON.parse(opts.body); } catch (e) {} }
+    return realFetchOR(url, opts);
+  };
+  ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
+  assert(el('#cfmornew').classList.contains('open'), '点回源规则「管理」打开管理弹窗');
+  assert(el('#cfmORTitle').textContent === '管理回源规则', '管理模式标题是 管理回源规则');
+  assert(el('#cfmORNewCard').hidden && !el('#cfmOREditCard').hidden, '管理模式显示规则卡、隐藏新建域名卡');
+  assert(el('#cfmORSSLField').hidden, '管理模式隐藏 SSL 模式字段');
+  assert(!el('#cfmORDelete').hidden && !el('#cfmORSave').hidden && el('#cfmORAdd').hidden, '管理模式底栏显示删除规则与保存修改、隐藏新建规则');
+  assert(el('#cfmOREDomain').value === 'cdn.example.com' && el('#cfmORPort').value === '8080' && el('#cfmOREEnabled').value === '1', '管理弹窗回显域名/端口/启用状态');
+  assert(el('#cfmOREExpr').textContent.includes('http.host eq "cdn.example.com"') && el('#cfmOREZone').textContent === 'example.com', '管理弹窗回显所属域名与匹配表达式');
+  assert(el('#cfmOREDesc').textContent.includes('Auto_Script:VLESS_WSTLS_CDN_cdn.example.com'), '管理弹窗回显规则说明');
+  el('#cfmOREDomain').value = 'cdn2.example.com';
+  el('#cfmORPort').value = '8443';
+  el('#cfmOREEnabled').value = '0';
+  responses['api/cf/manage/origin-update'] = { rule: { domain: 'cdn2.example.com', port: 8443, enabled: false } };
+  await el('#cfmORSave').onclick();
+  await flush(20);
+  const ub = sentOR['api/cf/manage/origin-update'] || {};
+  assert(ub.zone === 'example.com' && ub.index === 0 && ub.domain === 'cdn.example.com' && ub.rule_id === 'rule-abc', '保存回源规则请求带定位信息与规则 id');
+  assert(ub.new_domain === 'cdn2.example.com' && ub.port === 8443 && ub.enabled === false, '保存回源规则请求带新域名/端口/启用状态');
+  assert(el('#toast').textContent.includes('回源规则已保存') && !el('#cfmornew').classList.contains('open'), '保存回源规则成功提示并关闭弹窗');
+  ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
+  responses['api/cf/manage/origin-delete'] = { domain: 'cdn.example.com' };
+  const delP = el('#cfmORDelete').onclick();
+  ctx.cfDone(true);
+  await delP;
+  await flush(20);
+  const db = sentOR['api/cf/manage/origin-delete'] || {};
+  assert(db.zone === 'example.com' && db.index === 0 && db.domain === 'cdn.example.com' && db.rule_id === 'rule-abc', '弹窗内删除回源规则请求带定位信息与规则 id');
+  assert(el('#toast').textContent.includes('回源规则已删除') && !el('#cfmornew').classList.contains('open'), '弹窗内删除回源规则成功提示并关闭弹窗');
+  ctx.fetch = realFetchOR;
+}
 // 回源汇总失败时回退到按域名单独查，不整个空掉。
 responses['api/cf/manage/origin-list-all'] = { error: ' zones 读不到' };
 await ctx.cfmLoadOriginAll();
@@ -2376,12 +2435,13 @@ assert(el('#cfmORDelList').innerHTML.includes('cdn.example.com'), '回退后按�
   assert(sentCF58['api/cf/manage/origin-list-all'] && sentCF58['api/cf/manage/origin-list-all'].refresh === undefined, '切到回源页不带 refresh，吃 3 分钟缓存');
   ctx.fetch = realFetchCF58c;
 }
-// 无已保存凭证时打开弹窗：只提示先去设置凭证。
+// 无已保存凭证时打开弹窗：只提示先去设置凭证，顶部栏也不放下拉。
 responses['api/cf/creds'] = { creds: [] };
 await ctx.openCFManage();
 await flush(20);
 assert(el('#cfmbody').innerHTML.includes('还没有已保存的凭证'), '打开弹窗无凭证时提示先去设置凭证');
 assert(!el('#cfmbody').innerHTML.includes('隧道管理'), '打开弹窗无凭证时不摆三个按钮');
+assert(el('#cfmHeadCred').innerHTML === '', '无凭证打开弹窗时顶部栏干净无下拉');
 
 // v1.5.33 CDN 显示回归：后端修的是 fillNodeRuntime 里先算 CDNDomains
 // 后赋 Links 的顺序 bug（cdn_domains 永远是空）；这里断言前端渲染确实认

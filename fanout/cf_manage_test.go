@@ -837,3 +837,119 @@ func TestCFManageOriginListAll(t *testing.T) {
 		t.Errorf("没有规则时应为空，实际 %v", out["rules"])
 	}
 }
+
+// v1.7.70：回源规则管理弹窗修改（域名/端口/启用状态）+ 写后清缓存。
+func TestCFManageOriginUpdate(t *testing.T) {
+	mock, _ := setupCF(t)
+	credID := setupManageCred(t)
+	mock.origin = []any{
+		map[string]any{"id": "rule-1", "description": "Auto_Script:VLESS_WSTLS_CDN_cdn.example.com", "enabled": true,
+			"expression":        `(http.host eq "cdn.example.com")`,
+			"action":            "route",
+			"action_parameters": map[string]any{"origin": map[string]any{"port": 8080, "host": "keep.example"}}},
+		map[string]any{"id": "rule-2", "description": "手写", "enabled": true,
+			"expression":        `(http.host eq "keep.example.com")`,
+			"action_parameters": map[string]any{"origin": map[string]any{"port": 9000}}},
+		map[string]any{"id": "rule-3", "description": "带路径条件", "enabled": true,
+			"expression":        `(http.host eq "app.example.com" and http.request.uri.path eq "/api")`,
+			"action_parameters": map[string]any{"origin": map[string]any{"port": 7000}}},
+	}
+	// 先拉一次汇总把回源列表写进 3 分钟缓存，稍后验证修改后缓存被清掉。
+	out := callCFManage(t, handleCFManageOriginListAll, map[string]any{"cred_id": credID})
+	if out["error"] != nil {
+		t.Fatalf("回源汇总应成功，实际 %v", out["error"])
+	}
+	// 修改第 0 条：换域名、换端口、停用；保留 origin 其它字段与 action/description。
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 0,
+		"domain": "cdn.example.com", "rule_id": "rule-1",
+		"new_domain": "cdn2.example.com", "port": 8443, "enabled": false,
+	})
+	if out["error"] != nil {
+		t.Fatalf("修改回源规则应成功，实际 %v", out["error"])
+	}
+	rule := obj(out["rule"])
+	if str(rule["domain"]) != "cdn2.example.com" || num(rule["port"]) != 8443 || rule["enabled"] != false ||
+		str(rule["expression"]) != `(http.host eq "cdn2.example.com")` {
+		t.Errorf("修改后返回不对：%v", rule)
+	}
+	updated := obj(mock.origin[0])
+	if str(updated["expression"]) != `(http.host eq "cdn2.example.com")` {
+		t.Errorf("expression 应同步改写，实际 %v", updated["expression"])
+	}
+	ap := obj(updated["action_parameters"])
+	org := obj(ap["origin"])
+	if num(org["port"]) != 8443 || str(org["host"]) != "keep.example" || str(updated["action"]) != "route" {
+		t.Errorf("改端口应保留 origin 其它字段与 action，实际 %v", updated)
+	}
+	if str(updated["description"]) != "Auto_Script:VLESS_WSTLS_CDN_cdn.example.com" {
+		t.Errorf("未改的 description 应保留，实际 %v", updated["description"])
+	}
+	// 其它规则保持不变。
+	second := obj(mock.origin[1])
+	if str(second["expression"]) != `(http.host eq "keep.example.com")` ||
+		num(obj(obj(second["action_parameters"])["origin"])["port"]) != 9000 {
+		t.Errorf("不该动别的规则：%v", second)
+	}
+	// 改完缓存应失效：不传 refresh 的汇总应看到新域名/端口。
+	out = callCFManage(t, handleCFManageOriginListAll, map[string]any{"cred_id": credID})
+	if out["error"] != nil {
+		t.Fatalf("修改后再汇总应成功，实际 %v", out["error"])
+	}
+	foundNew := false
+	for _, r := range out["rules"].([]any) {
+		v := obj(r)
+		if str(v["zone"]) == "example.com" && str(v["domain"]) == "cdn2.example.com" && num(v["port"]) == 8443 && v["enabled"] == false {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Errorf("修改后汇总缓存应已失效并返回新值，实际 %v", out["rules"])
+	}
+	// 只改端口/启用（new_domain 传原域名）：expression 保持不变。
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 1,
+		"domain": "keep.example.com", "rule_id": "rule-2",
+		"new_domain": "keep.example.com", "port": 9443, "enabled": true,
+	})
+	if out["error"] != nil {
+		t.Fatalf("只改端口应成功，实际 %v", out["error"])
+	}
+	if got := str(obj(mock.origin[1])["expression"]); got != `(http.host eq "keep.example.com")` {
+		t.Errorf("域名没变 expression 应保持，实际 %q", got)
+	}
+	if got := num(obj(obj(obj(mock.origin[1])["action_parameters"])["origin"])["port"]); got != 9443 {
+		t.Errorf("第 1 条端口应改成 9443，实际 %v", got)
+	}
+	// 带额外条件的表达式：只替换 host 条件，其余条件保留。
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 2,
+		"domain": "app.example.com", "rule_id": "rule-3",
+		"new_domain": "app2.example.com", "port": 7001, "enabled": true,
+	})
+	if out["error"] != nil {
+		t.Fatalf("改带路径条件的规则应成功，实际 %v", out["error"])
+	}
+	if got := str(obj(mock.origin[2])["expression"]); got != `(http.host eq "app2.example.com" and http.request.uri.path eq "/api")` {
+		t.Errorf("应只替换 host 条件并保留其余表达式，实际 %q", got)
+	}
+	// 校验失败场景。
+	cases := []struct {
+		name string
+		body map[string]any
+		want string
+	}{
+		{"端口无效", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "port": 0}, "端口无效"},
+		{"域名无效", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "new_domain": "bad domain!", "port": 8443}, "域名无效"},
+		{"规则已变化（域名不符）", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "old.example.com", "port": 8443}, "规则已变化"},
+		{"规则已变化（规则 id 不符）", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "rule_id": "other", "port": 8443}, "规则已变化"},
+		{"序号越界", map[string]any{"cred_id": credID, "zone": "example.com", "index": 9, "domain": "cdn2.example.com", "port": 8443}, "规则已变化"},
+		{"缺少核对信息", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "port": 8443}, "缺少规则域名"},
+	}
+	for _, tc := range cases {
+		out = callCFManage(t, handleCFManageOriginUpdate, tc.body)
+		if out["error"] == nil || !strings.Contains(out["error"].(string), tc.want) {
+			t.Errorf("%s：应报 %q，实际 %v", tc.name, tc.want, out["error"])
+		}
+	}
+}

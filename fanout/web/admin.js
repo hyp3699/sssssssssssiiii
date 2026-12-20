@@ -63,12 +63,22 @@ async function cfOnceLoadZones(prefix, selects){
 // CDN/隧道弹窗的凭证选择（v1.5.22）：已保存的命名凭证下拉 + 临时填写。
 // 选中命名凭证后读域名、开 CDN/建隧道都用它（cred_id）；临时填写的优先；
 // 两者都没有时调用方先报“先选一个凭证”。
+function cfSavedCredOptionsHTML(named){
+  return named.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '（' + esc(c.kind === 'global' ? 'Global Key' : 'Token') + ' · ' + esc(c.hint || '') + '）</option>').join('');
+}
 function cfSavedCredSelectHTML(prefix){
   const named = ((typeof infraState !== 'undefined' && infraState.cfCreds && infraState.cfCreds.creds) || []);
-  const opts = named.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '（' + esc(c.kind === 'global' ? 'Global Key' : 'Token') + ' · ' + esc(c.hint || '') + '）</option>').join('');
   return '<label class="field"><span>选择已保存的凭证</span><select id="' + prefix + 'Cred">'
-    + (named.length ? opts : '<option value="">还没有已保存的凭证</option>')
+    + (named.length ? cfSavedCredOptionsHTML(named) : '<option value="">还没有已保存的凭证</option>')
     + '</select></label>';
+}
+// v1.7.70：CF 管理弹窗顶部栏的凭证选择器（紧凑一行，不要字段标题）。
+// 没有已保存凭证时返回空串，顶部栏只留标题与关闭按钮，空状态提示仍在 #cfmbody。
+function cfmHeadCredHTML(){
+  const named = ((typeof infraState !== 'undefined' && infraState.cfCreds && infraState.cfCreds.creds) || []);
+  if(!named.length) return '';
+  return '<select id="cfmCred" class="cfmcred-sel" title="选择已保存的凭证" aria-label="选择已保存的凭证">'
+    + cfSavedCredOptionsHTML(named) + '</select>';
 }
 function cfSavedCredVal(prefix){
   const el = document.getElementById(prefix + 'Cred');
@@ -1422,16 +1432,20 @@ let cfmDNSZone = ''; // DNS 管理页里点进的域名
 let cfmDNSRecords = []; // 当前域名下的解析记录（改小黄云/填修改表单用）
 let cfmDNSEditID = ''; // 正在修改的记录 id（空 = 新增）
 let cfmServerIP = '';
+// v1.7.70：回源管理支持点「管理」编辑/删除单条规则。
+let cfmORRules = []; // 当前回源列表的规则（含 zone），点「管理」时按 zone+index 取回显
+let cfmORMode = 'new'; // #cfmornew 弹窗模式：new 新建 | edit 管理
+let cfmOREditRule = null; // 管理中的规则：{zone, index, id, domain, expression, ...}
+let cfmORReloadFn = null; // 保存/删除后刷新当前来源的列表（全部汇总或按域名回退）
 
+// v1.7.70：顶部凭证下拉移到 #cfmanage 的 .head（见 cfmHeadCredHTML），
+// #cfmbody 里不再放 .cfcred 卡片，直接渲染三栏导航与子页，给手机省出竖向空间。
 function cfManageBoxHTML(){
   const named = ((typeof infraState !== 'undefined' && infraState.cfCreds && infraState.cfCreds.creds) || []);
-  let html = '<div class="cfcred"><h3>Cloudflare 凭证</h3>'
-    + cfSavedCredSelectHTML('cfm') + '</div>';
   if(!named.length){
-    return html + '<div class="cfempty"><b>还没有已保存的凭证</b><span>先在「设置」里添加 Cloudflare API 凭证，再回来管理隧道、DNS 与回源规则。</span></div>';
+    return '<div class="cfempty"><b>还没有已保存的凭证</b><span>先在「设置」里添加 Cloudflare API 凭证，再回来管理隧道、DNS 与回源规则。</span></div>';
   }
-  return html
-    + '<div class="cfnav">'
+  return '<div class="cfnav">'
     + '<button class="primary" id="cfmNavTun"><b>隧道管理</b><small>Tunnel · 路由</small></button>'
     + '<button class="primary" id="cfmNavDNS"><b>DNS 管理</b><small>解析 · SSL</small></button>'
     + '<button class="primary" id="cfmNavOR"><b>回源管理</b><small>Origin 规则</small></button>'
@@ -1460,6 +1474,8 @@ async function openCFManage(){
   if(store && store.creds) infraState.cfCreds = store;
   cfmServerIP = ''; // 回源规则里用的是当前 VPS 的公网 IP，切了 VPS 不能留着上一台的
   cfmPage = 'home';
+  const hc = $('#cfmHeadCred');
+  if(hc) hc.innerHTML = cfmHeadCredHTML();
   $('#cfmbody').innerHTML = cfManageBoxHTML();
   bindCFManage();
   openModal('cfmanage');
@@ -2165,8 +2181,9 @@ function bindOriginPage(){
   const ref = $('#cfmORRefresh');
   if(ref) ref.onclick = e => withBusy((e && e.currentTarget), () => cfmLoadOriginAll(true));
   const nw = $('#cfmORNew');
-  if(nw) nw.onclick = () => { cfmLoadORSSLNow(); openModal('cfmornew'); };
-  if($('#cfmORAdd')) $('#cfmORAdd').onclick = async e => {
+  if(nw) nw.onclick = () => cfmOpenORNew();
+  const add = $('#cfmORAdd');
+  if(add) add.onclick = async e => {
     const zone = $('#cfmORZone').value;
     if(!zone) return toast('先选 Cloudflare 域名', true);
     const prefix = $('#cfmORPrefix').value.trim();
@@ -2182,8 +2199,90 @@ function bindOriginPage(){
     cfmLoadORSSLNow();
     cfmLoadOriginAll();
   };
+  const save = $('#cfmORSave');
+  if(save) save.onclick = e => cfmSaveOriginRule(e && e.currentTarget);
+  const del = $('#cfmORDelete');
+  if(del) del.onclick = e => cfmDeleteOriginFromModal(e && e.currentTarget);
   const oz = $('#cfmORZone');
   if(oz) oz.onchange = cfmLoadORSSLNow;
+}
+
+// 打开 #cfmornew 的新建模式。
+function cfmOpenORNew(){
+  cfmORMode = 'new';
+  cfmOREditRule = null;
+  const title = $('#cfmORTitle'); if(title) title.textContent = '新建回源规则';
+  const nc = $('#cfmORNewCard'); if(nc) nc.hidden = false;
+  const ec = $('#cfmOREditCard'); if(ec) ec.hidden = true;
+  const sf = $('#cfmORSSLField'); if(sf) sf.hidden = false;
+  const del = $('#cfmORDelete'); if(del) del.hidden = true;
+  const add = $('#cfmORAdd'); if(add) add.hidden = false;
+  const save = $('#cfmORSave'); if(save) save.hidden = true;
+  const prefix = $('#cfmORPrefix'); if(prefix) prefix.value = '';
+  const port = $('#cfmORPort'); if(port) port.value = '';
+  cfmLoadORSSLNow();
+  openModal('cfmornew');
+}
+
+// v1.7.70：点列表里的「管理」打开 #cfmornew 的管理模式，回显该条规则字段。
+function cfmOpenORManage(zone, index, domain, ruleId){
+  const idx = Number(index);
+  const r = (cfmORRules || []).find(x => (x.zone || '') === (zone || '') && Number(x.index) === idx
+    && (!ruleId || String(x.id || '') === String(ruleId)));
+  if(!r) return toast('规则已变化，请刷新', true);
+  cfmORMode = 'edit';
+  cfmOREditRule = Object.assign({}, r, {zone: r.zone || zone || '', index: idx});
+  const title = $('#cfmORTitle'); if(title) title.textContent = '管理回源规则';
+  const nc = $('#cfmORNewCard'); if(nc) nc.hidden = true;
+  const ec = $('#cfmOREditCard'); if(ec) ec.hidden = false;
+  const sf = $('#cfmORSSLField'); if(sf) sf.hidden = true;
+  const del = $('#cfmORDelete'); if(del) del.hidden = false;
+  const add = $('#cfmORAdd'); if(add) add.hidden = true;
+  const save = $('#cfmORSave'); if(save) save.hidden = false;
+  const dEl = $('#cfmOREDomain'); if(dEl) dEl.value = r.domain || '';
+  const zoneEl = $('#cfmOREZone'); if(zoneEl) zoneEl.textContent = r.zone || zone || '';
+  const exprEl = $('#cfmOREExpr');
+  if(exprEl) exprEl.textContent = r.expression || (r.domain ? '(http.host eq "' + r.domain + '")' : '（自定义表达式）');
+  const descEl = $('#cfmOREDesc'); if(descEl) descEl.textContent = r.description ? '说明：' + r.description : '';
+  const portEl = $('#cfmORPort'); if(portEl) portEl.value = (r.port == null ? '' : String(r.port));
+  const enEl = $('#cfmOREEnabled'); if(enEl) enEl.value = (r.enabled === false ? '0' : '1');
+  openModal('cfmornew');
+}
+
+// 保存管理模式里改过的域名/端口/启用状态。
+async function cfmSaveOriginRule(btn){
+  if(cfmORMode !== 'edit' || !cfmOREditRule) return;
+  const cur = cfmOREditRule;
+  const domainEl = $('#cfmOREDomain');
+  const portEl = $('#cfmORPort');
+  const enEl = $('#cfmOREEnabled');
+  const newDomain = domainEl ? domainEl.value.trim().toLowerCase() : '';
+  if(cur.domain && !newDomain) return toast('匹配域名不能为空', true);
+  const port = Number(portEl ? portEl.value : 0);
+  if(!port) return toast('先填回源端口', true);
+  const enabled = !(enEl && String(enEl.value) === '0');
+  const cred = cfmCredBody();
+  if(!cred) return;
+  const d = await withBusy(btn, () => postJSON('/api/cf/manage/origin-update', Object.assign({
+    zone: cur.zone, index: Number(cur.index), domain: cur.domain || '', rule_id: cur.id || '',
+    new_domain: newDomain, port: port, enabled: enabled,
+  }, cred)));
+  if(d.error) return toast(d.error, true);
+  toast('回源规则已保存' + (newDomain ? '：' + newDomain : ''));
+  closeModal('cfmornew');
+  if(cfmORReloadFn) cfmORReloadFn(); else cfmLoadOriginAll();
+}
+
+// 管理模式底栏的「删除规则」：确认后删当前规则，关弹窗并刷新列表。
+function cfmDeleteOriginFromModal(btn){
+  return withBusy(btn, async () => {
+    if(cfmORMode !== 'edit' || !cfmOREditRule) return;
+    const cur = cfmOREditRule;
+    await cfmDeleteOriginRule(cur.zone, cur.index, cur.domain, () => {
+      closeModal('cfmornew');
+      if(cfmORReloadFn) cfmORReloadFn(); else cfmLoadOriginAll();
+    }, cur.id);
+  });
 }
 
 // 回源管理点进来直接列出当前凭证下所有域名的规则（逐个 zone 汇总），
@@ -2211,11 +2310,18 @@ async function cfmLoadOriginAll(refresh){
   if(!list) return;
   const rules = d.rules || [];
   const zoneErrs = d.zone_errors || [];
+  cfmORRules = rules;
+  cfmORReloadFn = () => cfmLoadOriginAll();
   if(!rules.length && !zoneErrs.length){ list.innerHTML = '<div class="hintline">当前凭证下还没有回源规则。</div>'; return; }
   list.innerHTML = rules.map(r => cfmOriginRowHTML(r)).join('')
     + zoneErrs.map(z => '<div class="errline">' + esc(z.zone || '') + ' 查询失败：' + esc(z.error || '') + '</div>').join('');
-  list.querySelectorAll('[data-cfmordel]').forEach(b => {
-    b.onclick = () => withBusy(b, () => cfmDeleteOriginRule(b.dataset.cfmorzone, b.dataset.cfmordel, b.dataset.cfmordomain, cfmLoadOriginAll, b.dataset.cfmorid));
+  bindOriginRowButtons(list);
+}
+
+function bindOriginRowButtons(list){
+  if(!list || !list.querySelectorAll) return;
+  list.querySelectorAll('[data-cfmormng]').forEach(b => {
+    b.onclick = () => cfmOpenORManage(b.dataset.cfmorzone, b.dataset.cfmoridx, b.dataset.cfmordomain, b.dataset.cfmorid);
   });
 }
 
@@ -2228,7 +2334,7 @@ function cfmOriginRowHTML(r){
     + '<div class="cfbadges"><span class="badge acc">端口 ' + esc(String(r.port == null ? '-' : r.port)) + '</span>'
     + (ssl ? '<span class="badge ok">SSL ' + esc(ssl) + '</span>' : '') + '</div>'
     + '<div class="cfkv"><span>所属域名</span><b class="mono">' + esc(r.zone || '') + '</b></div>'
-    + '<div class="cfitem-acts solo"><button class="danger" data-cfmordel="' + r.index + '" data-cfmorzone="' + esc(r.zone || '') + '" data-cfmordomain="' + esc(r.domain || '') + '" data-cfmorid="' + esc(r.id || '') + '">删除</button></div></div>';
+    + '<div class="cfitem-acts solo"><button data-cfmormng="1" data-cfmorzone="' + esc(r.zone || '') + '" data-cfmoridx="' + esc(String(r.index == null ? '' : r.index)) + '" data-cfmordomain="' + esc(r.domain || '') + '" data-cfmorid="' + esc(r.id || '') + '">管理</button></div></div>';
 }
 
 async function cfmDeleteOriginRule(zone, index, domain, reload, ruleId){
@@ -2261,12 +2367,12 @@ async function cfmLoadOriginListFB(){
   if(!d) return;
   if(d.error){ if(list) list.innerHTML = '<div class="errline">' + esc(d.error) + '</div>'; return; }
   if(!list) return;
-  const rules = d.rules || [];
+  const rules = (d.rules || []).map(r => Object.assign({}, r, {zone}));
+  cfmORRules = rules;
+  cfmORReloadFn = () => cfmLoadOriginListFB();
   if(!rules.length){ list.innerHTML = '<div class="hintline">该域名没有回源规则。</div>'; return; }
-  list.innerHTML = rules.map(r => cfmOriginRowHTML(Object.assign({}, r, {zone}))).join('');
-  list.querySelectorAll('[data-cfmordel]').forEach(b => {
-    b.onclick = () => withBusy(b, () => cfmDeleteOriginRule(zone, b.dataset.cfmordel, b.dataset.cfmordomain, cfmLoadOriginListFB, b.dataset.cfmorid));
-  });
+  list.innerHTML = rules.map(r => cfmOriginRowHTML(r)).join('');
+  bindOriginRowButtons(list);
 }
 
 // 读一个 Zone 的当前 SSL 模式，只填新建回源规则那栏的“当前：…”提示。
