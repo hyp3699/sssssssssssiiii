@@ -2175,6 +2175,56 @@ function cfmORPageHTML(){
     + '<div id="cfmORFallback"></div>';
 }
 
+// v1.7.71：回源规则完整字段——表达式里的 http.host 条件解析与改写（域名输入框双向联动用）。
+const CFM_OR_HOST_RE = /http\.host eq "([^"]+)"/;
+let cfmORLinkBusy = false;
+function cfmORExprDomain(expr){
+  const m = String(expr || '').match(CFM_OR_HOST_RE);
+  return m ? m[1] : '';
+}
+function cfmORExprWithDomain(expr, domain){
+  const e = String(expr || '');
+  if(CFM_OR_HOST_RE.test(e)) return e.replace(CFM_OR_HOST_RE, 'http.host eq "' + domain + '"');
+  if(!e.trim()) return '(http.host eq "' + domain + '")';
+  return e;
+}
+function cfmORSyncMatchMode(){
+  const mode = ($('#cfmORMatchMode') && $('#cfmORMatchMode').value) || 'prefix';
+  const pf = $('#cfmORPrefixField'); if(pf) pf.hidden = (mode === 'expr');
+  const ef = $('#cfmORNewExprField'); if(ef) ef.hidden = (mode !== 'expr');
+}
+function cfmOROnDomainInput(){
+  if(cfmORLinkBusy) return;
+  const d = (($('#cfmOREDomain') && $('#cfmOREDomain').value) || '').trim().toLowerCase();
+  const ex = $('#cfmOREExpr');
+  if(!d || !ex) return;
+  if(!cfmORExprDomain(ex.value) && ex.value.trim()) return; // 纯自定义表达式不硬塞 host 条件
+  cfmORLinkBusy = true;
+  ex.value = cfmORExprWithDomain(ex.value, d);
+  cfmORLinkBusy = false;
+}
+function cfmOROnExprInput(){
+  if(cfmORLinkBusy) return;
+  const ex = $('#cfmOREExpr'); const dEl = $('#cfmOREDomain');
+  if(!ex || !dEl) return;
+  const host = cfmORExprDomain(ex.value);
+  cfmORLinkBusy = true;
+  if(host) dEl.value = host;
+  cfmORLinkBusy = false;
+}
+// 读取 #cfmornew 共用的 4 个回源重写输入框 + 端口校验。
+function cfmORReadActions(){
+  const val = id => (($('#' + id) && $('#' + id).value) || '').trim();
+  const hostHeader = val('cfmORHostHeader');
+  const originHost = val('cfmOROriginHost');
+  const sni = val('cfmORSNI');
+  const portRaw = val('cfmORPort');
+  const port = portRaw ? Number(portRaw) : 0;
+  if(portRaw && (!Number.isInteger(port) || port < 1 || port > 65535)) return {error: '回源端口需为 1–65535'};
+  if(!hostHeader && !originHost && !port && !sni) return {error: '至少填写一项回源重写（Host Header / 目标主机 / 回源端口 / SNI）'};
+  return {hostHeader, originHost, port, sni};
+}
+
 function bindOriginPage(){
   const back = $('#cfmORBack');
   if(back) back.onclick = () => cfmShowPage('home');
@@ -2184,17 +2234,25 @@ function bindOriginPage(){
   if(nw) nw.onclick = () => cfmOpenORNew();
   const add = $('#cfmORAdd');
   if(add) add.onclick = async e => {
-    const zone = $('#cfmORZone').value;
+    const zone = ($('#cfmORZone') && $('#cfmORZone').value) || '';
     if(!zone) return toast('先选 Cloudflare 域名', true);
-    const prefix = $('#cfmORPrefix').value.trim();
-    const port = Number($('#cfmORPort').value);
-    if(!prefix) return toast('域名前缀不能为空', true);
-    if(!port) return toast('先填回源端口', true);
+    const mode = ($('#cfmORMatchMode') && $('#cfmORMatchMode').value) || 'prefix';
+    const prefix = (($('#cfmORPrefix') && $('#cfmORPrefix').value) || '').trim();
+    const expr = (($('#cfmORNewExpr') && $('#cfmORNewExpr').value) || '').trim();
+    if(mode === 'expr' ? !expr : !prefix) return toast(mode === 'expr' ? '匹配表达式不能为空' : '域名前缀不能为空', true);
+    const act = cfmORReadActions();
+    if(act.error) return toast(act.error, true);
     const cred = cfmCredBody();
     if(!cred) return;
-    const d = await withBusy((e && e.currentTarget), () => postJSON('/api/cf/manage/origin-add', Object.assign({zone, prefix, port, ssl: $('#cfmORSSL').value}, cred)));
+    const body = {
+      zone, description: (($('#cfmORDesc') && $('#cfmORDesc').value) || '').trim(),
+      host_header: act.hostHeader, origin_host: act.originHost, port: act.port, sni: act.sni,
+      ssl: ($('#cfmORSSL') && $('#cfmORSSL').value) || 'keep',
+    };
+    if(mode === 'expr') body.expression = expr; else body.prefix = prefix;
+    const d = await withBusy((e && e.currentTarget), () => postJSON('/api/cf/manage/origin-add', Object.assign(body, cred)));
     if(d.error) return toast(d.error, true);
-    toast('回源规则已新建：' + (d.domain || ''));
+    toast('回源规则已新建：' + (d.domain || d.expression || ''));
     closeModal('cfmornew');
     cfmLoadORSSLNow();
     cfmLoadOriginAll();
@@ -2205,6 +2263,12 @@ function bindOriginPage(){
   if(del) del.onclick = e => cfmDeleteOriginFromModal(e && e.currentTarget);
   const oz = $('#cfmORZone');
   if(oz) oz.onchange = cfmLoadORSSLNow;
+  const mm = $('#cfmORMatchMode');
+  if(mm) mm.onchange = cfmORSyncMatchMode;
+  const ed = $('#cfmOREDomain');
+  if(ed) ed.oninput = cfmOROnDomainInput;
+  const ex = $('#cfmOREExpr');
+  if(ex) ex.oninput = cfmOROnExprInput;
 }
 
 // 打开 #cfmornew 的新建模式。
@@ -2218,13 +2282,19 @@ function cfmOpenORNew(){
   const del = $('#cfmORDelete'); if(del) del.hidden = true;
   const add = $('#cfmORAdd'); if(add) add.hidden = false;
   const save = $('#cfmORSave'); if(save) save.hidden = true;
+  const desc = $('#cfmORDesc'); if(desc) desc.value = '';
+  const mm = $('#cfmORMatchMode'); if(mm) mm.value = 'prefix';
+  cfmORSyncMatchMode();
   const prefix = $('#cfmORPrefix'); if(prefix) prefix.value = '';
-  const port = $('#cfmORPort'); if(port) port.value = '';
+  const nexpr = $('#cfmORNewExpr'); if(nexpr) nexpr.value = '';
+  ['cfmORHostHeader', 'cfmOROriginHost', 'cfmORPort', 'cfmORSNI'].forEach(id => { const el = $('#' + id); if(el) el.value = ''; });
+  const ssl = $('#cfmORSSL'); if(ssl) ssl.value = 'keep';
   cfmLoadORSSLNow();
   openModal('cfmornew');
 }
 
 // v1.7.70：点列表里的「管理」打开 #cfmornew 的管理模式，回显该条规则字段。
+// v1.7.71：回显/可改完整字段（名称、表达式、Host Header、目标主机、回源端口、SNI、SSL、状态）。
 function cfmOpenORManage(zone, index, domain, ruleId){
   const idx = Number(index);
   const r = (cfmORRules || []).find(x => (x.zone || '') === (zone || '') && Number(x.index) === idx
@@ -2235,37 +2305,53 @@ function cfmOpenORManage(zone, index, domain, ruleId){
   const title = $('#cfmORTitle'); if(title) title.textContent = '管理回源规则';
   const nc = $('#cfmORNewCard'); if(nc) nc.hidden = true;
   const ec = $('#cfmOREditCard'); if(ec) ec.hidden = false;
-  const sf = $('#cfmORSSLField'); if(sf) sf.hidden = true;
+  const sf = $('#cfmORSSLField'); if(sf) sf.hidden = false;
   const del = $('#cfmORDelete'); if(del) del.hidden = false;
   const add = $('#cfmORAdd'); if(add) add.hidden = true;
   const save = $('#cfmORSave'); if(save) save.hidden = false;
+  const descEl = $('#cfmORDesc'); if(descEl) descEl.value = r.description || '';
   const dEl = $('#cfmOREDomain'); if(dEl) dEl.value = r.domain || '';
   const zoneEl = $('#cfmOREZone'); if(zoneEl) zoneEl.textContent = r.zone || zone || '';
   const exprEl = $('#cfmOREExpr');
-  if(exprEl) exprEl.textContent = r.expression || (r.domain ? '(http.host eq "' + r.domain + '")' : '（自定义表达式）');
-  const descEl = $('#cfmOREDesc'); if(descEl) descEl.textContent = r.description ? '说明：' + r.description : '';
-  const portEl = $('#cfmORPort'); if(portEl) portEl.value = (r.port == null ? '' : String(r.port));
+  if(exprEl) exprEl.value = r.expression || (r.domain ? '(http.host eq "' + r.domain + '")' : '');
   const enEl = $('#cfmOREEnabled'); if(enEl) enEl.value = (r.enabled === false ? '0' : '1');
+  const hhEl = $('#cfmORHostHeader'); if(hhEl) hhEl.value = r.host_header || '';
+  const ohEl = $('#cfmOROriginHost'); if(ohEl) ohEl.value = r.origin_host || '';
+  const portEl = $('#cfmORPort'); if(portEl) portEl.value = (r.port ? String(r.port) : '');
+  const sniEl = $('#cfmORSNI'); if(sniEl) sniEl.value = r.sni || '';
+  const sslEl = $('#cfmORSSL'); if(sslEl) sslEl.value = 'keep';
+  const sslNow = $('#cfmORSSLNow'); if(sslNow) sslNow.textContent = r.ssl ? '（当前：' + cfmSSLLabel(r.ssl) + '）' : '';
   openModal('cfmornew');
 }
 
-// 保存管理模式里改过的域名/端口/启用状态。
+// 保存管理模式里改过的完整字段。
 async function cfmSaveOriginRule(btn){
   if(cfmORMode !== 'edit' || !cfmOREditRule) return;
   const cur = cfmOREditRule;
-  const domainEl = $('#cfmOREDomain');
-  const portEl = $('#cfmORPort');
+  const act = cfmORReadActions();
+  if(act.error) return toast(act.error, true);
   const enEl = $('#cfmOREEnabled');
-  const newDomain = domainEl ? domainEl.value.trim().toLowerCase() : '';
-  if(cur.domain && !newDomain) return toast('匹配域名不能为空', true);
-  const port = Number(portEl ? portEl.value : 0);
-  if(!port) return toast('先填回源端口', true);
   const enabled = !(enEl && String(enEl.value) === '0');
+  const desc = (($('#cfmORDesc') && $('#cfmORDesc').value) || '').trim();
+  const exprRaw = (($('#cfmOREExpr') && $('#cfmOREExpr').value) || '').trim();
+  const domainIn = (($('#cfmOREDomain') && $('#cfmOREDomain').value) || '').trim().toLowerCase();
+  let expr = exprRaw;
+  let newDomain = domainIn;
+  if(!expr) return toast('匹配表达式不能为空', true);
+  // 只改了匹配域名（表达式未手动改）：同步改写表达式里的 http.host 条件。
+  if(cur.domain && domainIn && domainIn !== String(cur.domain).toLowerCase() && expr === String(cur.expression || '')) {
+    expr = cfmORExprWithDomain(cur.expression || '', domainIn);
+  } else if(expr !== String(cur.expression || '')) {
+    const host = cfmORExprDomain(expr);
+    if(host) newDomain = host;
+  }
   const cred = cfmCredBody();
   if(!cred) return;
   const d = await withBusy(btn, () => postJSON('/api/cf/manage/origin-update', Object.assign({
     zone: cur.zone, index: Number(cur.index), domain: cur.domain || '', rule_id: cur.id || '',
-    new_domain: newDomain, port: port, enabled: enabled,
+    new_domain: newDomain, expression: expr, description: desc,
+    host_header: act.hostHeader, origin_host: act.originHost, port: act.port, sni: act.sni,
+    enabled: enabled, ssl: ($('#cfmORSSL') && $('#cfmORSSL').value) || 'keep',
   }, cred)));
   if(d.error) return toast(d.error, true);
   toast('回源规则已保存' + (newDomain ? '：' + newDomain : ''));
@@ -2328,13 +2414,20 @@ function bindOriginRowButtons(list){
 function cfmOriginRowHTML(r){
   const desc = r.description || r.domain || '未命名规则';
   const ssl = r.ssl ? cfmSSLLabel(r.ssl) : '';
-  return '<div class="cfitem' + (r.enabled === false ? ' off' : '') + '"><div class="cfitem-head">'
-    + '<div class="cfitem-title">' + esc(desc) + '</div>'
-    + (r.enabled === false ? tag('', '（已停用）') : '') + '</div>'
-    + '<div class="cfbadges"><span class="badge acc">端口 ' + esc(String(r.port == null ? '-' : r.port)) + '</span>'
-    + (ssl ? '<span class="badge ok">SSL ' + esc(ssl) + '</span>' : '') + '</div>'
-    + '<div class="cfkv"><span>所属域名</span><b class="mono">' + esc(r.zone || '') + '</b></div>'
-    + '<div class="cfitem-acts solo"><button data-cfmormng="1" data-cfmorzone="' + esc(r.zone || '') + '" data-cfmoridx="' + esc(String(r.index == null ? '' : r.index)) + '" data-cfmordomain="' + esc(r.domain || '') + '" data-cfmorid="' + esc(r.id || '') + '">管理</button></div></div>';
+  // v1.7.71：卡片压缩——「管理」按钮放进标题同行右侧，下方只留一行紧凑徽章信息
+  // （所属域名 / 端口 / SSL / 有设置的 Host Header、目标主机、SNI）。
+  const bits = '<span class="badge">所属域名 ' + esc(r.zone || '') + '</span>'
+    + (r.port > 0 ? '<span class="badge acc">端口 ' + esc(String(r.port)) + '</span>' : '')
+    + (ssl ? '<span class="badge ok">SSL ' + esc(ssl) + '</span>' : '')
+    + (r.host_header ? '<span class="badge">Host ' + esc(r.host_header) + '</span>' : '')
+    + (r.origin_host ? '<span class="badge">目标主机 ' + esc(r.origin_host) + '</span>' : '')
+    + (r.sni ? '<span class="badge">SNI ' + esc(r.sni) + '</span>' : '');
+  return '<div class="cfitem cfitem-or' + (r.enabled === false ? ' off' : '') + '"><div class="cfitem-head">'
+    + '<div class="cfitem-title grow">' + esc(desc) + '</div>'
+    + (r.enabled === false ? tag('', '（已停用）') : '')
+    + '<button class="cfmormng" data-cfmormng="1" data-cfmorzone="' + esc(r.zone || '') + '" data-cfmoridx="' + esc(String(r.index == null ? '' : r.index)) + '" data-cfmordomain="' + esc(r.domain || '') + '" data-cfmorid="' + esc(r.id || '') + '">管理</button>'
+    + '</div>'
+    + '<div class="cfbadges cfm-orinfo">' + bits + '</div></div>';
 }
 
 async function cfmDeleteOriginRule(zone, index, domain, reload, ruleId){

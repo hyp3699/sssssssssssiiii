@@ -2127,7 +2127,7 @@ assert(!el('#cfmtundetail').classList.contains('open'), '删除隧道成功后�
     { id: 'tun-a', name: '去重隧道', status: 'healthy', connections: ['52.198.245.115'], conn_count: 4,
       hostnames: ['a.example.com'], traffic_24h_bytes: 1331439862 },
     { id: 'tun-b', name: '多IP隧道', status: 'degraded', connections: ['52.198.245.115', '52.198.245.116'], conn_count: 6,
-      hostnames: ['b.example.com'], traffic_error: '需 Analytics 权限' },
+      hostnames: ['b.example.com'], traffic_error: '需 Zone Analytics:Read 权限（HTTP 403：Authentication error）' },
     { id: 'tun-c', name: '停机隧道', status: 'inactive', connections: [], conn_count: 0,
       hostnames: ['c.example.com'], conns_inactive_at: ago(3 * day + 5 * hour + 20 * min), traffic_24h_bytes: 0 },
     { id: 'tun-d', name: '没连过', status: 'inactive', connections: [], conn_count: 0,
@@ -2141,7 +2141,9 @@ assert(!el('#cfmtundetail').classList.contains('open'), '删除隧道成功后�
   assert(h.includes('1.24 GB'), '隧道卡片显示近 24h 流量 GB');
   assert(h.includes('52.198.245.115、52.198.245.116'), '多个出口 IP 去重逐个列出');
   assert(!h.includes('52.198.245.115、52.198.245.115'), '重复出口 IP 不再重复显示');
-  assert(h.includes('24h 流量') && h.includes('需 Analytics 权限'), '缺少 Analytics 权限时优雅显示提示');
+  assert(h.includes('24h 流量') && h.includes('需 Zone Analytics:Read 权限（HTTP 403：Authentication error）'), '缺少权限时显示具体权限名与 CF 返回的原文');
+  const gqlErrRow = ctx.cfmTunTrafficHTML({ hostnames: ['x.example.com'], traffic_error: '查询失败: unknown field httpRequestsAdaptiveGroups' });
+  assert(gqlErrRow.includes('查询失败: unknown field httpRequestsAdaptiveGroups'), '非权限 GraphQL 报错保留 CF 具体原因，不吞成笼统查询失败');
   assert(h.includes('已停止 3 天 5 小时'), '未运行隧道显示已停止多久');
   assert(h.includes('从未连接'), '从未连接的隧道显示从未连接');
   assert(h.includes('0 B'), '流量为 0 显示 0 B');
@@ -2260,17 +2262,29 @@ await flush(20);
 assert(el('#toast').textContent.includes('小黄云已关闭'), '点小黄云开关后提示已关闭');
 // 回源管理：点进来直接列出所有规则（带所属域名与 SSL 模式）。
 responses['api/cf/manage/origin-list-all'] = { rules: [
-  { index: 0, id: 'rule-abc', description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.example.com', expression: '(http.host eq "cdn.example.com")', domain: 'cdn.example.com', port: 8080, enabled: true, zone: 'example.com', ssl: 'full' },
+  { index: 0, id: 'rule-abc', description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.example.com', expression: '(http.host eq "cdn.example.com")', domain: 'cdn.example.com', port: 8080, enabled: true, zone: 'example.com', ssl: 'full', host_header: 'hh.example.com', origin_host: 'oh.example.com', sni: 'sni.example.com' },
   { index: 0, id: 'rule-def', description: 'Auto_Script:VLESS_WSTLS_CDN_cdn.other.org', expression: '(http.host eq "cdn.other.org")', domain: 'cdn.other.org', port: 9090, enabled: true, zone: 'other.org', ssl: 'flexible' },
 ] };
 el('#cfmNavOR').onclick();
 await flush(20);
 assert(el('#cfmORAllList').innerHTML.includes('cdn.example.com'), '回源管理直接列出规则域名');
 assert(el('#cfmORAllList').innerHTML.includes('端口 8080'), '回源规则列出端口');
-assert(el('#cfmORAllList').innerHTML.includes('example.com'), '回源规则标明所属域名');
+assert(el('#cfmORAllList').innerHTML.includes('所属域名 example.com'), '回源规则标明所属域名');
 assert(el('#cfmORAllList').innerHTML.includes('完全'), '回源规则显示 SSL 模式');
+assert(el('#cfmORAllList').innerHTML.includes('Host hh.example.com') && el('#cfmORAllList').innerHTML.includes('目标主机 oh.example.com') && el('#cfmORAllList').innerHTML.includes('SNI sni.example.com'), 'v1.7.71：回源卡片一行徽章显示 Host/目标主机/SNI 摘要');
 assert(!el('#cfmORAllList').innerHTML.includes('data-cfmordel='), 'v1.7.70：回源列表不再直接放删除按钮');
 assert(el('#cfmORAllList').innerHTML.includes('data-cfmormng=') && el('#cfmORAllList').innerHTML.includes('>管理<'), 'v1.7.70：回源列表每条规则改成「管理」按钮');
+// v1.7.71：回源卡片压缩——「管理」在标题同一行，不再有底部按钮行，端口为 0 不占位。
+{
+  const orList = el('#cfmORAllList').innerHTML;
+  assert(orList.includes('cfitem cfitem-or') && !orList.includes('cfitem-acts'), 'v1.7.71：回源卡片加 .cfitem-or、去掉底部 .cfitem-acts 按钮行');
+  assert(orList.indexOf('cfitem-head') < orList.indexOf('data-cfmormng="1"') && orList.indexOf('data-cfmormng="1"') < orList.indexOf('cfm-orinfo'), 'v1.7.71：「管理」按钮移入 .cfitem-head 标题同行、位于徽章信息行之前');
+  const compactNoPort = ctx.cfmOriginRowHTML({ index: 0, id: 'r0', description: '只改主机头', expression: '(http.host eq "h.example.com")', domain: 'h.example.com', port: 0, enabled: true, zone: 'example.com', ssl: '', host_header: 'hh.internal', origin_host: '', sni: 'sni.internal' });
+  assert(!compactNoPort.includes('端口') && compactNoPort.includes('Host hh.internal') && compactNoPort.includes('SNI sni.internal'), 'v1.7.71：只设 Host/SNI 的规则没有端口徽章，仍显示 Host/SNI');
+  assert(adminCss.includes('.cfitem.cfitem-or{padding:7px 10px}') && adminCss.includes('.cfitem-or .cfmormng{') && adminCss.includes('.cfitem-or .cfbadges{margin-top:4px;gap:4px;align-items:center}'), 'v1.7.71：回源卡片压缩样式限定在 .cfitem-or');
+  assert(adminCss.includes('.cfitem{border:1px solid var(--line);border-radius:10px;background:#12161d;padding:10px 12px;min-width:0}'), 'v1.7.71：基础 .cfitem 卡片 padding 不变（不影响隧道与 DNS 列表）');
+  assert(adminCss.includes('.cfg2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;margin-bottom:10px;min-width:0}') && adminCss.includes('#cfmornew .sheet .body{flex:0 1 auto;min-height:0;overflow-y:auto'), 'v1.7.71：回源弹窗紧凑双列字段且内容多时内部可滚');
+}
 // v1.5.35：新建回源规则按钮移到 返回、刷新 后面；点开弹弹窗，不再内嵌表单。
 {
   const orHTML = ctx.cfmORPageHTML();
@@ -2280,21 +2294,9 @@ assert(el('#cfmORAllList').innerHTML.includes('data-cfmormng=') && el('#cfmORAll
   assert(iBack >= 0 && iBack < iRef && iRef < iNew, '回源管理页按钮顺序是 返回、刷新、新建回源规则');
   assert(!orHTML.includes('cfmORPrefix'), '回源管理页不再内嵌新建规则表单');
   assert(webGo.includes('id="cfmornew"'), '有新建回源规则弹窗 #cfmornew');
+  for (const id of ['cfmORDesc', 'cfmORMatchMode', 'cfmORNewExpr', 'cfmORHostHeader', 'cfmOROriginHost', 'cfmORSNI', 'cfmOREDomain', 'cfmOREExpr'])
+    assert(webGo.includes('id="' + id + '"'), 'v1.7.71：回源弹窗补齐字段 ' + id);
 }
-responses['api/cf/manage/origin-add'] = { domain: 'cdn.example.com' };
-el('#cfmORNew').onclick();
-assert(el('#cfmornew').classList.contains('open'), '点新建回源规则弹出新建窗口');
-assert(el('#cfmORTitle').textContent === '新建回源规则', '新建模式标题正确');
-assert(!el('#cfmORNewCard').hidden && el('#cfmOREditCard').hidden && !el('#cfmORSSLField').hidden, '新建模式显示域名前缀卡与 SSL 选择、隐藏管理卡');
-assert(!el('#cfmORAdd').hidden && el('#cfmORDelete').hidden && el('#cfmORSave').hidden, '新建模式底栏只有取消与新建规则');
-el('#cfmORZone').value = 'example.com';
-el('#cfmORPrefix').value = 'cdn';
-el('#cfmORPort').value = '8080';
-await el('#cfmORAdd').onclick();
-await flush(20);
-assert(el('#toast').textContent.includes('cdn.example.com'), '新建回源规则成功提示带域名');
-assert(!el('#cfmornew').classList.contains('open'), '新建回源规则成功后弹窗关闭');
-// v1.7.70：回源规则「管理」弹窗回显字段，可保存修改，也可在弹窗内删除。
 {
   const sentOR = {};
   const realFetchOR = ctx.fetch;
@@ -2302,24 +2304,101 @@ assert(!el('#cfmornew').classList.contains('open'), '新建回源规则成功后
     if (opts && opts.body) { try { sentOR[url] = JSON.parse(opts.body); } catch (e) {} }
     return realFetchOR(url, opts);
   };
+  responses['api/cf/manage/origin-add'] = { domain: 'cdn.example.com' };
+  el('#cfmORNew').onclick();
+  assert(el('#cfmornew').classList.contains('open'), '点新建回源规则弹出新建窗口');
+  assert(el('#cfmORTitle').textContent === '新建回源规则', '新建模式标题正确');
+  assert(!el('#cfmORNewCard').hidden && el('#cfmOREditCard').hidden && !el('#cfmORSSLField').hidden, '新建模式显示域名前缀卡与 SSL 选择、隐藏管理卡');
+  assert(!el('#cfmORAdd').hidden && el('#cfmORDelete').hidden && el('#cfmORSave').hidden, '新建模式底栏只有取消与新建规则');
+  assert(el('#cfmORMatchMode').value === 'prefix' && !el('#cfmORPrefixField').hidden && el('#cfmORNewExprField').hidden, 'v1.7.71：新建默认域名前缀模式，自定义表达式输入框隐藏');
+  el('#cfmORZone').value = 'example.com';
+  el('#cfmORPrefix').value = 'cdn';
+  // 未填任何回源重写项：前端拦住不发请求。
+  await el('#cfmORAdd').onclick();
+  await flush(20);
+  assert(el('#toast').textContent.includes('至少填写一项回源重写') && !sentOR['api/cf/manage/origin-add'], 'v1.7.71：重写项全空时前端提示且不发请求');
+  // 填完整字段新建（前缀模式）：description / host_header / origin_host / port / sni / ssl。
+  el('#cfmORDesc').value = 'CDN 回源';
+  el('#cfmORHostHeader').value = 'hh.example.net';
+  el('#cfmOROriginHost').value = 'oh.example.net';
+  el('#cfmORPort').value = '8080';
+  el('#cfmORSNI').value = 'sni.example.net';
+  el('#cfmORSSL').value = 'full';
+  await el('#cfmORAdd').onclick();
+  await flush(20);
+  const ab = sentOR['api/cf/manage/origin-add'] || {};
+  assert(ab.zone === 'example.com' && ab.prefix === 'cdn' && !('expression' in ab), 'v1.7.71：前缀模式新建发送 prefix 不发 expression');
+  assert(ab.description === 'CDN 回源' && ab.host_header === 'hh.example.net' && ab.origin_host === 'oh.example.net' && ab.port === 8080 && ab.sni === 'sni.example.net' && ab.ssl === 'full', 'v1.7.71：新建请求带齐 description 与 4 项回源重写及 SSL');
+  assert(el('#toast').textContent.includes('cdn.example.com'), '新建回源规则成功提示带域名');
+  assert(!el('#cfmornew').classList.contains('open'), '新建回源规则成功后弹窗关闭');
+  // 切到自定义表达式新建：不发前缀，可只填 SNI 不填端口。
+  responses['api/cf/manage/origin-add'] = { domain: '', expression: 'starts_with(http.request.uri.path, "/api")' };
+  el('#cfmORNew').onclick();
+  el('#cfmORMatchMode').value = 'expr';
+  ctx.cfmORSyncMatchMode();
+  assert(el('#cfmORPrefixField').hidden && !el('#cfmORNewExprField').hidden, 'v1.7.71：切到自定义表达式后隐藏前缀、显示表达式输入框');
+  el('#cfmORZone').value = 'example.com';
+  el('#cfmORNewExpr').value = 'starts_with(http.request.uri.path, "/api")';
+  el('#cfmORSNI').value = 'api.example.net';
+  await el('#cfmORAdd').onclick();
+  await flush(20);
+  const ab2 = sentOR['api/cf/manage/origin-add'] || {};
+  assert(ab2.expression === 'starts_with(http.request.uri.path, "/api")' && !('prefix' in ab2), 'v1.7.71：自定义表达式新建发送 expression 不发 prefix');
+  assert(ab2.port === 0 && ab2.sni === 'api.example.net', 'v1.7.71：只填 SNI 时 port=0 照常提交');
+  assert(el('#toast').textContent.includes('starts_with') && !el('#cfmornew').classList.contains('open'), 'v1.7.71：表达式新建成功提示并关闭弹窗');
+  // v1.7.70/1.7.71：回源规则「管理」弹窗回显完整字段，可保存修改，也可在弹窗内删除。
   ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
   assert(el('#cfmornew').classList.contains('open'), '点回源规则「管理」打开管理弹窗');
   assert(el('#cfmORTitle').textContent === '管理回源规则', '管理模式标题是 管理回源规则');
   assert(el('#cfmORNewCard').hidden && !el('#cfmOREditCard').hidden, '管理模式显示规则卡、隐藏新建域名卡');
-  assert(el('#cfmORSSLField').hidden, '管理模式隐藏 SSL 模式字段');
+  assert(!el('#cfmORSSLField').hidden, 'v1.7.71：管理模式也显示 SSL 模式字段');
   assert(!el('#cfmORDelete').hidden && !el('#cfmORSave').hidden && el('#cfmORAdd').hidden, '管理模式底栏显示删除规则与保存修改、隐藏新建规则');
   assert(el('#cfmOREDomain').value === 'cdn.example.com' && el('#cfmORPort').value === '8080' && el('#cfmOREEnabled').value === '1', '管理弹窗回显域名/端口/启用状态');
-  assert(el('#cfmOREExpr').textContent.includes('http.host eq "cdn.example.com"') && el('#cfmOREZone').textContent === 'example.com', '管理弹窗回显所属域名与匹配表达式');
-  assert(el('#cfmOREDesc').textContent.includes('Auto_Script:VLESS_WSTLS_CDN_cdn.example.com'), '管理弹窗回显规则说明');
+  assert(el('#cfmOREExpr').value.includes('http.host eq "cdn.example.com"') && el('#cfmOREZone').textContent === 'example.com', 'v1.7.71：管理弹窗回显所属域名与匹配表达式');
+  assert(el('#cfmORDesc').value.includes('Auto_Script:VLESS_WSTLS_CDN_cdn.example.com'), 'v1.7.71：管理弹窗回显规则名称');
+  assert(el('#cfmORHostHeader').value === 'hh.example.com' && el('#cfmOROriginHost').value === 'oh.example.com' && el('#cfmORSNI').value === 'sni.example.com', 'v1.7.71：管理弹窗回显 Host Header/目标主机/SNI');
+  assert(el('#cfmORSSLNow').textContent.includes('完全') && el('#cfmORSSL').value === 'keep', 'v1.7.71：管理弹窗显示当前 SSL 模式且默认保持当前');
+  // 匹配域名 ↔ 表达式双向联动。
   el('#cfmOREDomain').value = 'cdn2.example.com';
+  el('#cfmOREDomain').oninput();
+  assert(el('#cfmOREExpr').value === '(http.host eq "cdn2.example.com")', 'v1.7.71：改匹配域名联动改写表达式 host');
+  el('#cfmOREExpr').value = '(http.host eq "cdn3.example.com" and http.request.uri.path eq "/x")';
+  el('#cfmOREExpr').oninput();
+  assert(el('#cfmOREDomain').value === 'cdn3.example.com', 'v1.7.71：改表达式里的 host 联动匹配域名');
+  // 清空全部重写项保存被前端拦住。
+  ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
+  el('#cfmORHostHeader').value = '';
+  el('#cfmOROriginHost').value = '';
+  el('#cfmORPort').value = '';
+  el('#cfmORSNI').value = '';
+  delete sentOR['api/cf/manage/origin-update'];
+  await el('#cfmORSave').onclick();
+  await flush(20);
+  assert(el('#toast').textContent.includes('至少填写一项回源重写') && !sentOR['api/cf/manage/origin-update'], 'v1.7.71：管理弹窗清空全部重写项时提示且不发请求');
+  // 端口越界被前端拦住。
+  el('#cfmORHostHeader').value = 'hh.example.com';
+  el('#cfmORPort').value = '70000';
+  await el('#cfmORSave').onclick();
+  await flush(20);
+  assert(el('#toast').textContent.includes('回源端口需为 1–65535') && !sentOR['api/cf/manage/origin-update'], 'v1.7.71：端口越界时提示 1–65535 且不发请求');
+  // 正常保存：改域名/名称/4 项重写/停止/SSL。
+  ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
+  el('#cfmOREDomain').value = 'cdn2.example.com';
+  el('#cfmORDesc').value = '新名称';
+  el('#cfmORHostHeader').value = 'hh2.example.net';
+  el('#cfmOROriginHost').value = 'oh2.example.net';
   el('#cfmORPort').value = '8443';
+  el('#cfmORSNI').value = 'sni2.example.net';
   el('#cfmOREEnabled').value = '0';
+  el('#cfmORSSL').value = 'full';
   responses['api/cf/manage/origin-update'] = { rule: { domain: 'cdn2.example.com', port: 8443, enabled: false } };
   await el('#cfmORSave').onclick();
   await flush(20);
   const ub = sentOR['api/cf/manage/origin-update'] || {};
   assert(ub.zone === 'example.com' && ub.index === 0 && ub.domain === 'cdn.example.com' && ub.rule_id === 'rule-abc', '保存回源规则请求带定位信息与规则 id');
-  assert(ub.new_domain === 'cdn2.example.com' && ub.port === 8443 && ub.enabled === false, '保存回源规则请求带新域名/端口/启用状态');
+  assert(ub.new_domain === 'cdn2.example.com' && ub.expression === '(http.host eq "cdn2.example.com")', 'v1.7.71：只改域名时同步改写并发送完整表达式');
+  assert(ub.description === '新名称' && ub.host_header === 'hh2.example.net' && ub.origin_host === 'oh2.example.net' && ub.port === 8443 && ub.sni === 'sni2.example.net', 'v1.7.71：保存回源规则请求带齐名称与 4 项重写');
+  assert(ub.port === 8443 && ub.enabled === false && ub.ssl === 'full', '保存回源规则请求带新端口/启用状态/SSL');
   assert(el('#toast').textContent.includes('回源规则已保存') && !el('#cfmornew').classList.contains('open'), '保存回源规则成功提示并关闭弹窗');
   ctx.cfmOpenORManage('example.com', 0, 'cdn.example.com', 'rule-abc');
   responses['api/cf/manage/origin-delete'] = { domain: 'cdn.example.com' };

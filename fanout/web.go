@@ -1147,22 +1147,37 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body">
-      <!-- 新建模式：选域名 + 前缀。 -->
-      <div class="cfcard" id="cfmORNewCard"><h3>域名</h3>
-        <div class="row2"><label class="field"><span>Cloudflare 域名</span><select id="cfmORZone"><option value="">加载中…</option></select></label>
-        <label class="field"><span>域名前缀</span><input id="cfmORPrefix" type="text" placeholder="cdn" autocapitalize="off" spellcheck="false"></label></div>
-      </div>
-      <!-- v1.7.70：管理模式（点列表「管理」进来）：回显规则字段并可改域名/端口/启用状态。 -->
-      <div class="cfcard" id="cfmOREditCard" hidden><h3>规则</h3>
-        <div class="row2"><label class="field"><span>匹配域名</span><input id="cfmOREDomain" type="text" placeholder="cdn.example.com" autocapitalize="off" spellcheck="false"></label>
-        <label class="field"><span>状态</span><select id="cfmOREEnabled"><option value="1">启用</option><option value="0">停用</option></select></label></div>
-        <div class="cfkv"><span>所属域名</span><b class="mono" id="cfmOREZone"></b></div>
-        <div class="cfkv"><span>匹配表达式</span><b class="mono" id="cfmOREExpr"></b></div>
-        <div class="hintline" id="cfmOREDesc"></div>
+      <!-- 新建/管理共用：规则名称 + 匹配条件（新建按域名前缀或自定义表达式；管理直接改域名/表达式/启用状态）。 -->
+      <div class="cfcard"><h3>规则</h3>
+        <label class="field"><span>规则名称 <span class="dim">留空默认用域名</span></span><input id="cfmORDesc" type="text" placeholder="例如：API 回源" autocapitalize="off" spellcheck="false"></label>
+        <div id="cfmORNewCard">
+          <div class="cfg2">
+            <label class="field"><span>Cloudflare 域名</span><select id="cfmORZone"><option value="">加载中…</option></select></label>
+            <label class="field"><span>匹配方式</span><select id="cfmORMatchMode"><option value="prefix">域名前缀</option><option value="expr">自定义表达式</option></select></label>
+          </div>
+          <label class="field" id="cfmORPrefixField"><span>域名前缀</span><input id="cfmORPrefix" type="text" placeholder="cdn" autocapitalize="off" spellcheck="false"></label>
+          <label class="field" id="cfmORNewExprField" hidden><span>匹配表达式（Expression）</span><input id="cfmORNewExpr" type="text" placeholder='starts_with(http.request.uri.path, "/api")' autocapitalize="off" spellcheck="false"></label>
+        </div>
+        <div id="cfmOREditCard" hidden>
+          <div class="cfkv"><span>所属域名</span><b class="mono" id="cfmOREZone"></b></div>
+          <div class="cfg2">
+            <label class="field"><span>匹配域名</span><input id="cfmOREDomain" type="text" placeholder="cdn.example.com" autocapitalize="off" spellcheck="false"></label>
+            <label class="field"><span>状态</span><select id="cfmOREEnabled"><option value="1">启用</option><option value="0">停用</option></select></label>
+          </div>
+          <label class="field"><span>匹配表达式（Expression）</span><input id="cfmOREExpr" type="text" placeholder='(http.host eq "cdn.example.com")' autocapitalize="off" spellcheck="false"></label>
+        </div>
       </div>
       <div class="cfcard"><h3>回源</h3>
-        <div class="row2"><label class="field"><span>回源端口</span><input id="cfmORPort" type="number" inputmode="numeric" placeholder="8080"></label>
-        <label class="field" id="cfmORSSLField"><span>SSL 模式 <span class="dim" id="cfmORSSLNow"></span></span><select id="cfmORSSL"><option value="keep">保持当前</option><option value="full">完全（Full）</option><option value="flexible">灵活（Flexible）</option></select></label></div>
+        <div class="cfg2">
+          <label class="field"><span>Host Header</span><input id="cfmORHostHeader" type="text" placeholder="留空不重写" autocapitalize="off" spellcheck="false"></label>
+          <label class="field"><span>目标主机</span><input id="cfmOROriginHost" type="text" placeholder="origin.host 留空不重写" autocapitalize="off" spellcheck="false"></label>
+        </div>
+        <div class="cfg2">
+          <label class="field"><span>回源端口</span><input id="cfmORPort" type="number" inputmode="numeric" placeholder="留空不重写"></label>
+          <label class="field"><span>SNI</span><input id="cfmORSNI" type="text" placeholder="留空不重写" autocapitalize="off" spellcheck="false"></label>
+        </div>
+        <label class="field" id="cfmORSSLField"><span>SSL 模式 <span class="dim" id="cfmORSSLNow"></span></span><select id="cfmORSSL"><option value="keep">保持当前</option><option value="full">完全（Full）</option><option value="flexible">灵活（Flexible）</option></select></label>
+        <div class="hintline">Host Header / 目标主机 / 回源端口 / SNI 至少填 1 项，留空的项不重写。</div>
       </div>
     </div>
     <div class="foot">

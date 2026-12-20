@@ -162,6 +162,7 @@ func (m *cfMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hostsAny, _ := filter["clientRequestHTTPHost_in"].([]any)
 		m.graphqlLog = append(m.graphqlLog, map[string]any{
 			"zone": str(payload.Variables["zoneTag"]), "hosts": hostsAny, "query": payload.Query,
+			"since": str(filter["datetime_geq"]), "until": str(filter["datetime_lt"]),
 		})
 		var groups []any
 		for _, hv := range hostsAny {

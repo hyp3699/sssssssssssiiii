@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func callCFManage(t *testing.T, h http.HandlerFunc, body map[string]any) map[string]any {
@@ -180,6 +181,12 @@ func TestCFManageTunnelsDedupInactiveTraffic(t *testing.T) {
 		if !strings.Contains(q, "httpRequestsAdaptiveGroups") || !strings.Contains(q, "clientRequestHTTPHost") || !strings.Contains(q, "edgeResponseBytes") {
 			t.Errorf("GraphQL query 字段不对: %s", q)
 		}
+		// v1.7.71：24h 窗口留 5 分钟余量（23h55m），避免 Free 套餐 86400 秒上限因时钟偏移被拒。
+		since, err1 := time.Parse(time.RFC3339, str(g["since"]))
+		until, err2 := time.Parse(time.RFC3339, str(g["until"]))
+		if err1 != nil || err2 != nil || until.Sub(since) != 23*time.Hour+55*time.Minute {
+			t.Errorf("流量查询时间窗应为 23h55m，实际 since=%q until=%q", g["since"], g["until"])
+		}
 		var hosts []string
 		for _, h := range g["hosts"].([]any) {
 			hosts = append(hosts, str(h))
@@ -193,14 +200,27 @@ func TestCFManageTunnelsDedupInactiveTraffic(t *testing.T) {
 	if got := strings.Join(byZone["zone-example-org"], ","); got != "media.example.org" {
 		t.Errorf("zone-example-org 应批量查 media，实际 %q", got)
 	}
-	// 第二次打开走 3 分钟缓存，不再打 GraphQL；refresh 强制重查。
+	// 第二次打开走 3 分钟缓存，不再打 GraphQL；refresh 必须绕过缓存重跑 cfAttachTunnelTraffic
+	//（含重新写 e.tunnelsAt），把新流量带回并更新缓存。
 	callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID})
 	if len(mock.graphqlLog) != 2 {
 		t.Errorf("缓存命中不该重打 GraphQL，实际 %d 次", len(mock.graphqlLog))
 	}
-	callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID, "refresh": true})
+	mock.graphql["node.example.com"] = 2_000_000_000
+	out = callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID, "refresh": true})
 	if len(mock.graphqlLog) != 4 {
 		t.Errorf("refresh 应重打 GraphQL（2 个 Zone），实际共 %d 次", len(mock.graphqlLog))
+	}
+	if got := int64(num(obj(out["tunnels"].([]any)[0])["traffic_24h_bytes"])); got != 2_024_000_000 {
+		t.Errorf("refresh 应绕过缓存拿到新流量 2_024_000_000，实际 %d", got)
+	}
+	// 刷新后写回了新的缓存时间戳：紧接着不带 refresh 再查应命中刚更新的缓存，不再打 GraphQL。
+	out = callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID})
+	if len(mock.graphqlLog) != 4 {
+		t.Errorf("refresh 后普通查询应命中新缓存，实际共 %d 次", len(mock.graphqlLog))
+	}
+	if got := int64(num(obj(out["tunnels"].([]any)[0])["traffic_24h_bytes"])); got != 2_024_000_000 {
+		t.Errorf("刷新后缓存应保存新流量，实际 %d", got)
 	}
 }
 
@@ -212,8 +232,12 @@ func TestCFManageTunnelsTrafficGracefulDegrade(t *testing.T) {
 		set  func(m *cfMock)
 		want string
 	}{
-		{"无权限", func(m *cfMock) { m.graphqlErr = 403 }, "需 Analytics 权限"},
-		{"查询失败", func(m *cfMock) { m.graphqlFailMsg = "internal error" }, "查询失败"},
+		{"无权限（HTTP 403 带原文）", func(m *cfMock) { m.graphqlErr = 403 }, "需 Zone Analytics:Read 权限（HTTP 403：Authentication error）"},
+		{"无权限（GraphQL 报错）", func(m *cfMock) { m.graphqlFailMsg = "user does not have access to this zone" },
+			"需 Zone Analytics:Read 权限：user does not have access to this zone"},
+		{"查询失败带具体原因", func(m *cfMock) { m.graphqlFailMsg = "internal error" }, "查询失败: internal error"},
+		{"字段/过滤报错带具体原因", func(m *cfMock) { m.graphqlFailMsg = "unknown field httpRequestsAdaptiveGroups" },
+			"查询失败: unknown field httpRequestsAdaptiveGroups"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock, _ := setupCF(t)
@@ -879,11 +903,18 @@ func TestCFManageOriginUpdate(t *testing.T) {
 	}
 	ap := obj(updated["action_parameters"])
 	org := obj(ap["origin"])
-	if num(org["port"]) != 8443 || str(org["host"]) != "keep.example" || str(updated["action"]) != "route" {
-		t.Errorf("改端口应保留 origin 其它字段与 action，实际 %v", updated)
+	if num(org["port"]) != 8443 || str(updated["action"]) != "route" {
+		t.Errorf("改端口应保留 action 并按新字段重建 origin，实际 %v", updated)
 	}
-	if str(updated["description"]) != "Auto_Script:VLESS_WSTLS_CDN_cdn.example.com" {
-		t.Errorf("未改的 description 应保留，实际 %v", updated["description"])
+	// v1.7.71：用最新传入字段重建 action_parameters，没传的 origin.host 应被清除。
+	if _, has := org["host"]; has {
+		t.Errorf("未传 origin_host 应清除旧 origin.host，实际 %v", org)
+	}
+	if _, has := updated["ref"]; has {
+		t.Errorf("原规则本来没有 ref，不该凭空加，实际 %v", updated)
+	}
+	if str(updated["description"]) != "cdn2.example.com" {
+		t.Errorf("description 留空应默认用新域名，实际 %v", updated["description"])
 	}
 	// 其它规则保持不变。
 	second := obj(mock.origin[1])
@@ -939,7 +970,8 @@ func TestCFManageOriginUpdate(t *testing.T) {
 		body map[string]any
 		want string
 	}{
-		{"端口无效", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "port": 0}, "端口无效"},
+		{"端口无效", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "port": 70000}, "端口无效"},
+		{"重写项全空", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "port": 0}, "至少设置一项回源重写"},
 		{"域名无效", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "new_domain": "bad domain!", "port": 8443}, "域名无效"},
 		{"规则已变化（域名不符）", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "old.example.com", "port": 8443}, "规则已变化"},
 		{"规则已变化（规则 id 不符）", map[string]any{"cred_id": credID, "zone": "example.com", "index": 0, "domain": "cdn2.example.com", "rule_id": "other", "port": 8443}, "规则已变化"},
@@ -951,5 +983,172 @@ func TestCFManageOriginUpdate(t *testing.T) {
 		if out["error"] == nil || !strings.Contains(out["error"].(string), tc.want) {
 			t.Errorf("%s：应报 %q，实际 %v", tc.name, tc.want, out["error"])
 		}
+	}
+}
+
+// v1.7.71：回源规则补全 Cloudflare Origin Rules 全部字段
+// （host_header / origin.host / sni / description / expression，可只设其中几项）。
+func TestCFManageOriginFullFields(t *testing.T) {
+	mock, _ := setupCF(t)
+	credID := setupManageCred(t)
+	mock.sslMode = "flexible"
+	// 列表回显：只有 host_header / sni / origin.host、没有 origin.port 的规则也能解析。
+	mock.origin = []any{
+		map[string]any{"id": "r0", "ref": "keep-ref", "description": "只改主机头", "enabled": true,
+			"expression":        `(http.host eq "h.example.com")`,
+			"action":            "route",
+			"action_parameters": map[string]any{"host_header": "origin.internal", "sni": map[string]any{"value": "sni.internal"}}},
+	}
+	out := callCFManage(t, handleCFManageOriginList, map[string]any{"cred_id": credID, "zone": "example.com"})
+	if out["error"] != nil {
+		t.Fatalf("列回源规则应成功，实际 %v", out["error"])
+	}
+	v0 := obj(out["rules"].([]any)[0])
+	if str(v0["host_header"]) != "origin.internal" || str(v0["sni"]) != "sni.internal" ||
+		str(v0["origin_host"]) != "" || num(v0["port"]) != 0 {
+		t.Errorf("列表应回显 host_header/sni 且 port=0，实际 %v", v0)
+	}
+	// 新建校验：一项重写都没有、端口越界都拒绝。
+	out = callCFManage(t, handleCFManageOriginAdd, map[string]any{
+		"cred_id": credID, "zone": "example.com", "prefix": "empty"})
+	if out["error"] == nil || !strings.Contains(out["error"].(string), "至少设置一项回源重写") {
+		t.Errorf("没有任何重写项应报错，实际 %v", out["error"])
+	}
+	out = callCFManage(t, handleCFManageOriginAdd, map[string]any{
+		"cred_id": credID, "zone": "example.com", "prefix": "bad", "port": 70000})
+	if out["error"] == nil || !strings.Contains(out["error"].(string), "端口无效") {
+		t.Errorf("端口越界应报错，实际 %v", out["error"])
+	}
+	// 新建（域名前缀）：只改 Host Header + 目标主机 + SNI，不设端口（port=0），带规则名称。
+	dnsBefore := len(mock.dns)
+	out = callCFManage(t, handleCFManageOriginAdd, map[string]any{
+		"cred_id": credID, "zone": "example.com", "prefix": "full", "description": "完整回源",
+		"host_header": "hh.example.net", "origin_host": "origin.example.net", "sni": "sni.example.net", "ssl": "full"})
+	if out["error"] != nil {
+		t.Fatalf("新建只改 Host/目标主机/SNI 应成功，实际 %v", out["error"])
+	}
+	if str(out["domain"]) != "full.example.com" || mock.sslMode != "full" {
+		t.Errorf("新建域名/SSL 不对：%v ssl=%s", out, mock.sslMode)
+	}
+	if len(mock.dns) != dnsBefore+1 {
+		t.Errorf("域名前缀新建应写 DNS，前 %d 后 %d", dnsBefore, len(mock.dns))
+	}
+	last := obj(mock.origin[len(mock.origin)-1])
+	if str(last["description"]) != "完整回源" || str(last["expression"]) != `(http.host eq "full.example.com")` {
+		t.Errorf("新建规则名称/表达式不对：%v", last)
+	}
+	ap := obj(last["action_parameters"])
+	org := obj(ap["origin"])
+	if str(ap["host_header"]) != "hh.example.net" || str(org["host"]) != "origin.example.net" ||
+		str(obj(ap["sni"])["value"]) != "sni.example.net" {
+		t.Errorf("新建 action_parameters 不对：%v", ap)
+	}
+	if _, has := org["port"]; has {
+		t.Errorf("port=0 不应写 origin.port，实际 %v", org)
+	}
+	// 新建（自定义表达式）：不写 DNS，只加规则；名称留空默认用解析出的域名。
+	dnsBefore = len(mock.dns)
+	out = callCFManage(t, handleCFManageOriginAdd, map[string]any{
+		"cred_id": credID, "zone": "example.com", "expression": `(http.host eq "api.example.com" and starts_with(http.request.uri.path, "/api"))`,
+		"port": 8443})
+	if out["error"] != nil {
+		t.Fatalf("按自定义表达式新建应成功，实际 %v", out["error"])
+	}
+	if len(mock.dns) != dnsBefore {
+		t.Errorf("自定义表达式新建不应改 DNS，前 %d 后 %d", dnsBefore, len(mock.dns))
+	}
+	last = obj(mock.origin[len(mock.origin)-1])
+	if str(last["description"]) != "api.example.com" ||
+		str(last["expression"]) != `(http.host eq "api.example.com" and starts_with(http.request.uri.path, "/api"))` ||
+		num(obj(obj(last["action_parameters"])["origin"])["port"]) != 8443 {
+		t.Errorf("自定义表达式规则不对：%v", last)
+	}
+	// 新建（纯自定义表达式 true）：解析不出域名，名称默认用表达式；不带端口只改 SNI。
+	out = callCFManage(t, handleCFManageOriginAdd, map[string]any{
+		"cred_id": credID, "zone": "example.com", "expression": "true", "sni": "wild.example.com"})
+	if out["error"] != nil {
+		t.Fatalf("true 表达式新建应成功，实际 %v", out["error"])
+	}
+	last = obj(mock.origin[len(mock.origin)-1])
+	if str(last["description"]) != "Auto_Script:true" || str(obj(obj(last["action_parameters"])["sni"])["value"]) != "wild.example.com" {
+		t.Errorf("纯自定义表达式规则不对：%v", last)
+	}
+	// 修改：改名称/表达式/4 项重写（端口 0 清除），保留 ref/id/action 等元数据。
+	rulesBefore := len(mock.origin)
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 0, "domain": "h.example.com", "rule_id": "r0",
+		"description": "新名称", "expression": `(http.host eq "h2.example.com" and http.request.uri.path eq "/v2")`,
+		"host_header": "hh2.internal", "origin_host": "oh2.internal", "port": 0, "sni": "sni2.internal", "enabled": true,
+		"ssl": "full",
+	})
+	if out["error"] != nil {
+		t.Fatalf("修改完整字段应成功，实际 %v", out["error"])
+	}
+	if len(mock.origin) != rulesBefore {
+		t.Errorf("修改不应改变规则数量，实际 %d → %d", rulesBefore, len(mock.origin))
+	}
+	upd := obj(mock.origin[0])
+	if str(upd["description"]) != "新名称" || str(upd["ref"]) != "keep-ref" || str(upd["id"]) != "r0" ||
+		str(upd["action"]) != "route" ||
+		str(upd["expression"]) != `(http.host eq "h2.example.com" and http.request.uri.path eq "/v2")` {
+		t.Errorf("修改后元数据/名称/表达式不对：%v", upd)
+	}
+	ap = obj(upd["action_parameters"])
+	org = obj(ap["origin"])
+	if str(ap["host_header"]) != "hh2.internal" || str(org["host"]) != "oh2.internal" ||
+		str(obj(ap["sni"])["value"]) != "sni2.internal" {
+		t.Errorf("修改后 action_parameters 不对：%v", ap)
+	}
+	if _, has := org["port"]; has {
+		t.Errorf("port=0 应清除 origin.port，实际 %v", org)
+	}
+	if mock.sslMode != "full" {
+		t.Errorf("选了 SSL=full 应更新 Zone SSL，实际 %s", mock.sslMode)
+	}
+	vr := obj(out["rule"])
+	if str(vr["host_header"]) != "hh2.internal" || str(vr["origin_host"]) != "oh2.internal" || str(vr["sni"]) != "sni2.internal" ||
+		str(vr["description"]) != "新名称" || str(vr["domain"]) != "h2.example.com" || num(vr["port"]) != 0 {
+		t.Errorf("修改返回的规则视图不对：%v", vr)
+	}
+	// 修改：只留 Host Header（清空目标主机/端口/SNI）——留空即清除。
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 0, "domain": "h2.example.com", "rule_id": "r0",
+		"host_header": "only-host.internal", "port": 0, "enabled": false,
+		"description": "只改主机头", "expression": `(http.host eq "h2.example.com")`,
+	})
+	if out["error"] != nil {
+		t.Fatalf("只留 Host Header 修改应成功，实际 %v", out["error"])
+	}
+	ap = obj(obj(mock.origin[0])["action_parameters"])
+	if str(ap["host_header"]) != "only-host.internal" || ap["origin"] != nil || ap["sni"] != nil {
+		t.Errorf("留空项应被清除，实际 %v", ap)
+	}
+	if obj(mock.origin[0])["enabled"] != false {
+		t.Errorf("停用状态应写入，实际 %v", obj(mock.origin[0])["enabled"])
+	}
+	// 修改回显里应带新值。
+	out = callCFManage(t, handleCFManageOriginListAll, map[string]any{"cred_id": credID, "refresh": true})
+	if out["error"] != nil {
+		t.Fatalf("汇总应成功，实际 %v", out["error"])
+	}
+	seenHost := false
+	for _, r := range out["rules"].([]any) {
+		v := obj(r)
+		if str(v["zone"]) == "example.com" && str(v["host_header"]) == "only-host.internal" {
+			seenHost = true
+		}
+	}
+	if !seenHost {
+		t.Errorf("汇总应回显 host_header，实际 %v", out["rules"])
+	}
+	// 修改：重写项全空应报错且不改动规则。
+	before := obj(mock.origin[0])["description"]
+	out = callCFManage(t, handleCFManageOriginUpdate, map[string]any{
+		"cred_id": credID, "zone": "example.com", "index": 0, "domain": "h2.example.com", "port": 0})
+	if out["error"] == nil || !strings.Contains(out["error"].(string), "至少设置一项回源重写") {
+		t.Errorf("重写项全空应报错，实际 %v", out["error"])
+	}
+	if obj(mock.origin[0])["description"] != before {
+		t.Errorf("校验失败不应改动规则，实际 %v", mock.origin[0])
 	}
 }

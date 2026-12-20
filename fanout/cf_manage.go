@@ -29,15 +29,25 @@ func parseOriginRuleDomain(expr string) string {
 }
 
 // originRuleView 把一条回源规则转成界面要的字段。
+// v1.7.71：补全 Cloudflare Origin Rules 的全部动作参数回显
+// （host_header / origin.host / origin.port / sni.value）。
+// 只改 Host Header / SNI / 目标主机的规则没有 origin.port，port 为 0。
 func originRuleView(index int, rule any) map[string]any {
 	o := obj(rule)
 	if o == nil {
-		return map[string]any{"index": index, "description": "", "domain": "", "port": 0, "enabled": false}
+		return map[string]any{"index": index, "description": "", "domain": "", "port": 0, "enabled": false,
+			"host_header": "", "origin_host": "", "sni": ""}
 	}
 	port := 0
+	hostHeader, originHost, sni := "", "", ""
 	if ap := obj(o["action_parameters"]); ap != nil {
+		hostHeader = str(ap["host_header"])
 		if org := obj(ap["origin"]); org != nil {
 			port = num(org["port"])
+			originHost = str(org["host"])
+		}
+		if s := obj(ap["sni"]); s != nil {
+			sni = str(s["value"])
 		}
 	}
 	enabled, _ := o["enabled"].(bool)
@@ -49,7 +59,43 @@ func originRuleView(index int, rule any) map[string]any {
 		"domain":      parseOriginRuleDomain(str(o["expression"])),
 		"port":        port,
 		"enabled":     enabled,
+		"host_header": hostHeader,
+		"origin_host": originHost,
+		"sni":         sni,
 	}
+}
+
+// buildOriginActionParams 把界面填的回源重写项拼成 CF 回源规则的 action_parameters。
+// 4 项任意组合：host_header / origin.host / origin.port / sni.value；
+// 留空或端口 0 表示不重写该项，一项都没有时报错（避免写空规则被 CF 拒收）。
+func buildOriginActionParams(hostHeader, originHost string, port int, sni string) (map[string]any, error) {
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("端口无效")
+	}
+	hostHeader = strings.TrimSpace(hostHeader)
+	originHost = strings.TrimSpace(originHost)
+	sni = strings.TrimSpace(sni)
+	ap := map[string]any{}
+	if hostHeader != "" {
+		ap["host_header"] = hostHeader
+	}
+	org := map[string]any{}
+	if originHost != "" {
+		org["host"] = originHost
+	}
+	if port > 0 {
+		org["port"] = port
+	}
+	if len(org) > 0 {
+		ap["origin"] = org
+	}
+	if sni != "" {
+		ap["sni"] = map[string]any{"value": sni}
+	}
+	if len(ap) == 0 {
+		return nil, fmt.Errorf("至少设置一项回源重写（Host Header / 目标主机 / 回源端口 / SNI）")
+	}
+	return ap, nil
 }
 
 // cfManageBody 是各管理接口的通用请求体：cfOnce 凭证字段 + 各操作自己的字段。
@@ -79,8 +125,14 @@ type cfManageBody struct {
 	NewDomain  string         `json:"new_domain"` // 改回源规则：改后的匹配域名（空 = 不改）
 	RuleID     string         `json:"rule_id"`    // 删/改回源规则时核对用（可空）
 	Enabled    *bool          `json:"enabled"`    // 改回源规则：启用/停用（nil = 不改）
-	Force      bool           `json:"force"`      // 删本机正在用的隧道时确认过
-	Refresh    bool           `json:"refresh"`    // 列表查询：点刷新时强制重查，绕过短时缓存
+	// v1.7.71：回源规则完整字段（Cloudflare Origin Rules）。
+	Description string `json:"description"` // 规则名称（留空默认用域名）
+	Expression  string `json:"expression"`  // 完整匹配表达式（给了就不再拼 http.host）
+	HostHeader  string `json:"host_header"` // action_parameters.host_header
+	OriginHost  string `json:"origin_host"` // action_parameters.origin.host
+	SNI         string `json:"sni"`         // action_parameters.sni.value
+	Force       bool   `json:"force"`       // 删本机正在用的隧道时确认过
+	Refresh     bool   `json:"refresh"`     // 列表查询：点刷新时强制重查，绕过短时缓存
 }
 
 // needTunnelID 校验请求里的 Tunnel id（拼进 API 路径前必须过）。
@@ -969,8 +1021,10 @@ func handleCFManageOriginListAll(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCFManageOriginAdd 新建回源规则：脚本 cf_add_origin_rule_menu 的
-// 面板版——填回源端口、选 Zone、填域名前缀；可选改 SSL 模式；
-// 先把域名 DNS 指到本机（开小黄云），再加回源端口规则。
+// 面板版，v1.7.71 补全 Cloudflare Origin Rules 全部字段：
+//   - 匹配条件：域名前缀（自动生成 http.host eq）或直接给完整 expression
+//   - 回源动作：Host Header / 目标主机 origin.host / 回源端口 origin.port / SNI 任意组合
+//   - 可选规则名称 description 与 Zone SSL 模式；域名前缀模式照旧把 DNS 指到本机（小黄云）
 func handleCFManageOriginAdd(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
@@ -980,12 +1034,15 @@ func handleCFManageOriginAdd(w http.ResponseWriter, r *http.Request) {
 	if !c.decode(&body) {
 		return
 	}
-	if !validPort(body.Port) {
-		c.fail(http.StatusBadRequest, "端口无效")
+	ap, apErr := buildOriginActionParams(body.HostHeader, body.OriginHost, body.Port, body.SNI)
+	if apErr != nil {
+		c.fail(http.StatusBadRequest, "%s", apErr.Error())
 		return
 	}
 	prefix := strings.Trim(strings.TrimSpace(body.Prefix), ".")
-	if prefix == "" {
+	exprIn := strings.TrimSpace(body.Expression)
+	byExpr := exprIn != ""
+	if !byExpr && prefix == "" {
 		c.fail(http.StatusBadRequest, "域名前缀不能为空")
 		return
 	}
@@ -996,34 +1053,79 @@ func handleCFManageOriginAdd(w http.ResponseWriter, r *http.Request) {
 		c.fail(http.StatusBadRequest, "SSL 模式无效")
 		return
 	}
-	var domain string
+	descIn := strings.TrimSpace(body.Description)
+	var domain, expression, finalDesc string
 	err := withCFOnce(body.cfOnce, func(cr *cfCreds) error {
 		zone, ok := body.decodeZone(c, cr)
 		if !ok {
 			return errZoneResolve
 		}
-		domain = prefix + "." + zone.Name
-		if !validDomain(domain) {
-			return fmt.Errorf("域名无效：%s", domain)
+		if byExpr {
+			expression = exprIn
+			domain = parseOriginRuleDomain(expression)
+		} else {
+			domain = prefix + "." + zone.Name
+			if !validDomain(domain) {
+				return fmt.Errorf("域名无效：%s", domain)
+			}
+			expression = `(http.host eq "` + domain + `")`
 		}
-		if err := cfCheckOriginRoom(cr, zone.ID, domain); err != nil {
+		rules, err := cfGetOriginRules(cr, zone.ID)
+		if err != nil {
 			return err
+		}
+		// 域名前缀模式与脚本/旧版一致：替换同域名下旧的 Auto_Script 规则，不占新额度。
+		kept := append([]any{}, rules...)
+		if !byExpr {
+			kept = kept[:0]
+			for _, ru := range rules {
+				if isOwnOriginRule(ru, domain) {
+					continue
+				}
+				kept = append(kept, ru)
+			}
+		}
+		if limit := cfZonePlanLimit(cr, zone.ID); len(kept)+1 > limit {
+			return errOriginRulesFull(limit)
+		}
+		if descIn != "" {
+			finalDesc = descIn
+		} else if !byExpr && domain != "" {
+			finalDesc = "Auto_Script:VLESS_WSTLS_CDN_" + domain
+		} else if domain != "" {
+			finalDesc = domain
+		} else {
+			finalDesc = "Auto_Script:" + expression
+		}
+		newRule := map[string]any{
+			"description":       finalDesc,
+			"enabled":           true,
+			"expression":        expression,
+			"action":            "route",
+			"action_parameters": ap,
 		}
 		if ssl == "full" || ssl == "flexible" {
 			if err := cfSetSSL(cr, zone.ID, ssl); err != nil {
 				return err
 			}
 		}
-		ip := hostPublicIP()
-		if ip == "" {
-			return fmt.Errorf("拿不到本机公网 IP，无法配 DNS")
+		if !byExpr {
+			ip := hostPublicIP()
+			if ip == "" {
+				return fmt.Errorf("拿不到本机公网 IP，无法配 DNS")
+			}
+			if err := cfUpsertDNS(cr, zone.ID, domain, ip, true); err != nil {
+				return err
+			}
 		}
-		if err := cfUpsertDNS(cr, zone.ID, domain, ip, true); err != nil {
-			return err
-		}
-		return cfSetOriginPort(cr, zone.ID, domain, body.Port)
+		kept = append(kept, newRule)
+		return cfPutOriginRules(cr, zone.ID, kept)
 	})
-	recordOp("新建回源规则", domain, err)
+	logged := domain
+	if logged == "" {
+		logged = expression
+	}
+	recordOp("新建回源规则", logged, err)
 	if err != nil {
 		if err == errZoneResolve {
 			return
@@ -1034,12 +1136,15 @@ func handleCFManageOriginAdd(w http.ResponseWriter, r *http.Request) {
 	if ssl == "" || ssl == "keep" {
 		ssl = "保持当前"
 	}
-	c.ok(map[string]any{"domain": domain, "port": body.Port, "ssl": ssl})
+	c.ok(map[string]any{"domain": domain, "expression": expression, "description": finalDesc,
+		"port": body.Port, "ssl": ssl})
 }
 
-// handleCFManageOriginUpdate 修改回源规则（v1.7.70）：按序号定位（核对域名/规则 id
-// 与前端看到的一致才改），可改匹配域名（同步改写 expression 里的 http.host）、
-// 回源端口与启用状态；整份 PUT 走 cfPutOriginRules，写后清 3 分钟列表缓存。
+// handleCFManageOriginUpdate 修改回源规则（v1.7.70 起可按序号改，v1.7.71 补全全部字段）：
+// 按序号定位（核对域名/规则 id 与前端看到的一致才改），可改规则名称、匹配表达式/域名、
+// 启用状态，以及 Host Header / 目标主机 / 回源端口 / SNI 任意组合（留空即清除该项，
+// 用最新传入字段重建 action_parameters），保留 ref 等未暴露的规则元数据；
+// 选了 SSL（非 keep）也一并更新 Zone SSL 模式；整份 PUT 走 cfPutOriginRules，写后清缓存。
 func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
@@ -1049,8 +1154,9 @@ func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
 	if !c.decode(&body) {
 		return
 	}
-	if !validPort(body.Port) {
-		c.fail(http.StatusBadRequest, "端口无效")
+	ap, apErr := buildOriginActionParams(body.HostHeader, body.OriginHost, body.Port, body.SNI)
+	if apErr != nil {
+		c.fail(http.StatusBadRequest, "%s", apErr.Error())
 		return
 	}
 	want := strings.ToLower(strings.Trim(strings.TrimSpace(body.Domain), "."))
@@ -1061,6 +1167,15 @@ func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if newDomain != "" && !validDomain(newDomain) {
 		c.fail(http.StatusBadRequest, "域名无效：%s", newDomain)
+		return
+	}
+	exprIn := strings.TrimSpace(body.Expression)
+	descIn := strings.TrimSpace(body.Description)
+	ssl := strings.TrimSpace(body.SSL)
+	switch ssl {
+	case "", "keep", "full", "flexible":
+	default:
+		c.fail(http.StatusBadRequest, "SSL 模式无效")
 		return
 	}
 	var view map[string]any
@@ -1080,39 +1195,50 @@ func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
 		if rule == nil {
 			return fmt.Errorf("无法读取回源规则")
 		}
-		oldDomain := parseOriginRuleDomain(str(rule["expression"]))
+		oldExpr := str(rule["expression"])
+		oldDomain := parseOriginRuleDomain(oldExpr)
 		// 列表可能过期：序号对应的规则必须还是前端看到的那条，否则不改。
 		if (want != "" && !strings.EqualFold(oldDomain, want)) ||
 			(body.RuleID != "" && str(rule["id"]) != body.RuleID) {
 			return fmt.Errorf("规则已变化，请刷新")
 		}
+		// 保留 id / ref / action 等未暴露的规则元数据。
 		updated := map[string]any{}
 		for k, v := range rule {
 			updated[k] = v
 		}
-		if newDomain != "" && !strings.EqualFold(newDomain, oldDomain) {
-			expr := str(rule["expression"])
-			if reOriginHost.MatchString(expr) {
-				updated["expression"] = reOriginHost.ReplaceAllString(expr, `http.host eq "`+newDomain+`"`)
+		switch {
+		case exprIn != "":
+			updated["expression"] = exprIn
+		case newDomain != "" && !strings.EqualFold(newDomain, oldDomain):
+			if reOriginHost.MatchString(oldExpr) {
+				updated["expression"] = reOriginHost.ReplaceAllString(oldExpr, `http.host eq "`+newDomain+`"`)
 			} else {
 				updated["expression"] = `(http.host eq "` + newDomain + `")`
 			}
 		}
-		ap := map[string]any{}
-		if oldAP := obj(rule["action_parameters"]); oldAP != nil {
-			for k, v := range oldAP {
-				ap[k] = v
+		newExpr := strings.TrimSpace(str(updated["expression"]))
+		if newExpr == "" {
+			return fmt.Errorf("匹配表达式不能为空")
+		}
+		updated["expression"] = newExpr
+		newDom := parseOriginRuleDomain(newExpr)
+		if descIn != "" {
+			updated["description"] = descIn
+		} else if strings.TrimSpace(str(updated["description"])) == "" || newDom != "" || newDomain != "" {
+			// 规则名称留空默认用域名（与新建一致）；解析不出域名时保留原名称。
+			switch {
+			case newDom != "":
+				updated["description"] = newDom
+			case newDomain != "":
+				updated["description"] = newDomain
 			}
 		}
-		org := map[string]any{}
-		if oldOrg := obj(ap["origin"]); oldOrg != nil {
-			for k, v := range oldOrg {
-				org[k] = v
-			}
-		}
-		org["port"] = body.Port
-		ap["origin"] = org
+		// 用最新传入字段重建 action_parameters：留空即清除对应重写项。
 		updated["action_parameters"] = ap
+		if _, has := updated["action"]; !has {
+			updated["action"] = "route"
+		}
 		if body.Enabled != nil {
 			updated["enabled"] = *body.Enabled
 		}
@@ -1121,8 +1247,16 @@ func handleCFManageOriginUpdate(w http.ResponseWriter, r *http.Request) {
 		if err := cfPutOriginRules(cr, zone.ID, kept); err != nil {
 			return err
 		}
+		if ssl == "full" || ssl == "flexible" {
+			if err := cfSetSSL(cr, zone.ID, ssl); err != nil {
+				return err
+			}
+		}
 		view = originRuleView(body.Index, updated)
 		view["zone"] = zone.Name
+		if ssl == "full" || ssl == "flexible" {
+			view["ssl"] = ssl
+		}
 		return nil
 	})
 	logged := newDomain

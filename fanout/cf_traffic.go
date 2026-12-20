@@ -30,8 +30,54 @@ const cfTraffic24hQuery = `query ($zoneTag: string, $filter: filter) {
   }
 }`
 
-// errCFAnalyticsPerm 表示凭证缺少 Analytics 权限（前端显示「需 Analytics 权限」）。
-var errCFAnalyticsPerm = errors.New("需 Analytics 权限")
+// errCFAnalyticsPerm 表示凭证缺少 Zone Analytics:Read 权限（前端显示具体权限名）。
+var errCFAnalyticsPerm = errors.New("需 Zone Analytics:Read 权限")
+
+// cfTrafficErrText 把流量查询错误转成给用户看的简短文本：
+// 权限错误保留「需 Zone Analytics:Read 权限」并带上 CF 原文；其它错误带具体原因，
+// 不再统一吞成「查询失败」。
+func cfTrafficErrText(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.Join(strings.Fields(safeErrText(err.Error())), " ")
+	if errors.Is(err, errCFAnalyticsPerm) {
+		return clipErrText(msg, 180)
+	}
+	msg = strings.TrimPrefix(msg, "Cloudflare GraphQL: ")
+	return clipErrText("查询失败: "+msg, 180)
+}
+
+func clipErrText(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+// cfGraphQLErrorsText 把 GraphQL 响应里的 errors 数组拼成简短可读文本。
+// 有 message 用 message，没 message 时退回错误 code；都没有返回空串。
+func cfGraphQLErrorsText(out map[string]any) string {
+	errs, _ := out["errors"].([]any)
+	var msgs []string
+	for _, e := range errs {
+		o := obj(e)
+		if o == nil {
+			continue
+		}
+		msg := strings.TrimSpace(str(o["message"]))
+		if msg == "" {
+			if code := num(o["code"]); code != 0 {
+				msg = fmt.Sprintf("code %d", code)
+			}
+		}
+		if msg != "" {
+			msgs = append(msgs, msg)
+		}
+	}
+	return strings.Join(msgs, "; ")
+}
 
 // cfGraphQL 发一次 GraphQL 查询（POST /graphql），返回 data 对象。
 // 鉴权头与 cfCall 相同（Token 走 Bearer，Global Key 走 X-Auth-Email/Key）。
@@ -64,6 +110,10 @@ func cfGraphQL(cr *cfCreds, query string, vars map[string]any) (map[string]any, 
 	var out map[string]any
 	_ = json.Unmarshal(blob, &out)
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// 把 CF 返回的原始错误一起带上（例如 Authentication error / 权限不足 / Token 未生效）。
+		if detail := cfGraphQLErrorsText(out); detail != "" {
+			return nil, fmt.Errorf("%w（HTTP %d：%s）", errCFAnalyticsPerm, resp.StatusCode, detail)
+		}
 		return nil, fmt.Errorf("%w（HTTP %d）", errCFAnalyticsPerm, resp.StatusCode)
 	}
 	if out == nil {
@@ -84,6 +134,8 @@ func cfGraphQL(cr *cfCreds, query string, vars map[string]any) (map[string]any, 
 			msg := str(o["message"])
 			if msg != "" {
 				msgs = append(msgs, msg)
+			} else if code := num(o["code"]); code != 0 {
+				msgs = append(msgs, fmt.Sprintf("code %d", code))
 			}
 			low := strings.ToLower(msg)
 			for _, kw := range []string{"auth", "permission", "not allowed", "does not have access", "do not have access", "no access", "not entitled", "entitlement", "forbidden", "unauthorized", "invalid token"} {
@@ -100,11 +152,14 @@ func cfGraphQL(cr *cfCreds, query string, vars map[string]any) (map[string]any, 
 		if perm {
 			return nil, fmt.Errorf("%w：%s", errCFAnalyticsPerm, msg)
 		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("Cloudflare GraphQL（HTTP %d）: %s", resp.StatusCode, msg)
+		}
 		return nil, fmt.Errorf("Cloudflare GraphQL: %s", msg)
 	}
 	data := obj(out["data"])
 	if data == nil {
-		return nil, fmt.Errorf("Cloudflare GraphQL 没有返回数据")
+		return nil, fmt.Errorf("Cloudflare GraphQL 没有返回数据（HTTP %d）", resp.StatusCode)
 	}
 	return data, nil
 }
@@ -202,7 +257,7 @@ func cfAttachTunnelTraffic(cr *cfCreds, out []map[string]any, hostsList [][]stri
 	if !ok {
 		z, err := cfZones(cr)
 		if err != nil {
-			markAllTrafficError(out, hostsList, "查询失败")
+			markAllTrafficError(out, hostsList, cfTrafficErrText(err))
 			return
 		}
 		zones = z
@@ -244,7 +299,8 @@ func cfAttachTunnelTraffic(cr *cfCreds, out []map[string]any, hostsList [][]stri
 		return
 	}
 	now := time.Now()
-	since := now.Add(-24 * time.Hour)
+	// Free 套餐 GraphQL 最多查 86400 秒；留 5 分钟余量，避免时钟小幅偏移踩线被拒。
+	since := now.Add(-23*time.Hour - 55*time.Minute)
 	results := make(map[string]map[string]int64, len(zoneOrder))
 	errs := make(map[string]error, len(zoneOrder))
 	cfParallel(len(zoneOrder), 4, func(i int) {
@@ -281,11 +337,7 @@ func cfAttachTunnelTraffic(cr *cfCreds, out []map[string]any, hostsList [][]stri
 			continue
 		}
 		if qerr != nil {
-			if errors.Is(qerr, errCFAnalyticsPerm) {
-				v["traffic_error"] = "需 Analytics 权限"
-			} else {
-				v["traffic_error"] = "查询失败"
-			}
+			v["traffic_error"] = cfTrafficErrText(qerr)
 			continue
 		}
 		v["traffic_24h_bytes"] = total
