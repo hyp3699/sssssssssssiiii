@@ -3375,51 +3375,76 @@ function renderCF(){
   document.querySelectorAll('#cfbox [data-cred-act]').forEach(b => {
     b.onclick = () => {
       if(b.dataset.credAct === 'del') return withBusy(b, () => deleteCred(b.dataset.id));
-      if(b.dataset.credAct === 'rename') return withBusy(b, () => renameCred(b.dataset.id));
+      if(b.dataset.credAct === 'rename') return withBusy(b, () => openCredEdit(b.dataset.id));
     };
   });
 }
 
 // ---- 凭证管理 ----
+// #cfcrednew 弹窗双模式：credEditId 为空 = 添加凭证；非空 = 修改凭证（保留原 id，
+// 令牌/密钥留空则后端保留原值，原域名续期绑定与 acme.sh 旧令牌同步）。
+let credEditId = '';
 function syncCredNewKind(){
   const token = $('#ccnKind').value === 'token';
   $('#ccnTokenWrap').hidden = !token;
   $('#ccnGlobalWrap').hidden = token;
+  const editing = !!credEditId;
+  $('#ccnToken').placeholder = editing ? '留空则保持原令牌不变' : '粘贴 Cloudflare API Token';
+  $('#ccnEmail').placeholder = editing ? '留空则保持原邮箱不变' : 'Cloudflare 登录邮箱';
+  $('#ccnKey').placeholder = editing ? '留空则保持原 Key 不变' : 'Global API Key';
 }
 function openCredNew(){
+  credEditId = '';
   $('#ccnTitle').textContent = '添加凭证';
   $('#ccnName').value = '';
   $('#ccnKind').value = 'token';
   $('#ccnToken').value = '';
   $('#ccnEmail').value = '';
   $('#ccnKey').value = '';
+  if($('#ccnEditTip')) $('#ccnEditTip').hidden = true;
+  syncCredNewKind();
+  openModal('cfcrednew');
+}
+function openCredEdit(id){
+  const store = infraState.cfCreds || {};
+  const cur = (store.creds || []).find(c => c.id === id);
+  if(!cur) return toast('凭证不存在（可能已被删除）', true);
+  credEditId = id;
+  $('#ccnTitle').textContent = '修改凭证';
+  $('#ccnName').value = cur.name || '';
+  $('#ccnKind').value = cur.kind === 'global' ? 'global' : 'token';
+  $('#ccnToken').value = '';
+  $('#ccnEmail').value = '';
+  $('#ccnKey').value = '';
+  if($('#ccnEditTip')) $('#ccnEditTip').hidden = false;
   syncCredNewKind();
   openModal('cfcrednew');
 }
 async function submitCredNew(){
   const kind = $('#ccnKind').value;
-  const body = {action: 'add', name: $('#ccnName').value.trim(), kind};
-  if(kind === 'token') body.token = $('#ccnToken').value.trim();
-  else { body.email = $('#ccnEmail').value.trim(); body.key = $('#ccnKey').value.trim(); }
+  const editing = !!credEditId;
+  const body = {action: editing ? 'update' : 'add', name: $('#ccnName').value.trim(), kind};
+  if(editing) body.id = credEditId;
+  if(kind === 'token') {
+    const tok = $('#ccnToken').value.trim();
+    if(tok || !editing) body.token = tok;
+  } else {
+    const email = $('#ccnEmail').value.trim();
+    const key = $('#ccnKey').value.trim();
+    if(email || !editing) body.email = email;
+    if(key || !editing) body.key = key;
+  }
   if(!body.name) return toast('先给凭证起个名字', true);
   const d = await postJSON('/api/cf/creds', body);
   if(d.error) return toast(d.error, true);
   closeModal('cfcrednew');
-  toast('凭证已添加：' + body.name);
+  toast(editing ? ('凭证已修改：' + body.name + (d.acme_synced ? '（已同步 acme.sh 续期令牌）' : '')) : ('凭证已添加：' + body.name));
   loadInfra();
 }
 function credDisplayName(id){
   const store = infraState.cfCreds || {};
   const cur = (store.creds || []).find(c => c.id === id);
   return cur ? cur.name : id;
-}
-async function renameCred(id){
-  const name = await promptBox('给凭证改个名字', credDisplayName(id));
-  if(name === null) return;
-  const d = await postJSON('/api/cf/creds', {action: 'rename', id, name: (name || '').trim()});
-  if(d.error) return toast(d.error, true);
-  toast('已改名');
-  loadInfra();
 }
 async function deleteCred(id){
   const name = credDisplayName(id);

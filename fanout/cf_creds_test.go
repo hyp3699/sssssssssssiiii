@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---- 多凭证：增删改名与校验 ----
@@ -507,5 +510,418 @@ func TestMigrateGlobalDedupAndNameCollision(t *testing.T) {
 	}
 	if pathExists(lp.CFTokenFile) {
 		t.Error("迁移后 token 文件应被删掉")
+	}
+}
+
+// ---- 编辑凭证：保留原 id 与域名默认绑定、留空保原密文、改类型、重名拒绝 ----
+
+func TestUpdateNamedCred(t *testing.T) {
+	_, _ = setupPanel(t)
+	const (
+		oldTok  = "named-token-1234567890abcdef"
+		newTok  = "updated-token-0987654321fedcba"
+		globKey = "global-key-1234567890abcdef"
+	)
+	p, err := addNamedCred(&namedCred{Name: "主站", Kind: "token", Token: oldTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setDefaultCred("a.example.com", p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 只改名，令牌留空 → 原令牌保留、id 与默认绑定不变
+	pub, synced, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站新", Kind: "token"})
+	if err != nil {
+		t.Fatalf("改名失败: %v", err)
+	}
+	if synced {
+		t.Error("只改名不应同步 acme account.conf")
+	}
+	if pub.ID != p.ID || pub.Name != "主站新" || pub.Kind != "token" {
+		t.Errorf("改名后公开信息不对: %+v", pub)
+	}
+	if strings.Contains(pub.Hint, oldTok) || pub.Hint == "" {
+		t.Errorf("掩码不应含完整令牌且不能为空: %q", pub.Hint)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Token != oldTok {
+		t.Errorf("令牌留空应保留原令牌: %+v", c)
+	}
+	if got := defaultCredID("a.example.com"); got != p.ID {
+		t.Errorf("改名后默认绑定应保留: %q", got)
+	}
+
+	// 2) 改名 + 换令牌 → 保留原 id 与默认域名绑定
+	pub, synced, err = updateNamedCred(&namedCred{ID: p.ID, Name: "主站二号", Kind: "token", Token: newTok})
+	if err != nil {
+		t.Fatalf("换令牌失败: %v", err)
+	}
+	if synced {
+		t.Error("没有 account.conf 时不该报同步成功")
+	}
+	if pub.ID != p.ID || pub.Name != "主站二号" || pub.Kind != "token" {
+		t.Errorf("换令牌后公开信息不对: %+v", pub)
+	}
+	if strings.Contains(pub.Hint, newTok) {
+		t.Errorf("掩码不应含完整新令牌: %q", pub.Hint)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Token != newTok {
+		t.Errorf("换令牌后存储不对: %+v", c)
+	}
+	if got := defaultCredID("a.example.com"); got != p.ID {
+		t.Errorf("换令牌后默认绑定应保留: %q", got)
+	}
+	cr, name, id, err := resolveRenewCreds("a.example.com", "")
+	if err != nil || cr.Token != newTok || name != "主站二号" || id != p.ID {
+		t.Errorf("默认解析应拿到新令牌与改名后的名字: creds=%+v name=%q id=%q err=%v", cr, name, id, err)
+	}
+
+	// 3) 重名拒绝；保持自身名字允许；空名字拒绝；不存在的 id 报错
+	if _, err := addNamedCred(&namedCred{Name: "副站", Kind: "token", Token: "other-token-1234567890abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "副站", Kind: "token"}); err == nil {
+		t.Error("改成已有名字应该被拒绝")
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站二号", Kind: "token"}); err != nil {
+		t.Errorf("保持自身名字应允许: %v", err)
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "  ", Kind: "token"}); err == nil {
+		t.Error("空名字应该被拒绝")
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: "deadbeefdeadbeef", Name: "x", Kind: "token"}); err == nil {
+		t.Error("不存在的 id 应该报错")
+	}
+
+	// 4) 改类型 token → global：没给邮箱+Key 应拒绝且原凭证不动
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站二号", Kind: "global"}); err == nil {
+		t.Error("换类型却没给新凭证值应该被拒绝")
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Kind != "token" || c.Token != newTok {
+		t.Errorf("换类型失败后原凭证不应被改: %+v", c)
+	}
+	// 给齐邮箱+Key → 成功，id 与默认绑定仍保留，旧 Token 清掉
+	pub, _, err = updateNamedCred(&namedCred{ID: p.ID, Name: "主站二号", Kind: "global", Email: "me@example.com", Key: globKey})
+	if err != nil {
+		t.Fatalf("换到 global 失败: %v", err)
+	}
+	if pub.Kind != "global" || !strings.Contains(pub.Hint, "me@example.com") || strings.Contains(pub.Hint, globKey) {
+		t.Errorf("换到 global 后掩码不对: %+v", pub)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Kind != "global" || c.Email != "me@example.com" || c.Key != globKey || c.Token != "" {
+		t.Errorf("换到 global 后存储不对: %+v", c)
+	}
+	if got := defaultCredID("a.example.com"); got != p.ID {
+		t.Errorf("换类型后默认绑定应保留: %q", got)
+	}
+
+	// 5) global 同类型留空保原值；只改邮箱时 Key 保留
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站三号", Kind: "global"}); err != nil {
+		t.Fatalf("global 留空保原值失败: %v", err)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Email != "me@example.com" || c.Key != globKey {
+		t.Errorf("global 留空应保留邮箱和 Key: %+v", c)
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站三号", Kind: "global", Email: "new@example.com"}); err != nil {
+		t.Fatalf("只改邮箱失败: %v", err)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Email != "new@example.com" || c.Key != globKey {
+		t.Errorf("只改邮箱时 Key 应保留: %+v", c)
+	}
+
+	// 6) global → token 留空拒绝，给新值成功
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站三号", Kind: "token"}); err == nil {
+		t.Error("global 换成 token 却没给 Token 应该被拒绝")
+	}
+	pub, _, err = updateNamedCred(&namedCred{ID: p.ID, Name: "主站三号", Kind: "token", Token: "switched-token-1234567890abcd"})
+	if err != nil {
+		t.Fatalf("换回 token 失败: %v", err)
+	}
+	if pub.Kind != "token" || strings.Contains(pub.Hint, "switched-token-1234567890abcd") {
+		t.Errorf("换回 token 后掩码不对: %+v", pub)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Kind != "token" || c.Token != "switched-token-1234567890abcd" || c.Email != "" || c.Key != "" {
+		t.Errorf("换回 token 后应清掉旧 global 字段: %+v", c)
+	}
+	if got := defaultCredID("a.example.com"); got != p.ID {
+		t.Errorf("多次修改后默认绑定应仍保留: %q", got)
+	}
+}
+
+// ---- 编辑凭证后清掉该凭证在 cfListCache 里的 3 分钟缓存（新旧键都清） ----
+
+func TestUpdateNamedCredClearsCache(t *testing.T) {
+	_, _ = setupPanel(t)
+	cfListCacheClearForTest()
+	p, err := addNamedCred(&namedCred{Name: "主站", Kind: "token", Token: "old-token-1234567890abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCr := namedCredByID(p.ID).toCF()
+	cfListCacheStore(oldCr, func(e *cfListCacheEntry) {
+		e.zones = []cfZone{{ID: "z1", Name: "example.com"}}
+		e.zonesAt = time.Now()
+		e.tunnels = []map[string]any{{"id": "t1"}}
+		e.tunnelsAt = time.Now()
+	})
+	if _, ok := cfZonesCacheGet(oldCr); !ok {
+		t.Fatal("准备缓存失败")
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站", Kind: "token", Token: "new-token-1234567890abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	newCr := namedCredByID(p.ID).toCF()
+	if _, ok := cfZonesCacheGet(oldCr); ok {
+		t.Error("换令牌后旧凭证键下的缓存应清掉")
+	}
+	if _, ok := cfZonesCacheGet(newCr); ok {
+		t.Error("新凭证不应复用旧缓存")
+	}
+	// 只改名（值没变）也要清缓存
+	cfListCacheStore(newCr, func(e *cfListCacheEntry) {
+		e.zones = []cfZone{{ID: "z1", Name: "example.com"}}
+		e.zonesAt = time.Now()
+	})
+	if _, ok := cfZonesCacheGet(newCr); !ok {
+		t.Fatal("准备缓存失败（第二次）")
+	}
+	if _, _, err := updateNamedCred(&namedCred{ID: p.ID, Name: "改名", Kind: "token"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfZonesCacheGet(newCr); ok {
+		t.Error("只改名也应清该凭证的缓存")
+	}
+	cfListCacheClearForTest()
+}
+
+// ---- 同步本机 acme.sh account.conf 的旧令牌 ----
+
+func TestUpdateNamedCredSyncsAcmeAccountConf(t *testing.T) {
+	lp, _ := setupPanel(t)
+	conf := filepath.Join(filepath.Dir(lp.AcmeSh), "account.conf")
+	if err := os.MkdirAll(filepath.Dir(conf), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		oldTok = "old-token-1234567890abcdef"
+		newTok = "new-token-1234567890abcdef"
+	)
+
+	// 1) account.conf 存的正是旧令牌 → 换令牌时同步替换，其他行原样保留
+	p, err := addNamedCred(&namedCred{Name: "主站", Kind: "token", Token: oldTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := "LOG_FILE='/root/.acme.sh/acme.sh.log'\nSAVED_CF_Token='" + oldTok + "'\nSAVED_CF_Account_ID='acc123'\n"
+	if err := os.WriteFile(conf, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, synced, err := updateNamedCred(&namedCred{ID: p.ID, Name: "主站", Kind: "token", Token: newTok})
+	if err != nil {
+		t.Fatalf("换令牌失败: %v", err)
+	}
+	if !synced {
+		t.Error("account.conf 是旧令牌时应同步并返回 synced=true")
+	}
+	blob, _ := os.ReadFile(conf)
+	s := string(blob)
+	if !strings.Contains(s, "SAVED_CF_Token='"+newTok+"'") || strings.Contains(s, oldTok) {
+		t.Errorf("account.conf 里的旧令牌应替换成新令牌: %s", s)
+	}
+	if !strings.Contains(s, "LOG_FILE='/root/.acme.sh/acme.sh.log'") || !strings.Contains(s, "SAVED_CF_Account_ID='acc123'") {
+		t.Errorf("account.conf 其他行不应被改: %s", s)
+	}
+	if st, err := os.Stat(conf); err != nil || st.Mode().Perm() != 0600 {
+		t.Errorf("account.conf 权限应为 0600: %v", st)
+	}
+
+	// 2) account.conf 存的是别的令牌 → 不误改，synced=false
+	other := "SAVED_CF_Token='someone-elses-token-1234567890'\n"
+	if err := os.WriteFile(conf, []byte(other), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const tok3 = "third-token-1234567890abcdef"
+	_, synced, err = updateNamedCred(&namedCred{ID: p.ID, Name: "主站", Kind: "token", Token: tok3})
+	if err != nil {
+		t.Fatalf("换令牌失败: %v", err)
+	}
+	if synced {
+		t.Error("account.conf 不是旧令牌时不应同步")
+	}
+	blob, _ = os.ReadFile(conf)
+	if string(blob) != other {
+		t.Errorf("不匹配时不应改 account.conf: %s", blob)
+	}
+
+	// 3) 只改名字（值没变）→ synced=false，account.conf 不动
+	matched := "SAVED_CF_Token='" + tok3 + "'\n"
+	if err := os.WriteFile(conf, []byte(matched), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, synced, err = updateNamedCred(&namedCred{ID: p.ID, Name: "改名", Kind: "token"})
+	if err != nil || synced {
+		t.Errorf("只改名不应同步: synced=%v err=%v", synced, err)
+	}
+	blob, _ = os.ReadFile(conf)
+	if string(blob) != matched {
+		t.Error("只改名不应改 account.conf")
+	}
+
+	// 4) account.conf 不存在 → 凭证照样能改好，synced=false，不报错
+	if err := os.Remove(conf); err != nil {
+		t.Fatal(err)
+	}
+	_, synced, err = updateNamedCred(&namedCred{ID: p.ID, Name: "改名", Kind: "token", Token: "fourth-token-1234567890abcdef"})
+	if err != nil || synced {
+		t.Errorf("account.conf 不存在不应阻断保存: synced=%v err=%v", synced, err)
+	}
+
+	// 5) Global Key：SAVED_CF_Email + SAVED_CF_Key 都匹配旧值时一起替换
+	g, err := addNamedCred(&namedCred{Name: "Global号", Kind: "global", Email: "old@example.com", Key: "old-global-key-1234567890abcd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gConf := "SAVED_CF_Email='old@example.com'\nSAVED_CF_Key='old-global-key-1234567890abcd'\nOTHER='keep'\n"
+	if err := os.WriteFile(conf, []byte(gConf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, synced, err = updateNamedCred(&namedCred{ID: g.ID, Name: "Global号", Kind: "global", Email: "new@example.com", Key: "new-global-key-1234567890abcd"})
+	if err != nil {
+		t.Fatalf("改 Global Key 失败: %v", err)
+	}
+	if !synced {
+		t.Error("Global Key 旧值匹配时应同步 account.conf")
+	}
+	blob, _ = os.ReadFile(conf)
+	s = string(blob)
+	if !strings.Contains(s, "SAVED_CF_Email='new@example.com'") || !strings.Contains(s, "SAVED_CF_Key='new-global-key-1234567890abcd'") {
+		t.Errorf("Global Key 应替换为新值: %s", s)
+	}
+	if strings.Contains(s, "old@example.com") || strings.Contains(s, "old-global-key-1234567890abcd") || !strings.Contains(s, "OTHER='keep'") {
+		t.Errorf("Global Key 旧值应清掉且保留其他行: %s", s)
+	}
+
+	// 6) Global：只有 Key 匹配但 Email 不匹配 → 不误改
+	half := "SAVED_CF_Email='other@example.com'\nSAVED_CF_Key='new-global-key-1234567890abcd'\n"
+	if err := os.WriteFile(conf, []byte(half), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, synced, err = updateNamedCred(&namedCred{ID: g.ID, Name: "Global号", Kind: "global", Key: "third-global-key-1234567890abcd"})
+	if err != nil || synced {
+		t.Errorf("Global 只有 Key 匹配不应同步: synced=%v err=%v", synced, err)
+	}
+	blob, _ = os.ReadFile(conf)
+	if string(blob) != half {
+		t.Errorf("Global 不匹配时不应改 account.conf: %s", blob)
+	}
+}
+
+// ---- API：POST /api/cf/creds action=update 返回脱敏凭证与 acme_synced ----
+
+func TestCFCredsAPIUpdate(t *testing.T) {
+	lp, _ := setupPanel(t)
+	mux := newAdminMux()
+	const (
+		oldTok = "api-old-token-1234567890abcd"
+		newTok = "api-new-token-1234567890abcd"
+	)
+	p, err := addNamedCred(&namedCred{Name: "主站", Kind: "token", Token: oldTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setDefaultCred("a.example.com", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(filepath.Dir(lp.AcmeSh), "account.conf")
+	if err := os.MkdirAll(filepath.Dir(conf), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conf, []byte("SAVED_CF_Token='"+oldTok+"'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	body := fmt.Sprintf(`{"action":"update","id":%q,"name":"主站改","kind":"token","token":%q}`, p.ID, newTok)
+	_, out := callAPI(t, mux, http.MethodPost, "/api/cf/creds", body)
+	if out["error"] != nil {
+		t.Fatalf("update 应成功: %+v", out)
+	}
+	if out["acme_synced"] != true {
+		t.Errorf("acme_synced 应为 true: %+v", out)
+	}
+	cred, _ := out["cred"].(map[string]any)
+	if cred["id"] != p.ID || cred["name"] != "主站改" || cred["kind"] != "token" {
+		t.Errorf("返回的公开凭证不对: %+v", cred)
+	}
+	if hint, _ := cred["hint"].(string); hint == "" || strings.Contains(hint, newTok) {
+		t.Errorf("返回的 hint 应是掩码且不含完整令牌: %q", hint)
+	}
+	for _, k := range []string{"token", "key", "email"} {
+		if _, ok := cred[k]; ok {
+			t.Errorf("返回的公开凭证不应含字段 %q: %+v", k, cred)
+		}
+	}
+	// GET 列表同样不回传完整令牌，默认绑定仍在
+	_, got := callAPI(t, mux, http.MethodGet, "/api/cf/creds", "")
+	if raw, _ := json.Marshal(got); strings.Contains(string(raw), newTok) || strings.Contains(string(raw), oldTok) {
+		t.Errorf("GET /api/cf/creds 不应回传完整令牌: %s", raw)
+	}
+	defs, _ := got["defaults"].(map[string]any)
+	if defs["a.example.com"] != p.ID {
+		t.Errorf("默认绑定应保留: %+v", defs)
+	}
+
+	// 留空令牌只改名 → 原令牌保留，acme_synced=false
+	body = fmt.Sprintf(`{"action":"update","id":%q,"name":"主站再改","kind":"token"}`, p.ID)
+	_, out = callAPI(t, mux, http.MethodPost, "/api/cf/creds", body)
+	if out["error"] != nil {
+		t.Fatalf("留空令牌 update 应成功: %+v", out)
+	}
+	if out["acme_synced"] == true {
+		t.Error("只改名不应 acme_synced=true")
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Token != newTok || c.Name != "主站再改" {
+		t.Errorf("留空应保持原令牌: %+v", c)
+	}
+
+	// action=rename 兼容保留
+	body = fmt.Sprintf(`{"action":"rename","id":%q,"name":"兼容改名"}`, p.ID)
+	_, out = callAPI(t, mux, http.MethodPost, "/api/cf/creds", body)
+	if out["error"] != nil {
+		t.Fatalf("rename 兼容应成功: %+v", out)
+	}
+	if c := namedCredByID(p.ID); c == nil || c.Name != "兼容改名" || c.Token != newTok {
+		t.Errorf("rename 后名字或令牌不对: %+v", c)
+	}
+}
+
+// ---- 申请证书用命名凭证 cred_id → 记为该域名的默认凭证（续期默认跟着走） ----
+
+func TestIssueCertWithNamedCredRecordsDefault(t *testing.T) {
+	setupCF(t)
+	lp := panelPaths()
+	const domain = "example.com"
+	newCert, newKey := makeCAIssuedCert(t, domain, "Test CA")
+	writeFakeAcme(t, lp, newCert, newKey)
+	p, err := addNamedCred(&namedCred{Name: "主站", Kind: "token", Token: "named-token-1234567890abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultCredID(domain); got != "" {
+		t.Fatalf("申请前不应已有默认凭证: %q", got)
+	}
+	item, logs, err := issueCert(namedCredByID(p.ID).toCF(), certIssueSpec{Zone: domain, Mode: "root", cfOnce: cfOnce{CredID: p.ID}})
+	if err != nil {
+		t.Fatalf("用命名凭证申请证书失败: %v\n日志: %s", err, logs)
+	}
+	if item == nil || item.Domain != domain {
+		t.Errorf("申请后证书信息不对: %+v", item)
+	}
+	if got := defaultCredID(domain); got != p.ID {
+		t.Errorf("用命名凭证 cred_id 申请后应记为该域名默认 %q，实际 %q", p.ID, got)
+	}
+	// 下次不指定凭证续期解析默认能直接拿到这个凭证
+	creds, name, id, err := resolveRenewCreds(domain, "")
+	if err != nil || creds.Token != "named-token-1234567890abcdef" || name != "主站" || id != p.ID {
+		t.Errorf("默认解析不对: creds=%+v name=%q id=%q err=%v", creds, name, id, err)
 	}
 }

@@ -189,6 +189,19 @@ func cfInvalidateDNSCache(cr *cfCreds) {
 	}
 }
 
+// cfInvalidateCredCache 删除某凭证在列表缓存里的整条缓存。
+// 凭证被修改（改令牌/密钥/类型）后，旧凭证键下的缓存不能再复用，
+// 新凭证键也从空缓存开始重拉。
+func cfInvalidateCredCache(cr *cfCreds) {
+	key := cfCredCacheKey(cr)
+	if key == "" {
+		return
+	}
+	cfListCacheMu.Lock()
+	defer cfListCacheMu.Unlock()
+	delete(cfListCache, key)
+}
+
 // cfInvalidateTunnelsCache 隧道/路由有写操作后清隧道列表缓存（所有凭证，
 // 写操作不一定知道列表是哪个凭证查的，清全部最稳，代价只是下次重查一次）。
 func cfInvalidateTunnelsCache() {

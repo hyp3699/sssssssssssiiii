@@ -343,7 +343,10 @@ func handleCertRenew(w http.ResponseWriter, r *http.Request) {
 // GET：列出凭证（只返回 id、名字、kind 与掩码，不返回凭证值）+ 各域名默认映射。
 // POST action=add：新增 {name, kind, token, email, key}（名字必填；
 // 收到 global 字段也忽略，永远存命名凭证）；
-// POST action=rename：只改名 {id, name}；
+// POST action=update：编辑凭证 {id, name, kind, token, email, key}（保留原 id；
+// 同类型下 token / key 留空则保留原值；可改名、改类型、改令牌或密钥）；
+// 返回脱敏后的 cred 与 acme_synced（是否顺手同步了本机 acme.sh account.conf）；
+// POST action=rename：只改名 {id, name}（兼容保留）；
 // POST action=delete：删除 {id}。id="global" 不存在，会报错
 // （全局凭证已移除，旧的全局文件第一次读列表时已迁移成命名凭证）。
 func handleCFCreds(w http.ResponseWriter, r *http.Request) {
@@ -361,7 +364,7 @@ func handleCFCreds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Action string `json:"action"` // add / rename / delete
+		Action string `json:"action"` // add / update / rename / delete
 		ID     string `json:"id"`
 		Name   string `json:"name"`
 		Kind   string `json:"kind"` // token / global（Global API Key 认证方式）
@@ -383,6 +386,14 @@ func handleCFCreds(w http.ResponseWriter, r *http.Request) {
 		}
 		recordOp("添加凭证", body.Name, nil)
 		c.ok(map[string]any{"cred": p})
+	case "update":
+		p, synced, err := updateNamedCred(&namedCred{ID: body.ID, Name: body.Name, Kind: body.Kind, Token: body.Token, Email: body.Email, Key: body.Key})
+		if err != nil {
+			c.fail(http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+		recordOp("修改凭证", body.Name, nil)
+		c.ok(map[string]any{"cred": p, "acme_synced": synced})
 	case "rename":
 		if err := renameNamedCred(body.ID, body.Name); err != nil {
 			c.fail(http.StatusBadRequest, "%s", err.Error())

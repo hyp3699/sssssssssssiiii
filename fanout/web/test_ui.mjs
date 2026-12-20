@@ -1375,6 +1375,10 @@ assert(!webGo.includes('id="sysver"') && !webGo.includes('id="sysRefresh"'), '�
 assert(!adminSrc.includes("$('#sysver')") && !adminSrc.includes("$('#sysRefresh')"), 'admin.js 里 sysver / sysRefresh 的引用已删干净');
 assert(!adminSrc.includes("'/api/cf/cred'"), '申请证书保存凭证不再调已废弃的全局凭证接口');
 assert(adminSrc.includes("postJSON('/api/cf/creds', save)"), '申请证书保存凭证走命名凭证接口');
+// 凭证「修改」做成了编辑弹窗（添加 / 修改双模式，可改名 + 改令牌，留空保持原令牌）
+assert(webGo.includes('id="ccnEditTip"') && webGo.includes('留空则保持原令牌不变'), '凭证弹窗有编辑模式提示（留空则保持原令牌不变）');
+assert(adminSrc.includes('function openCredEdit') && adminSrc.includes("action: editing ? 'update' : 'add'"), 'admin.js 有修改凭证模式并走 action=update');
+assert(!adminSrc.includes('function renameCred'), '旧的只改名 prompt 弹窗已由编辑弹窗取代');
 
 // ---- v1.7.37：触屏点按后按钮不残留悬停边框/背景（全局，静态检查 app.css + admin.css） ----
 {
@@ -1852,12 +1856,12 @@ assert((await renameP) === '新名字', '点确定返回输入的名字');
 const cancelP = ctx.promptBox('给凭证改个名字', '816');
 el('#pfCancel').onclick();
 assert((await cancelP) === null, '点取消返回 null');
-// renameCred：确定改名发 rename 请求，取消不发请求
-let renameBodies = [];
-const realFetchRename = ctx.fetch;
+// 修改凭证：点修改打开 #cfcrednew 的编辑模式（标题 / 回显名字与类型 / 令牌留空并提示）
+let credBodies = [];
+const realFetchCred = ctx.fetch;
 ctx.fetch = async (url, opts) => {
-  if (url === 'api/cf/creds' && opts && opts.body) renameBodies.push(opts.body);
-  const r = await realFetchRename(url, opts);
+  if (url === 'api/cf/creds' && opts && opts.body) credBodies.push(JSON.parse(opts.body));
+  const r = await realFetchCred(url, opts);
   return { ok: true, status: 200, json: () => r.json() };
 };
 responses['api/cf/creds'] = { ok: true };
@@ -1865,17 +1869,40 @@ responses['api/nginx/status'] = { status: {} };
 responses['api/nginx/sites'] = { sites: [] };
 responses['api/certs'] = { certs: [] };
 responses['api/cf'] = { configured: false };
-el('#pfInput').value = '改名后';
-const rcP = ctx.renameCred('aaaabbbbccccdddd');
-el('#pfInput').value = '改名后';
-el('#pfOk').onclick();
-await rcP;
-assert(renameBodies.length === 1 && JSON.parse(renameBodies[0]).action === 'rename' && JSON.parse(renameBodies[0]).name === '改名后', '确定改名发 rename 请求');
-const rcP2 = ctx.renameCred('aaaabbbbccccdddd');
-el('#pfCancel').onclick();
-await rcP2;
-assert(renameBodies.length === 1, '取消改名不发请求');
-ctx.fetch = realFetchRename;
+ctx.infraState.cfCreds = { creds: [{ id: 'aaaabbbbccccdddd', name: '主站', kind: 'token', hint: 'Token abcd…wxyz' }], defaults: {} };
+ctx.openCredEdit('aaaabbbbccccdddd');
+assert(el('#cfcrednew').classList.contains('open') && el('#ccnTitle').textContent === '修改凭证', '修改凭证打开编辑模式弹窗');
+assert(el('#ccnName').value === '主站' && el('#ccnKind').value === 'token', '编辑模式回显当前名称与类型');
+assert(el('#ccnToken').value === '' && el('#ccnToken').placeholder.includes('留空则保持原令牌不变'), '编辑模式令牌框留空并提示留空保持原令牌');
+assert(el('#ccnEditTip').hidden === false, '编辑模式显示留空保持提示');
+// 切到 Global Key：邮箱 / Key 也留空并提示留空保持
+el('#ccnKind').value = 'global'; ctx.syncCredNewKind();
+assert(el('#ccnGlobalWrap').hidden === false && el('#ccnTokenWrap').hidden === true, '切 Global Key 显示邮箱与 Key');
+assert(el('#ccnEmail').placeholder.includes('留空则保持原邮箱不变') && el('#ccnKey').placeholder.includes('留空则保持原 Key 不变'), 'Global Key 编辑模式提示留空保持原值');
+// 切回 Token，只改名不改令牌提交 → action=update 带 id，且不发送 token 字段
+el('#ccnKind').value = 'token'; ctx.syncCredNewKind();
+el('#ccnName').value = '主站新';
+await ctx.submitCredNew();
+assert(credBodies.length === 1 && credBodies[0].action === 'update' && credBodies[0].id === 'aaaabbbbccccdddd' && credBodies[0].name === '主站新' && credBodies[0].kind === 'token', '编辑提交走 action=update 并带 id');
+assert(!('token' in credBodies[0]), '令牌留空时不发送 token 字段');
+assert(el('#toast').textContent.includes('凭证已修改'), '修改成功有提示');
+// 填新令牌提交 → 带 token；acme_synced=true 时提示同步了 acme.sh
+ctx.openCredEdit('aaaabbbbccccdddd');
+el('#ccnToken').value = 'new-token-1234567890abcdef';
+responses['api/cf/creds'] = { ok: true, acme_synced: true };
+await ctx.submitCredNew();
+assert(credBodies.length === 2 && credBodies[1].action === 'update' && credBodies[1].token === 'new-token-1234567890abcdef', '编辑可提交新令牌');
+assert(el('#toast').textContent.includes('已同步 acme.sh 续期令牌'), 'acme_synced 时提示同步了续期令牌');
+// 添加模式仍然正常：标题添加凭证、隐藏编辑提示、走 action=add
+responses['api/cf/creds'] = { ok: true };
+ctx.openCredNew();
+assert(el('#ccnTitle').textContent === '添加凭证' && el('#ccnEditTip').hidden === true, '添加模式标题与提示正确');
+assert(el('#ccnToken').placeholder.includes('粘贴') && !el('#ccnToken').placeholder.includes('保持原令牌'), '添加模式令牌框不提示保持原令牌');
+el('#ccnName').value = '副站';
+el('#ccnToken').value = 'add-token-1234567890abcdef';
+await ctx.submitCredNew();
+assert(credBodies.length === 3 && credBodies[2].action === 'add' && !('id' in credBodies[2]) && credBodies[2].token === 'add-token-1234567890abcdef', '添加凭证仍走 action=add');
+ctx.fetch = realFetchCred;
 await new Promise(r => setTimeout(r, 10));
 
 // ---- v1.5.23：原生下拉扫尾——同步增强，不只靠 observer ----

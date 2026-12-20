@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -304,6 +305,193 @@ func renameNamedCred(id, newName string) error {
 	}
 	target.Name = newName
 	return saveCredStoreLocked(s)
+}
+
+// updateNamedCred 编辑一条命名凭证：保留原 id 不变（defaults[domain] 的默认续期
+// 绑定、域名默认关系都自动保留）。支持改名、改类型（token / global）与改密钥：
+//   - 名字非空，且不与其他凭证重名（允许保持自身原名字）；
+//   - 同类型下新凭证值留空 → 保留原有密文；传入新值则校验格式后替换；
+//   - 换类型时必须给出新类型的完整凭证值（不能把旧类型值沿用过去）；
+//   - 落盘后清理该凭证在 cfListCache 里的 3 分钟缓存（新旧凭证键都清）；
+//   - 若修改前的旧值与本机 acme.sh account.conf 里保存的 SAVED_CF_* 匹配，
+//     顺手把 account.conf 里的旧值替换为新值（acmeSynced 返回 true）；
+//     account.conf 不存在、读写出错或不是旧值时不瞎改，也不阻断凭证保存。
+//
+// 返回更新后的公开信息（只有 id/name/kind/掩码，不含完整凭证值）与是否同步了 account.conf。
+func updateNamedCred(in *namedCred) (*namedCredPublic, bool, error) {
+	if in == nil {
+		return nil, false, fmt.Errorf("凭证不存在（可能已被删除）")
+	}
+	id := strings.TrimSpace(in.ID)
+	credStoreMu.Lock()
+	defer credStoreMu.Unlock()
+	s := loadCredStoreLocked()
+	var target *namedCred
+	for i := range s.Creds {
+		if s.Creds[i].ID == id {
+			target = &s.Creds[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, false, fmt.Errorf("凭证不存在（可能已被删除）")
+	}
+	old := *target
+	newName := strings.TrimSpace(in.Name)
+	if newName == "" {
+		return nil, false, fmt.Errorf("凭证名字不能为空")
+	}
+	for _, e := range s.Creds {
+		if e.ID != id && e.Name == newName {
+			return nil, false, fmt.Errorf("已经有一个同名凭证：%s", newName)
+		}
+	}
+	newKind := strings.TrimSpace(in.Kind)
+	if newKind == "" {
+		newKind = old.Kind
+	}
+	updated := namedCred{ID: old.ID, Name: newName, Kind: newKind}
+	switch newKind {
+	case "token":
+		tok := strings.TrimSpace(in.Token)
+		if tok == "" {
+			if old.Kind != "token" || old.Token == "" {
+				return nil, false, fmt.Errorf("换成 API Token 认证时需要填写新的 Token")
+			}
+			tok = old.Token
+		}
+		updated.Token = tok
+	case "global":
+		email := strings.TrimSpace(in.Email)
+		key := strings.TrimSpace(in.Key)
+		if old.Kind == "global" {
+			if email == "" {
+				email = old.Email
+			}
+			if key == "" {
+				key = old.Key
+			}
+		}
+		if email == "" || key == "" {
+			return nil, false, fmt.Errorf("换成 Global API Key 认证时需要填写邮箱和 Global API Key")
+		}
+		updated.Email, updated.Key = email, key
+	default:
+		return nil, false, fmt.Errorf("未知的凭证类型")
+	}
+	if err := validateNamedCred(&updated); err != nil {
+		return nil, false, err
+	}
+	*target = updated
+	if err := saveCredStoreLocked(s); err != nil {
+		*target = old
+		return nil, false, err
+	}
+	p := updated.public()
+	synced := syncAcmeAccountCF(&old, &updated)
+	// 改令牌/密钥/类型后旧缓存不能再复用；新旧两个凭证键都清掉，
+	// 切回 CF 管理页/隧道管理会立刻用新令牌重拉。
+	cfInvalidateCredCache(old.toCF())
+	cfInvalidateCredCache(updated.toCF())
+	return &p, synced, nil
+}
+
+// acmeAccountConfPath 返回本机 acme.sh 的 account.conf 路径；没配 acme.sh 路径返回 ""。
+func acmeAccountConfPath() string {
+	lp := panelPaths()
+	if lp.AcmeSh == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(lp.AcmeSh), "account.conf")
+}
+
+func acmeConfUnquote(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 {
+		if (v[0] == '\'' && v[len(v)-1] == '\'') || (v[0] == '"' && v[len(v)-1] == '"') {
+			v = v[1 : len(v)-1]
+		}
+	}
+	return v
+}
+
+// syncAcmeAccountCF 把本机 acme.sh 的 account.conf 里自动保存的 Cloudflare 凭证
+// 从修改前的旧值替换成新值。只有 account.conf 里存的确实是旧凭证时才动：
+// token 认证核对 SAVED_CF_Token；Global Key 核对 SAVED_CF_Email 与 SAVED_CF_Key 同时匹配。
+// 不匹配、文件不存在或写失败都返回 false，且不影响凭证保存。
+func syncAcmeAccountCF(oldCred, newCred *namedCred) bool {
+	conf := acmeAccountConfPath()
+	if conf == "" || oldCred == nil || newCred == nil {
+		return false
+	}
+	blob, err := os.ReadFile(conf)
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(string(blob), "\n")
+	saved := map[string]string{}
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "SAVED_CF_") {
+			continue
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok {
+			continue
+		}
+		saved[k] = acmeConfUnquote(v)
+	}
+	matched := false
+	switch oldCred.Kind {
+	case "token":
+		matched = oldCred.Token != "" && saved["SAVED_CF_Token"] == oldCred.Token
+	case "global":
+		matched = oldCred.Email != "" && oldCred.Key != "" &&
+			saved["SAVED_CF_Email"] == oldCred.Email && saved["SAVED_CF_Key"] == oldCred.Key
+	}
+	if !matched {
+		return false
+	}
+	// 值完全没变（比如只改了名字）就不用碰 account.conf。
+	if oldCred.Kind == newCred.Kind && oldCred.Token == newCred.Token &&
+		oldCred.Email == newCred.Email && oldCred.Key == newCred.Key {
+		return false
+	}
+	var out []string
+	wroteToken, wroteEmail, wroteKey := false, false, false
+	writeNew := func() {
+		if newCred.Kind == "token" {
+			if !wroteToken {
+				out = append(out, "SAVED_CF_Token='"+newCred.Token+"'")
+				wroteToken = true
+			}
+			return
+		}
+		if !wroteEmail {
+			out = append(out, "SAVED_CF_Email='"+newCred.Email+"'")
+			wroteEmail = true
+		}
+		if !wroteKey {
+			out = append(out, "SAVED_CF_Key='"+newCred.Key+"'")
+			wroteKey = true
+		}
+	}
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "SAVED_CF_") {
+			k, _, ok := strings.Cut(t, "=")
+			if ok && (k == "SAVED_CF_Token" || k == "SAVED_CF_Email" || k == "SAVED_CF_Key") {
+				writeNew()
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	writeNew()
+	if err := writeFileAtomic(conf, []byte(strings.Join(out, "\n")), 0600); err != nil {
+		return false
+	}
+	return true
 }
 
 // deleteNamedCred 删除一条命名凭证；有域名默认指向它时，把这些默认清空

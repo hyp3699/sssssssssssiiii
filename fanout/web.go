@@ -1570,6 +1570,7 @@ const indexTemplate = `<!DOCTYPE html>
     </div>
     <div class="body">
       <div class="hintline">多凭证各自起个名字（比如按域名：主站、副站），续期时按名字选，选后该域名以后默认用它。凭证只存本机，永不回传完整值。</div>
+      <div class="hintline" id="ccnEditTip" hidden>留空则保持原令牌不变；保存后原凭证 ID 与域名续期绑定不变，本机 acme.sh 里保存的旧令牌也会同步更新。</div>
       <label class="field" style="margin-top:10px"><span>名字</span>
         <input id="ccnName" type="text" autocomplete="off" spellcheck="false" placeholder="比如：主站"></label>
       <label class="field"><span>认证方式</span>
@@ -1579,13 +1580,13 @@ const indexTemplate = `<!DOCTYPE html>
         </select></label>
       <div id="ccnTokenWrap">
         <label class="field"><span>API Token</span>
-          <input id="ccnToken" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <input id="ccnToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 Cloudflare API Token"></label>
       </div>
       <div id="ccnGlobalWrap">
         <label class="field"><span>Cloudflare 登录邮箱</span>
-          <input id="ccnEmail" type="text" spellcheck="false" autocomplete="off"></label>
+          <input id="ccnEmail" type="text" spellcheck="false" autocomplete="off" placeholder="Cloudflare 登录邮箱"></label>
         <label class="field"><span>Global API Key</span>
-          <input id="ccnKey" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <input id="ccnKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Global API Key"></label>
       </div>
     </div>
     <div class="foot">
