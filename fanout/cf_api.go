@@ -841,10 +841,13 @@ func cfDeleteCDN(cr *cfCreds, domain string) error {
 
 // cfTunnel 是一条 Cloudflare Tunnel。
 type cfTunnel struct {
-	ID          string
-	Name        string
-	Status      string
-	Connections []string // 已连上来的出口 IP
+	ID              string
+	Name            string
+	Status          string
+	Connections     []string  // 已连上来的出口 IP（已去重，保持首次出现顺序）
+	ConnCount       int       // 原始连接数（去重前，Cloudflare 并发 4 条连接就是 4）
+	ConnsInactiveAt time.Time // 最近一次断开连接的时间（零值 = 从未连接过）
+	CreatedAt       time.Time
 }
 
 func cfAccountID(cr *cfCreds) (string, error) {
@@ -881,12 +884,23 @@ func cfListTunnels(cr *cfCreds, account string) ([]cfTunnel, error) {
 		if o == nil {
 			continue
 		}
-		t := cfTunnel{ID: str(o["id"]), Name: str(o["name"]), Status: str(o["status"])}
+		t := cfTunnel{
+			ID: str(o["id"]), Name: str(o["name"]), Status: str(o["status"]),
+			ConnsInactiveAt: parseCFTime(str(o["conns_inactive_at"])),
+			CreatedAt:       parseCFTime(str(o["created_at"])),
+		}
 		if conns, ok := o["connections"].([]any); ok {
+			seen := map[string]bool{}
 			for _, c := range conns {
 				if co := obj(c); co != nil {
 					if ip := str(co["origin_ip"]); ip != "" {
-						t.Connections = append(t.Connections, ip)
+						// v1.7.70：Cloudflare 对同一条隧道会返回多条并发连接（通常 4 条），
+						// origin_ip 相同；去重后给界面展示，原始条数留在 ConnCount。
+						t.ConnCount++
+						if !seen[ip] {
+							seen[ip] = true
+							t.Connections = append(t.Connections, ip)
+						}
 					}
 				}
 			}
@@ -894,6 +908,20 @@ func cfListTunnels(cr *cfCreds, account string) ([]cfTunnel, error) {
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+// parseCFTime 解析 Cloudflare 返回的 RFC3339 时间戳；空值或零值
+// （0001-01-01T00:00:00Z，表示从未发生）返回零值。
+func parseCFTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.Year() <= 1 {
+		return time.Time{}
+	}
+	return t
 }
 
 func cfCreateTunnel(cr *cfCreds, account, name string) (cfTunnel, error) {

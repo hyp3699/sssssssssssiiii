@@ -12,24 +12,33 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // cfMock 是一个最小的 Cloudflare API 假服务。
 type cfMock struct {
-	mu       sync.Mutex
-	zones    []map[string]any
-	dns      []map[string]any
-	origin   []any
-	tunnels  []map[string]any
-	ingress  []any
-	sslMode  string
-	lastAuth string
-	auths    []string // 每次请求的 Authorization（P1 并发隔离测试用）
-	failNext bool
-	requests []string
+	mu              sync.Mutex
+	zones           []map[string]any
+	dns             []map[string]any
+	origin          []any
+	tunnels         []map[string]any
+	ingress         []any
+	ingressByTunnel map[string][]any
+	sslMode         string
+	lastAuth        string
+	auths           []string // 每次请求的 Authorization（P1 并发隔离测试用）
+	failNext        bool
+	requests        []string
 	// certPEM/keyPEM：/certificates 返回的证书（留空用假值）。
 	certPEM string
 	keyPEM  string
+	// v1.7.70：GraphQL 流量查询桩。graphql 是 hostname → edgeResponseBytes；
+	// graphqlErr 非 0 时返回该 HTTP 状态码（带 10000 鉴权错误）；
+	// graphqlFailMsg 非空时返回 200 + GraphQL errors。
+	graphql        map[string]int64
+	graphqlErr     int
+	graphqlFailMsg string
+	graphqlLog     []map[string]any
 }
 
 func newCFMock() *cfMock {
@@ -112,7 +121,14 @@ func (m *cfMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ok("TUNNEL-TOKEN")
 	case strings.HasSuffix(path, "/configurations"):
 		if r.Method == http.MethodGet {
-			ok(map[string]any{"config": map[string]any{"ingress": m.ingress}})
+			ing := m.ingress
+			if m.ingressByTunnel != nil {
+				id := filepath.Base(filepath.Dir(path))
+				if one, ok := m.ingressByTunnel[id]; ok {
+					ing = one
+				}
+			}
+			ok(map[string]any{"config": map[string]any{"ingress": ing}})
 			return
 		}
 		var payload map[string]any
@@ -120,6 +136,49 @@ func (m *cfMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cfg, _ := payload["config"].(map[string]any)
 		m.ingress, _ = cfg["ingress"].([]any)
 		ok(payload)
+	case path == "/graphql":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if m.graphqlErr != 0 {
+			w.WriteHeader(m.graphqlErr)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`))
+			return
+		}
+		if m.graphqlFailMsg != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":   nil,
+				"errors": []any{map[string]any{"message": m.graphqlFailMsg}},
+			})
+			return
+		}
+		var payload struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		filter, _ := payload.Variables["filter"].(map[string]any)
+		hostsAny, _ := filter["clientRequestHTTPHost_in"].([]any)
+		m.graphqlLog = append(m.graphqlLog, map[string]any{
+			"zone": str(payload.Variables["zoneTag"]), "hosts": hostsAny, "query": payload.Query,
+		})
+		var groups []any
+		for _, hv := range hostsAny {
+			h := strings.ToLower(str(hv))
+			if b, ok := m.graphql[h]; ok {
+				groups = append(groups, map[string]any{
+					"dimensions": map[string]any{"clientRequestHTTPHost": h},
+					"sum":        map[string]any{"edgeResponseBytes": b},
+				})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"viewer": map[string]any{"zones": []any{
+				map[string]any{"httpRequestsAdaptiveGroups": groups},
+			}}},
+			"errors": nil,
+		})
 	case path == "/certificates":
 		if m.failNext {
 			fail("no permission")
@@ -410,6 +469,96 @@ func TestCFSetupTunnel(t *testing.T) {
 	// 重复路由要拒绝
 	if _, _, err := cfSetupTunnel(cr, []tunnelRoute{{Path: "/ws", Port: 23456}}, "example.com", "node"); err == nil {
 		t.Error("重复路由应该报错")
+	}
+}
+
+func TestCFListTunnelsDedupAndTimes(t *testing.T) {
+	mock, _ := setupCF(t)
+	cr := setupNamedCredForCF(t)
+	mock.tunnels = []map[string]any{
+		{
+			"id": "11111111-1111-1111-1111-111111111111", "name": "主隧道", "status": "healthy",
+			"created_at": "2026-12-01T10:00:00Z", "conns_inactive_at": "0001-01-01T00:00:00Z",
+			"connections": []any{
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+			},
+		},
+		{
+			"id": "22222222-2222-2222-2222-222222222222", "name": "备用隧道", "status": "inactive",
+			"created_at": "2026-12-02T10:00:00.123Z", "conns_inactive_at": "2026-12-16T08:00:00.5Z",
+			"connections": []any{},
+		},
+		{
+			"id": "33333333-3333-3333-3333-333333333333", "name": "未连过", "status": "inactive",
+			"conns_inactive_at": "", "connections": []any{},
+		},
+	}
+	got, err := cfListTunnels(cr, "acc-1")
+	if err != nil {
+		t.Fatalf("列隧道失败: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("应列出 3 条隧道，实际 %d", len(got))
+	}
+	t0 := got[0]
+	if len(t0.Connections) != 1 || t0.Connections[0] != "52.198.245.115" {
+		t.Errorf("同一 IP 的 4 条连接应去重为 1 个，实际 %v", t0.Connections)
+	}
+	if t0.ConnCount != 4 {
+		t.Errorf("原始连接数应保留为 4，实际 %d", t0.ConnCount)
+	}
+	if !t0.ConnsInactiveAt.IsZero() {
+		t.Errorf("0001-01-01 零值时间应解析为零值，实际 %v", t0.ConnsInactiveAt)
+	}
+	if t0.CreatedAt.UTC().Format(time.RFC3339) != "2026-12-01T10:00:00Z" {
+		t.Errorf("created_at 解析不对: %v", t0.CreatedAt)
+	}
+	t1 := got[1]
+	if t1.ConnCount != 0 || len(t1.Connections) != 0 {
+		t.Errorf("无连接的隧道不该有出口 IP: %+v", t1)
+	}
+	if t1.ConnsInactiveAt.UTC().Format(time.RFC3339Nano) != "2026-12-16T08:00:00.5Z" {
+		t.Errorf("conns_inactive_at 解析不对: %v", t1.ConnsInactiveAt)
+	}
+	if t1.CreatedAt.UTC().Format(time.RFC3339Nano) != "2026-12-02T10:00:00.123Z" {
+		t.Errorf("created_at 带小数秒解析不对: %v", t1.CreatedAt)
+	}
+	if !got[2].ConnsInactiveAt.IsZero() || !got[2].CreatedAt.IsZero() {
+		t.Errorf("空时间应保持零值: %+v", got[2])
+	}
+}
+
+// v1.7.70：去重后 cfSetupTunnel 仍凭出口 IP 选中已在运行的隧道（不依赖重复长度）。
+func TestCFSetupTunnelPicksDedupedConnection(t *testing.T) {
+	mock, _ := setupCF(t)
+	_, _ = setupPanel(t)
+	cr := setupNamedCredForCF(t)
+	oldIP := publicIPOverride
+	setPublicIPOverride("52.198.245.115")
+	t.Cleanup(func() { setPublicIPOverride(oldIP) })
+	mock.tunnels = []map[string]any{
+		{
+			"id": "11111111-1111-1111-1111-111111111111", "name": "已在跑", "status": "healthy",
+			"connections": []any{
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+			},
+		},
+	}
+	tun, _, err := cfSetupTunnel(cr, []tunnelRoute{{Path: "/ws", Port: 23456}}, "example.com", "node")
+	if err != nil {
+		t.Fatalf("配隧道失败: %v", err)
+	}
+	if tun.ID != "11111111-1111-1111-1111-111111111111" {
+		t.Errorf("应选中出口 IP 匹配的已有隧道，实际 %+v", tun)
+	}
+	if len(mock.tunnels) != 1 {
+		t.Errorf("不该新建隧道，实际 %d 条", len(mock.tunnels))
 	}
 }
 

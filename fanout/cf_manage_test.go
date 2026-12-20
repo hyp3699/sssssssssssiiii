@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -73,6 +74,177 @@ func TestCFManageTunnels(t *testing.T) {
 	}
 	if mock.lastAuth != "Bearer "+namedCredByID(credID).Token {
 		t.Errorf("应用指定凭证的 Token，实际 Authorization=%s", mock.lastAuth)
+	}
+}
+
+// v1.7.70：隧道列表返回去重后的出口 IP + 原始连接数、未运行隧道的
+// conns_inactive_at / created_at、每条隧道近 24 小时流量（按 Zone 分组查）。
+func TestCFManageTunnelsDedupInactiveTraffic(t *testing.T) {
+	mock, _ := setupCF(t)
+	credID := setupManageCred(t)
+	mock.tunnels = []map[string]any{
+		{
+			"id": "11111111-1111-1111-1111-111111111111", "name": "主隧道", "status": "healthy",
+			"created_at": "2026-12-01T10:00:00Z", "conns_inactive_at": "0001-01-01T00:00:00Z",
+			"connections": []any{
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+				map[string]any{"origin_ip": "52.198.245.115"},
+			},
+		},
+		{
+			"id": "22222222-2222-2222-2222-222222222222", "name": "备用隧道", "status": "inactive",
+			"created_at": "2026-12-02T10:00:00Z", "conns_inactive_at": "2026-12-16T08:00:00Z",
+			"connections": []any{},
+		},
+		{
+			"id": "33333333-3333-3333-3333-333333333333", "name": "未连过", "status": "inactive",
+			"conns_inactive_at": "0001-01-01T00:00:00Z", "connections": []any{},
+		},
+	}
+	mock.ingressByTunnel = map[string][]any{
+		"11111111-1111-1111-1111-111111111111": {
+			map[string]any{"hostname": "node.example.com", "service": "http://127.0.0.1:8080"},
+			map[string]any{"hostname": "media.example.org", "service": "http://127.0.0.1:8081"},
+			map[string]any{"service": "http_status:404"},
+		},
+		"22222222-2222-2222-2222-222222222222": {
+			map[string]any{"hostname": "a.example.com", "service": "http://127.0.0.1:8082"},
+			map[string]any{"service": "http_status:404"},
+		},
+		"33333333-3333-3333-3333-333333333333": {
+			map[string]any{"service": "http_status:404"},
+		},
+	}
+	mock.graphql = map[string]int64{
+		"node.example.com":  1_000_000_000,
+		"media.example.org": 24_000_000,
+		"a.example.com":     512_000,
+	}
+	out := callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID})
+	if out["error"] != nil {
+		t.Fatalf("查看隧道应成功，实际 %v", out["error"])
+	}
+	tunnels, _ := out["tunnels"].([]any)
+	if len(tunnels) != 3 {
+		t.Fatalf("应列出 3 条隧道，实际 %v", out["tunnels"])
+	}
+	first := obj(tunnels[0])
+	conns, _ := first["connections"].([]any)
+	if len(conns) != 1 || str(conns[0]) != "52.198.245.115" {
+		t.Errorf("出口 IP 应去重为 1 个，实际 %v", first["connections"])
+	}
+	if num(first["conn_count"]) != 4 {
+		t.Errorf("conn_count 应为 4，实际 %v", first["conn_count"])
+	}
+	if str(first["conns_inactive_at"]) != "" {
+		t.Errorf("零值 conns_inactive_at 应返回空串，实际 %v", first["conns_inactive_at"])
+	}
+	if str(first["created_at"]) != "2026-12-01T10:00:00Z" {
+		t.Errorf("created_at 应返回 RFC3339，实际 %v", first["created_at"])
+	}
+	if int64(num(first["traffic_24h_bytes"])) != 1_024_000_000 {
+		t.Errorf("主隧道近 24h 流量应为 1_024_000_000，实际 %v", first["traffic_24h_bytes"])
+	}
+	if first["traffic_error"] != nil {
+		t.Errorf("成功查询不该有 traffic_error: %v", first["traffic_error"])
+	}
+	second := obj(tunnels[1])
+	if str(second["conns_inactive_at"]) != "2026-12-16T08:00:00Z" {
+		t.Errorf("备用隧道 conns_inactive_at 不对: %v", second["conns_inactive_at"])
+	}
+	if int64(num(second["traffic_24h_bytes"])) != 512_000 {
+		t.Errorf("备用隧道近 24h 流量应为 512000，实际 %v", second["traffic_24h_bytes"])
+	}
+	if con, _ := second["connections"].([]any); len(con) != 0 {
+		t.Errorf("无连接隧道 connections 应是空数组，实际 %v", second["connections"])
+	}
+	third := obj(tunnels[2])
+	if str(third["conns_inactive_at"]) != "" {
+		t.Errorf("从未连接的隧道 conns_inactive_at 应为空串，实际 %v", third["conns_inactive_at"])
+	}
+	if _, ok := third["traffic_24h_bytes"]; ok {
+		t.Errorf("没绑域名的隧道不该有 traffic_24h_bytes: %v", third)
+	}
+	if third["traffic_error"] != nil {
+		t.Errorf("没绑域名的隧道不该有 traffic_error: %v", third["traffic_error"])
+	}
+	// GraphQL 应按 Zone 分组批量查：example.com 一组（node + a），example.org 一组（media）。
+	if len(mock.graphqlLog) != 2 {
+		t.Fatalf("应发 2 次 GraphQL（按 2 个 Zone 分组），实际 %d：%v", len(mock.graphqlLog), mock.graphqlLog)
+	}
+	byZone := map[string][]string{}
+	for _, g := range mock.graphqlLog {
+		q := str(g["query"])
+		if !strings.Contains(q, "httpRequestsAdaptiveGroups") || !strings.Contains(q, "clientRequestHTTPHost") || !strings.Contains(q, "edgeResponseBytes") {
+			t.Errorf("GraphQL query 字段不对: %s", q)
+		}
+		var hosts []string
+		for _, h := range g["hosts"].([]any) {
+			hosts = append(hosts, str(h))
+		}
+		sort.Strings(hosts)
+		byZone[str(g["zone"])] = hosts
+	}
+	if got := strings.Join(byZone["zone-example"], ","); got != "a.example.com,node.example.com" {
+		t.Errorf("zone-example 应批量查 a/node 两个域名，实际 %q", got)
+	}
+	if got := strings.Join(byZone["zone-example-org"], ","); got != "media.example.org" {
+		t.Errorf("zone-example-org 应批量查 media，实际 %q", got)
+	}
+	// 第二次打开走 3 分钟缓存，不再打 GraphQL；refresh 强制重查。
+	callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID})
+	if len(mock.graphqlLog) != 2 {
+		t.Errorf("缓存命中不该重打 GraphQL，实际 %d 次", len(mock.graphqlLog))
+	}
+	callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID, "refresh": true})
+	if len(mock.graphqlLog) != 4 {
+		t.Errorf("refresh 应重打 GraphQL（2 个 Zone），实际共 %d 次", len(mock.graphqlLog))
+	}
+}
+
+// v1.7.70：Token 没 Analytics 权限或 GraphQL 失败时，隧道列表照常返回，
+// 只标 traffic_error，不抛错误。
+func TestCFManageTunnelsTrafficGracefulDegrade(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(m *cfMock)
+		want string
+	}{
+		{"无权限", func(m *cfMock) { m.graphqlErr = 403 }, "需 Analytics 权限"},
+		{"查询失败", func(m *cfMock) { m.graphqlFailMsg = "internal error" }, "查询失败"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock, _ := setupCF(t)
+			credID := setupManageCred(t)
+			mock.tunnels = []map[string]any{
+				{"id": "11111111-1111-1111-1111-111111111111", "name": "主隧道", "status": "healthy", "connections": []any{}},
+			}
+			mock.ingress = []any{
+				map[string]any{"hostname": "a.example.com", "service": "http://127.0.0.1:8080"},
+				map[string]any{"service": "http_status:404"},
+			}
+			tc.set(mock)
+			out := callCFManage(t, handleCFManageTunnels, map[string]any{"cred_id": credID})
+			if out["error"] != nil {
+				t.Fatalf("流量查询失败不该影响隧道列表，实际 %v", out["error"])
+			}
+			tunnels, _ := out["tunnels"].([]any)
+			if len(tunnels) != 1 {
+				t.Fatalf("应照常列出 1 条隧道，实际 %v", out["tunnels"])
+			}
+			first := obj(tunnels[0])
+			if str(first["traffic_error"]) != tc.want {
+				t.Errorf("traffic_error 应为 %q，实际 %v", tc.want, first["traffic_error"])
+			}
+			if _, ok := first["traffic_24h_bytes"]; ok {
+				t.Errorf("失败时不该有 traffic_24h_bytes: %v", first)
+			}
+			if str(first["name"]) != "主隧道" {
+				t.Errorf("隧道名不对: %v", first)
+			}
+		})
 	}
 }
 

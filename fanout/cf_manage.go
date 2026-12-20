@@ -163,6 +163,7 @@ func handleCFManageTunnels(w http.ResponseWriter, r *http.Request) {
 		}
 		out = make([]map[string]any, len(tunnels))
 		ingressErrs := make([]error, len(tunnels))
+		hostsList := make([][]string, len(tunnels))
 		cfParallel(len(tunnels), 8, func(i int) {
 			t := tunnels[i]
 			var hostnames []string
@@ -178,15 +179,35 @@ func handleCFManageTunnels(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			hostsList[i] = hostnames
+			conns := t.Connections
+			if conns == nil {
+				conns = []string{}
+			}
 			v := map[string]any{
 				"id": t.ID, "name": t.Name, "status": t.Status,
-				"connections": t.Connections, "hostnames": hostnames,
+				"connections": conns, "conn_count": t.ConnCount,
+				"hostnames": hostnames,
+			}
+			// v1.7.70：未运行隧道显示已停止多久；从未连接过给空串，界面显示“从未连接”。
+			if !t.ConnsInactiveAt.IsZero() {
+				v["conns_inactive_at"] = t.ConnsInactiveAt.UTC().Format(time.RFC3339)
+			} else {
+				v["conns_inactive_at"] = ""
+			}
+			if !t.CreatedAt.IsZero() {
+				v["created_at"] = t.CreatedAt.UTC().Format(time.RFC3339)
+			} else {
+				v["created_at"] = ""
 			}
 			if ingressErrs[i] != nil {
 				v["ingress_error"] = safeErrText(ingressErrs[i].Error())
 			}
 			out[i] = v
 		})
+		// v1.7.70：每条隧道近 24 小时流量（按绑定域名查 CF GraphQL）；
+		// 失败只标 traffic_error，不影响列表返回。
+		cfAttachTunnelTraffic(cr, out, hostsList)
 		// 有隧道 ingress 读失败时不缓存，免得缓存期内一直看不到它的域名。
 		clean := true
 		for _, e := range ingressErrs {

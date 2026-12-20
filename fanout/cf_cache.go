@@ -217,18 +217,39 @@ func cfListCacheClearForTest() {
 
 // cfAccountIDCached 带缓存的 cfAccountID：隧道列表每次都要账号 id，
 // 原来每次先查一遍 zones。账号 id 不会变，缓存 10 分钟。
+// 顺手把 zones 写进 3 分钟缓存，隧道列表按 Zone 查 24h 流量时不用再查一遍。
 func cfAccountIDCached(cr *cfCreds) (string, error) {
 	if e := cfListCacheGet(cr); e != nil && e.account != "" && time.Since(e.accountAt) < cfAccountCacheTTL {
 		return e.account, nil
 	}
-	acct, err := cfAccountID(cr)
+	zones, err := cfZones(cr)
 	if err != nil {
 		return "", err
 	}
-	cfListCacheStore(cr, func(e *cfListCacheEntry) {
-		e.account, e.accountAt = acct, time.Now()
-	})
-	return acct, nil
+	cfZonesCacheStore(cr, zones)
+	for _, z := range zones {
+		if z.Account != "" {
+			acct := z.Account
+			cfListCacheStore(cr, func(e *cfListCacheEntry) {
+				e.account, e.accountAt = acct, time.Now()
+			})
+			return acct, nil
+		}
+	}
+	// 账号下还没有 Zone 时（只有 Tunnel），直接问 /accounts 拿第一个。
+	m, err := cfCall(cr, "GET", "/accounts?per_page=1", nil)
+	if err != nil {
+		return "", fmt.Errorf("没有可用的 Cloudflare 账户")
+	}
+	for _, e := range cfResultList(m) {
+		if id := str(obj(e)["id"]); id != "" {
+			cfListCacheStore(cr, func(e *cfListCacheEntry) {
+				e.account, e.accountAt = id, time.Now()
+			})
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("没有可用的 Cloudflare 账户")
 }
 
 // cfParallel 有界并发跑 n 个任务，limit 是同时在飞的上限。

@@ -2091,6 +2091,52 @@ await delTunP;
 await flush(20);
 assert(el('#toast').textContent.includes('Tunnel 已删除'), '删除隧道成功提示');
 assert(!el('#cfmtundetail').classList.contains('open'), '删除隧道成功后隧道管理窗口关闭');
+// v1.7.70：出口 IP 去重 + 连接数、未运行已停止多久、近 24h 流量。
+{
+  assert(ctx.cfmFmtBytes(0) === '0 B', '流量格式化 0 B');
+  assert(ctx.cfmFmtBytes(1536) === '1.5 KB', '流量格式化 1.5 KB');
+  assert(ctx.cfmFmtBytes(1331439862) === '1.24 GB', '流量格式化 1.24 GB');
+  assert(ctx.cfmFmtBytes(2 * 1024 ** 4) === '2 TB', '流量格式化 2 TB');
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const day = 86400000, hour = 3600000, min = 60000;
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: ago(3 * day + 5 * hour + 20 * min) }) === '已停止 3 天 5 小时', '未运行 3 天 5 小时');
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: ago(2 * hour + 10 * min) }) === '已停止 2 小时 10 分钟', '未运行 2 小时 10 分钟');
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: ago(2 * hour + 10) }) === '已停止 2 小时', '未运行 2 小时');
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: ago(45 * min) }) === '已停止 45 分钟', '未运行 45 分钟');
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: ago(30 * 1000) }) === '已停止 不到 1 分钟', '未运行不到 1 分钟');
+  assert(ctx.cfmStoppedText({ status: 'inactive', conns_inactive_at: '' }) === '从未连接', '未运行且从未连接');
+  assert(ctx.cfmStoppedText({ status: 'inactive' }) === '从未连接', '没有 conns_inactive_at 显示从未连接');
+  assert(ctx.cfmStoppedText({ status: 'healthy', conns_inactive_at: ago(3 * day) }) === '', '运行中的隧道不显示已停止');
+  responses['api/cf/manage/tunnels'] = { tunnels: [
+    { id: 'tun-a', name: '去重隧道', status: 'healthy', connections: ['52.198.245.115'], conn_count: 4,
+      hostnames: ['a.example.com'], traffic_24h_bytes: 1331439862 },
+    { id: 'tun-b', name: '多IP隧道', status: 'degraded', connections: ['52.198.245.115', '52.198.245.116'], conn_count: 6,
+      hostnames: ['b.example.com'], traffic_error: '需 Analytics 权限' },
+    { id: 'tun-c', name: '停机隧道', status: 'inactive', connections: [], conn_count: 0,
+      hostnames: ['c.example.com'], conns_inactive_at: ago(3 * day + 5 * hour + 20 * min), traffic_24h_bytes: 0 },
+    { id: 'tun-d', name: '没连过', status: 'inactive', connections: [], conn_count: 0,
+      hostnames: ['d.example.com'], conns_inactive_at: '' },
+    { id: 'tun-e', name: '没域名', status: 'inactive', connections: [], conn_count: 0, hostnames: [] },
+  ] };
+  await ctx.cfmLoadTunnels(true);
+  await flush(20);
+  const h = el('#cfmTunList').innerHTML;
+  assert(h.includes('52.198.245.115（4 条连接）'), '单个唯一出口 IP 且有 4 条连接时附连接数');
+  assert(h.includes('1.24 GB'), '隧道卡片显示近 24h 流量 GB');
+  assert(h.includes('52.198.245.115、52.198.245.116'), '多个出口 IP 去重逐个列出');
+  assert(!h.includes('52.198.245.115、52.198.245.115'), '重复出口 IP 不再重复显示');
+  assert(h.includes('24h 流量') && h.includes('需 Analytics 权限'), '缺少 Analytics 权限时优雅显示提示');
+  assert(h.includes('已停止 3 天 5 小时'), '未运行隧道显示已停止多久');
+  assert(h.includes('从未连接'), '从未连接的隧道显示从未连接');
+  assert(h.includes('0 B'), '流量为 0 显示 0 B');
+  const noHostCard = h.split('<div class="cfitem">').find(s => s.includes('没域名')) || '';
+  assert(noHostCard && !noHostCard.includes('24h 流量') && !noHostCard.includes('<span>域名</span>'), '没绑域名的隧道不显示流量与域名行');
+  const noHostRows = ctx.cfmTunTrafficHTML({ hostnames: [], traffic_24h_bytes: 0 });
+  assert(noHostRows === '', '没绑域名时流量行渲染为空');
+  const detail = ctx.cfmTunDetailHTML({ id: 'tun-c', name: '停机隧道', status: 'inactive', connections: [], conn_count: 0,
+    hostnames: ['c.example.com'], conns_inactive_at: ago(45 * min), traffic_24h_bytes: 1536 });
+  assert(detail.includes('已停止 45 分钟') && detail.includes('1.5 KB'), '隧道详情弹窗显示停机时长与 24h 流量');
+}
 // 切凭证后隧道列表按新凭证重拉。
 responses['api/cf/manage/tunnels'] = { tunnels: [
   { id: 'tun-2', name: '备用隧道', status: 'down', connections: [], hostnames: [] },

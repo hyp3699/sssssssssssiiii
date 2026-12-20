@@ -1476,6 +1476,55 @@ function cfmTunStatusTag(status){
   }
 }
 
+// v1.7.70：未运行隧道显示已停止多久（conns_inactive_at 距现在的易读中文）。
+// 没有 conns_inactive_at（创建后从未连上）显示“从未连接”。
+function cfmStoppedText(t){
+  if(!t || t.status !== 'inactive') return '';
+  const ts = t.conns_inactive_at;
+  const ms = ts ? Date.parse(ts) : NaN;
+  if(!isFinite(ms) || ms <= 0) return '从未连接';
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if(d >= 1) return '已停止 ' + d + ' 天' + (h ? ' ' + h + ' 小时' : '');
+  if(h >= 1) return '已停止 ' + h + ' 小时' + (m ? ' ' + m + ' 分钟' : '');
+  if(m >= 1) return '已停止 ' + m + ' 分钟';
+  return '已停止 不到 1 分钟';
+}
+
+// v1.7.70：字节数格式化（B / KB / MB / GB / TB）。
+function cfmFmtBytes(n){
+  n = Number(n);
+  if(!isFinite(n) || n < 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while(n >= 1024 && i < units.length - 1){ n /= 1024; i++; }
+  if(i === 0) return Math.round(n) + ' B';
+  let s = (n >= 100 ? n.toFixed(1) : n.toFixed(2)).replace(/\.?0+$/, '');
+  return s + ' ' + units[i];
+}
+
+// v1.7.70：隧道卡片里的 24h 流量行；没绑域名不显示，无权限/查询失败优雅标出。
+// 出口 IP 已经去重，只有一个唯一 IP 且原始连接数 >1 时附上“（N 条连接）”。
+function cfmTunTrafficHTML(t){
+  const hosts = (t && t.hostnames) || [];
+  if(!hosts.length) return '';
+  if(t.traffic_error) return '<div class="cfkv"><span>24h 流量</span><b class="dim">' + esc(t.traffic_error) + '</b></div>';
+  if(t.traffic_24h_bytes === undefined || t.traffic_24h_bytes === null || Number(t.traffic_24h_bytes) < 0)
+    return '<div class="cfkv"><span>24h 流量</span><b class="dim">—</b></div>';
+  return '<div class="cfkv"><span>24h 流量</span><b>' + esc(cfmFmtBytes(t.traffic_24h_bytes)) + '</b></div>';
+}
+
+function cfmTunConnText(t){
+  const conns = (t && t.connections) || [];
+  if(!conns.length) return '';
+  let s = conns.join('、');
+  const n = Number((t && t.conn_count) || 0);
+  if(conns.length === 1 && n > 1) s += '（' + n + ' 条连接）';
+  return s;
+}
+
 // ---- 子页切换 ----
 
 function cfmShowPage(page){
@@ -1575,10 +1624,14 @@ async function cfmLoadTunnels(refresh){
   if(!list) return;
   if(!cfmTunnels.length){ list.innerHTML = '<div class="hintline">暂无 Cloudflare Tunnel。</div>'; return; }
   list.innerHTML = cfmTunnels.map(t => {
-    const hosts = t.hostnames || [], conns = t.connections || [];
+    const hosts = t.hostnames || [];
+    const connText = cfmTunConnText(t);
+    const stopped = cfmStoppedText(t);
     let rows = '';
+    if(stopped) rows += '<div class="cfkv"><span>停机时长</span><b>' + esc(stopped) + '</b></div>';
     if(hosts.length) rows += '<div class="cfkv"><span>域名</span><b>' + esc(hosts.join('、')) + '</b></div>';
-    if(conns.length) rows += '<div class="cfkv"><span>出口 IP</span><b class="mono">' + esc(conns.join('、')) + '</b></div>';
+    rows += cfmTunTrafficHTML(t);
+    if(connText) rows += '<div class="cfkv"><span>出口 IP</span><b class="mono">' + esc(connText) + '</b></div>';
     if(t.ingress_error) rows += '<div class="cfkv cfkv-bad"><span>路由</span><b>路由读取失败：' + esc(t.ingress_error) + '</b></div>';
     if(!rows) rows = '<div class="hintline">暂无路由域名</div>';
     return '<div class="cfitem"><div class="cfitem-head"><div class="cfitem-title">' + esc(t.name) + '</div>'
@@ -1618,8 +1671,13 @@ function cfmOpenTunDetail(tid){
 
 // 隧道管理弹窗里的内容：路由列表 + 添加路由 / 删除隧道按钮。
 function cfmTunDetailHTML(t){
+  const stopped = cfmStoppedText(t);
+  const connText = cfmTunConnText(t);
   return '<div class="cfcard"><div class="cfitem-head"><div class="cfitem-title">隧道信息</div>' + cfmTunStatusTag(t.status) + '</div>'
-    + '<div class="cfkv"><span>隧道 ID</span><b class="mono">' + esc(t.id || '') + '</b></div></div>'
+    + '<div class="cfkv"><span>隧道 ID</span><b class="mono">' + esc(t.id || '') + '</b></div>'
+    + (stopped ? '<div class="cfkv"><span>停机时长</span><b>' + esc(stopped) + '</b></div>' : '')
+    + (connText ? '<div class="cfkv"><span>出口 IP</span><b class="mono">' + esc(connText) + '</b></div>' : '')
+    + cfmTunTrafficHTML(t) + '</div>'
     + '<div class="cfsec-head"><h3>路由</h3></div>'
     + '<div class="dlist cf-list" id="cfmTunDetailRoutes"><div class="hintline">加载中…</div></div>'
     + '<div class="cfactions"><button class="primary" id="cfmTunRouteOpen">添加路由</button>'

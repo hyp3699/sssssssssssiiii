@@ -546,6 +546,7 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 .cfkv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 10px;font-size:11px;line-height:1.55;align-items:start;min-width:0}
 .cfkv>span{color:var(--dim);white-space:nowrap}
 .cfkv>b{font-weight:500;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.cfkv>b.dim{color:var(--dim);font-weight:400}
 .cfkv-bad>b{color:var(--bad)}
 .cfval{font-size:12px;line-height:1.55;margin-top:6px;overflow-wrap:anywhere;word-break:break-word;color:var(--text)}
 .cfbadges{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
