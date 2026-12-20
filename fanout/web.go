@@ -196,12 +196,11 @@ const indexTemplate = `<!DOCTYPE html>
   <section class="pane" id="pane-infra">
     <div class="bar ngxbar">
       <h2>Nginx</h2>
-      <span class="count" id="ngxcount"></span>
       <span class="spacer"></span>
       <button id="certMgrOpen">证书</button>
       <button id="ngxTest">测试配置</button>
       <button id="ngxReload">重载</button>
-      <button class="primary" id="ngxNew">反代站点</button>
+      <button id="ngxNew">反代站点</button>
     </div>
     <div id="ngxstatus"></div>
     <div id="ngxsites"></div>

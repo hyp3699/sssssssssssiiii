@@ -1076,6 +1076,13 @@ assert(el('#cfbox').innerHTML.includes('Token abcd'), 'CF 凭证提示（脱敏�
     '#pane-infra 的 Nginx 栏有「证书」按钮 #certMgrOpen');
   assert(certBtnPos < ngxTestPos && ngxTestPos < ngxReloadPos && ngxReloadPos < ngxNewPos,
     '按钮顺序：证书（#certMgrOpen）紧挨在测试配置（#ngxTest）左边，随后重载、反代站点');
+  // v1.7.74：Nginx 栏去掉数量 #ngxcount、反代站点取消 primary 常亮
+  assert(!infraHTML.includes('ngxcount'), 'Nginx 栏已移除数量 #ngxcount');
+  assert(infraHTML.includes('<button id="ngxNew">反代站点</button>') &&
+    !/class="primary"[^>]*id="ngxNew"/.test(infraHTML) && !/id="ngxNew"[^>]*class="primary"/.test(infraHTML),
+    '「反代站点」#ngxNew 改为普通按钮，不含 class="primary" 常亮');
+  const adminJsSrc = fs.readFileSync('web/admin.js', 'utf8');
+  assert(!adminJsSrc.includes('ngxcount'), 'web/admin.js 不再引用已移除的 #ngxcount（不会因空指针报错）');
   assert(!infraHTML.includes('id="certs"') && !infraHTML.includes('id="certNew"') && !infraHTML.includes('<h2>证书</h2>'),
     '#pane-infra 主体不再直接平铺证书标题栏与 #certs/#certNew');
   assert(infraHTML.includes('id="ngxstatus"') && infraHTML.includes('id="ngxsites"') && infraHTML.includes('id="cfbox"') &&
@@ -1106,10 +1113,13 @@ assert(el('#cfbox').innerHTML.includes('Token abcd'), 'CF 凭证提示（脱敏�
   assert(certCss.includes('#certmgr.modal{padding:10px}') &&
     certCss.includes('#certmgr .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}'),
     '#certmgr 手机端居中不铺满整屏（左右留 10px、最高 92svh）');
-  assert(certCss.includes('#pane-infra>.ngxbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:center}') &&
-    certCss.includes('#pane-infra>.ngxbar>.spacer{display:none}') &&
-    certCss.includes('#pane-infra>.ngxbar>button{width:100%;min-width:0;min-height:36px'),
-    '手机窄屏 Nginx 栏 4 个按钮两列两行排齐不溢出（证书 | 测试配置）');
+  // v1.7.74：Nginx 栏标题 + 4 个按钮桌面与手机端都保持单行 flex 布局、不换行
+  assert(certCss.includes('#pane-infra>.ngxbar{flex-wrap:nowrap;align-items:center}') &&
+    !certCss.includes('#pane-infra>.ngxbar{display:grid'),
+    'Nginx 栏取消两列网格，桌面与手机端均为单行 flex 布局（flex-wrap:nowrap）');
+  assert(certCss.includes('@media (max-width:640px){\n  #pane-infra>.ngxbar{gap:5px}\n  #pane-infra>.ngxbar>.spacer{display:none}\n  #pane-infra>.ngxbar>h2{flex:none;font-size:11px}\n  #pane-infra>.ngxbar>button{flex:0 0 auto;min-width:0;min-height:32px;justify-content:center;padding:5px 7px;font-size:11.5px;white-space:nowrap}') &&
+    !certCss.includes('#pane-infra>.ngxbar>#ngxcount'),
+    '手机窄屏 Nginx 栏紧凑单行：隐藏 spacer、缩小字号/padding/间距，4 个按钮不换行不溢出不裁切');
   const certFootSel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)';
   assert(!certFootSel.includes(':not(#certmgr)'), '#certmgr 并入全站非 VPS 等宽大按钮底栏规则');
 

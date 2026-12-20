@@ -726,12 +726,12 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #certmgr .sheet .body{padding:10px;gap:8px}
   #certmgr .sheet .foot{border-radius:0 0 12px 12px}
 }
-/* v1.7.73：Nginx 栏新增「证书」后共 4 个按钮，手机窄屏排成两列两行：
-   第一行 证书 | 测试配置，第二行 重载 | 反代站点，证书明确在测试配置左边且不溢出。 */
+/* v1.7.74：Nginx 栏去掉数量、反代站点取消常亮；「Nginx」标题与 4 个按钮
+   （证书 | 测试配置 | 重载 | 反代站点）在桌面和手机窄屏都排在同一行、不换行不溢出。 */
+#pane-infra>.ngxbar{flex-wrap:nowrap;align-items:center}
 @media (max-width:640px){
-  #pane-infra>.ngxbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:center}
-  #pane-infra>.ngxbar>h2{grid-column:1}
-  #pane-infra>.ngxbar>#ngxcount{grid-column:2;justify-self:end}
+  #pane-infra>.ngxbar{gap:5px}
   #pane-infra>.ngxbar>.spacer{display:none}
-  #pane-infra>.ngxbar>button{width:100%;min-width:0;min-height:36px;justify-content:center;padding:6px 8px;font-size:12px}
+  #pane-infra>.ngxbar>h2{flex:none;font-size:11px}
+  #pane-infra>.ngxbar>button{flex:0 0 auto;min-width:0;min-height:32px;justify-content:center;padding:5px 7px;font-size:11.5px;white-space:nowrap}
 }

@@ -417,7 +417,6 @@ function srvDropCaches(){
     if($('#fwcount')) $('#fwcount').textContent = '';
   }else if(tab === 'infra'){
     srvPaneMsg('ngxstatus', '读取中…'); srvPaneMsg('certs', '读取中…'); srvPaneMsg('ngxsites', ''); srvPaneMsg('cfbox', '');
-    if($('#ngxcount')) $('#ngxcount').textContent = '';
     if($('#certcount')) $('#certcount').textContent = '';
   }
 }
@@ -3306,7 +3305,6 @@ function renderNginx(){
     + '</div>';
 
   const sites = infraState.sites || [];
-  $('#ngxcount').textContent = sites.length + ' 个';
   $('#ngxsites').innerHTML = sites.map(s => {
     const listen = (s.listen || []).join(' ');
     const names = (s.server_names || []).join(' ');
