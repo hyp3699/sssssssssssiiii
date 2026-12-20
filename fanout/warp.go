@@ -8,6 +8,7 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -71,6 +72,7 @@ type warpIdentity struct {
 	IPv4          string `json:"ipv4"`
 	IPv6          string `json:"ipv6,omitempty"`
 	Endpoint      string `json:"endpoint"`
+	Transport     string `json:"transport,omitempty"` // MASQUE 传输：auto（缺省）/ h3 / h2
 	Reserved      [3]int `json:"reserved"`
 	License       string `json:"license,omitempty"`
 	AccountType   string `json:"account_type,omitempty"` // free / unlimited（绑定 license 后）
@@ -92,14 +94,38 @@ func (w *warpIdentity) revocable() bool {
 //
 //	&public_key=..&reserved={r0}-{r1}-{r2}&persistent_keepalive_interval=30#{名称}
 //
-// MASQUE 固定参数（Throne/Exclave 同款）：endpoint 恒为 162.159.198.2:443
+// MASQUE 默认参数（Throne/Exclave 同款）：endpoint 默认 162.159.198.2:443
 // （注册回答给的 162.159.198.1 是普通 CDN 边缘，跑不了 MASQUE），
-// SNI consumer-masque.cloudflareclient.com，只走 HTTP/3（QUIC）——
-// Cloudflare 消费级 MASQUE 边缘在 TCP HTTP/2 上不提供 CONNECT-IP。
+// SNI consumer-masque.cloudflareclient.com。传输三档：auto（默认，
+// HTTP/3 优先、失败落 HTTP/2）/ h3（只走 QUIC）/ h2（只走 TCP）。
+// WARP 的 H2 是普通 CONNECT + cf-connect-proto: cf-connect-ip 方言，
+// 不是 RFC extended CONNECT（边缘不声明 ENABLE_CONNECT_PROTOCOL），
+// sing-box 1.15 warp 模式与 Throne 都认；H2 端点是 162.159.198.0/24
+// 整段 :443（.1 除外），H3 只有 .1/.2 与 2606:4700:103::1/::2。
 const (
 	warpMasqueEndpoint = "162.159.198.2:443"
 	warpMasqueSNI      = "consumer-masque.cloudflareclient.com"
+	// MASQUE 边缘证书 CN，H2 优选探针据此认端点（.1 的证书是
+	// cloudflareclient.com，不是 MASQUE 边缘）。
+	warpMasqueCertCN = "masque.cloudflareclient.com"
 )
+
+// warpMasquePresets 是改 endpoint 时的预设备选（官方端点 + .2 的
+// 备用端口 + IPv6 端点），前端与探针全灭时候选共用。
+var warpMasquePresets = []string{
+	"162.159.198.2:443", "162.159.198.2:8443", "162.159.198.2:4443",
+	"162.159.198.2:8095", "[2606:4700:103::2]:443",
+}
+
+// masqueTransport 归一化传输档位：老身份没存字段或存了怪值都按 auto。
+func (w *warpIdentity) masqueTransport() string {
+	switch strings.TrimSpace(w.Transport) {
+	case "h3", "h2":
+		return strings.TrimSpace(w.Transport)
+	default:
+		return "auto"
+	}
+}
 
 func (w *warpIdentity) link() string {
 	if w.Type == "masque" {
@@ -108,8 +134,14 @@ func (w *warpIdentity) link() string {
 		// Hiddify / Shadowrocket 都读）：私钥放 userinfo，peer 公钥
 		// 不带——MASQUE 边缘是固定自签证书，读链接的客户端内置其
 		// 公钥或靠 insecure=1 跳过校验。完整字段在 JSON 里给。
+		// MahsaNG 格式的 transport 只见过 h3/h2，没查到 auto 的可靠
+		// 依据：auto 在这条链接里出 h3，回退靠 Throne 链接/JSON 那两条。
+		transport := "h3"
+		if w.masqueTransport() == "h2" {
+			transport = "h2"
+		}
 		return "masque://" + url.QueryEscape(w.PrivateKey) + "@" + w.Endpoint +
-			"?transport=h3&address=" + w.IPv4 + "/32&mtu=1280&sni=" + warpMasqueSNI +
+			"?transport=" + transport + "&address=" + w.IPv4 + "/32&mtu=1280&sni=" + warpMasqueSNI +
 			"&insecure=1&keepalive=5#" + w.Name
 	}
 	local := w.IPv4 + "/32"
@@ -131,7 +163,8 @@ func (w *warpIdentity) link() string {
 // Throne Android 2.0.0+ / 桌面 1.4.x 都认（已发布版本不认 masque://），
 // 与 masque:// 并列给出。
 // 字段照 Throne masque::ParseFromJson：private_key 为 SEC1 DER base64，
-// peer_public_key 为 SPKI DER base64（钉住边缘证书），只走 HTTP/3。
+// peer_public_key 为 SPKI DER base64（钉住边缘证书）。传输档位映射：
+// auto=http_version 3 且允许回退 H2，h3=3 且禁止回退，h2=2。
 func (w *warpIdentity) throneMasqueLink() string {
 	host, portStr, err := net.SplitHostPort(w.Endpoint)
 	if err != nil {
@@ -145,6 +178,10 @@ func (w *warpIdentity) throneMasqueLink() string {
 	if w.IPv6 != "" {
 		addrs = append(addrs, w.IPv6+"/128")
 	}
+	httpVersion := 3
+	if w.masqueTransport() == "h2" {
+		httpVersion = 2
+	}
 	doc := map[string]any{
 		"type":                     "masque",
 		"tag":                      w.Name,
@@ -153,8 +190,8 @@ func (w *warpIdentity) throneMasqueLink() string {
 		"private_key":              w.PrivateKey,
 		"address":                  addrs,
 		"mtu":                      1280,
-		"http_version":             3,
-		"disable_version_fallback": true,
+		"http_version":             httpVersion,
+		"disable_version_fallback": w.masqueTransport() != "auto",
 		"tls":                      map[string]any{"enabled": true, "server_name": warpMasqueSNI},
 	}
 	if w.PeerPublicKey != "" {
@@ -165,7 +202,9 @@ func (w *warpIdentity) throneMasqueLink() string {
 }
 
 // masqueJSON 是 sing-box masque-client endpoint 片段（warp 模式），
-// 字段照 sing-box 文档：version 3 = HTTP/3，address 静态内网地址，
+// 字段照 sing-box 文档：version 3 = HTTP/3（auto 不写 disable，1.15
+// 内核 H3 失败自动落 H2；h3 写 disable 锁死），version 2 = HTTP/2，
+// address 静态内网地址，
 // warp.private_key 是 enroll 的 P-256 私钥（SEC1 DER base64），
 // warp.peer_public_key 是边缘证书公钥（SPKI DER base64）做 pinning。
 func (w *warpIdentity) masqueJSON() string {
@@ -178,12 +217,16 @@ func (w *warpIdentity) masqueJSON() string {
 	if w.IPv6 != "" {
 		addrs = append(addrs, w.IPv6+"/128")
 	}
+	version := 3
+	if w.masqueTransport() == "h2" {
+		version = 2
+	}
 	doc := map[string]any{
 		"type":        "masque-client",
 		"tag":         w.Name,
 		"server":      host,
 		"server_port": port,
-		"version":     3,
+		"version":     version,
 		"address":     addrs,
 		"mtu":         1280,
 		"warp": map[string]any{
@@ -192,6 +235,9 @@ func (w *warpIdentity) masqueJSON() string {
 			"peer_public_key": w.PeerPublicKey,
 		},
 		"tls": map[string]any{"server_name": warpMasqueSNI},
+	}
+	if w.masqueTransport() == "h3" {
+		doc["disable_version_fallback"] = true
 	}
 	blob, _ := json.MarshalIndent(doc, "", "  ")
 	return string(blob)
@@ -239,6 +285,7 @@ type warpPublic struct {
 	Type        string `json:"type"`
 	CreatedAt   string `json:"created_at"`
 	Endpoint    string `json:"endpoint"`
+	Transport   string `json:"transport,omitempty"` // MASQUE 传输档位 auto/h3/h2
 	IPv4        string `json:"ipv4"`
 	IPv6        string `json:"ipv6,omitempty"`
 	AccountType string `json:"account_type,omitempty"`
@@ -259,6 +306,7 @@ func (w *warpIdentity) public() warpPublic {
 		p.Type = "wireguard"
 	}
 	if w.Type == "masque" {
+		p.Transport = w.masqueTransport()
 		p.JSON = w.masqueJSON()
 		p.Throne = w.throneMasqueLink()
 	} else {
@@ -1010,6 +1058,153 @@ func warpProbeMessage(st warpProbeStats) string {
 	}
 }
 
+// ---- MASQUE H2 endpoint 优选（服务器侧 TCP+TLS 探针） ----
+
+// warpMasqueProbeCandidates 组装 H2 探针候选：当前 endpoint、官方
+// .2/.3、.2 的备用端口，再加 sampled 个 162.159.198.0/24 内随机
+// 抽的 :443（排除 .0/.1/.255，.1 不是 MASQUE 边缘）。去重保序。
+// sampled 由调用方抽好传入，方便单测。
+func warpMasqueProbeCandidates(current string, sampled []string) []string {
+	base := []string{current, "162.159.198.2:443", "162.159.198.3:443",
+		"162.159.198.2:8443", "162.159.198.2:4443", "162.159.198.2:8095"}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, ep := range append(base, sampled...) {
+		ep = strings.TrimSpace(ep)
+		if ep == "" || seen[ep] {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(ep); err != nil {
+			continue
+		}
+		seen[ep] = true
+		out = append(out, ep)
+	}
+	return out
+}
+
+// warpMasqueSampleHosts 从 162.159.198.2–.254 随机抽 n 个不重复的
+// :443 endpoint。
+func warpMasqueSampleHosts(n int) []string {
+	hosts := map[int]bool{}
+	out := []string{}
+	for len(out) < n {
+		var rb [1]byte
+		if _, err := rand.Read(rb[:]); err != nil {
+			break
+		}
+		off := 2 + int(rb[0])%253 // .2–.254
+		if hosts[off] {
+			continue
+		}
+		hosts[off] = true
+		out = append(out, fmt.Sprintf("162.159.198.%d:443", off))
+	}
+	return out
+}
+
+// warpMasqueCertOK 判定 TLS 应答是不是 MASQUE 边缘：ALPN 协商到
+// h2 且证书 CN 是 masque.cloudflareclient.com。边缘证书是自签的，
+// 探针不做链校验，靠 CN 认（.1 那类普通边缘 CN 不同，会被排除）。
+func warpMasqueCertOK(cert *x509.Certificate, alpn string) bool {
+	return cert != nil && alpn == "h2" && cert.Subject.CommonName == warpMasqueCertCN
+}
+
+// warpProbeMasqueOne 对一个 endpoint 做一次 TCP+TLS 握手（SNI 用
+// consumer-masque、ALPN 只报 h2），量握手耗时。不带客户端证书、
+// 不用身份私钥：边缘在 mTLS 之前就出示自己的证书，够认端点了。
+func warpProbeMasqueOne(ctx context.Context, endpoint string, timeout time.Duration) (int, warpProbeStatus) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	d := &net.Dialer{}
+	raw, err := d.DialContext(ctx, "tcp", endpoint)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, warpProbeNoReply
+		}
+		return 0, warpProbeUnreachable
+	}
+	defer raw.Close()
+	tlsConf := &tls.Config{
+		ServerName:         warpMasqueSNI,
+		NextProtos:         []string{"h2"},
+		InsecureSkipVerify: true, // 自签证书，靠 warpMasqueCertOK 认 CN
+		MinVersion:         tls.VersionTLS12,
+	}
+	conn := tls.Client(raw, tlsConf)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return 0, warpProbeNoReply
+		}
+		return 0, warpProbeBadReply
+	}
+	st := conn.ConnectionState()
+	if len(st.PeerCertificates) == 0 || !warpMasqueCertOK(st.PeerCertificates[0], st.NegotiatedProtocol) {
+		return 0, warpProbeBadReply
+	}
+	return int(time.Since(start).Milliseconds()), warpProbeAnswered
+}
+
+// warpMasqueProbeTargets 是探针候选来源，单测里换成本地假服务器。
+var warpMasqueProbeTargets = func(current string) []string {
+	return warpMasqueProbeCandidates(current, warpMasqueSampleHosts(24))
+}
+
+// warpProbeMasqueEndpoints 服务器侧扫 MASQUE H2 endpoint：候选约
+// 30 个（当前 endpoint + 官方/备用端口 + 24 个随机抽样），并发
+// 16、单次握手超时 2 秒，整轮有界在几秒内。结果只是服务器网络
+// 的参考（anycast 落点随客户端网络变），界面上要注明。全灭时
+// 候选回预设列表供手动点选。
+func warpProbeMasqueEndpoints(ctx context.Context, id *warpIdentity) (*warpProbeOutcome, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out := &warpProbeOutcome{Candidates: warpMasquePresets}
+	targets := warpMasqueProbeTargets(id.Endpoint)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	for _, ep := range targets {
+		wg.Add(1)
+		go func(ep string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			ms, st := warpProbeMasqueOne(ctx, ep, 2*time.Second)
+			mu.Lock()
+			out.Stats.Tried++
+			switch st {
+			case warpProbeAnswered:
+				out.Stats.Answered++
+				out.Results = append(out.Results, warpProbeResult{Endpoint: ep, MS: ms})
+			case warpProbeUnreachable:
+				out.Stats.Unreachable++
+			default:
+				out.Stats.NoReply++
+			}
+			mu.Unlock()
+		}(ep)
+	}
+	wg.Wait()
+
+	sort.Slice(out.Results, func(i, j int) bool { return out.Results[i].MS < out.Results[j].MS })
+	if len(out.Results) > 10 {
+		out.Results = out.Results[:10]
+	}
+	if out.Results == nil {
+		out.Results = []warpProbeResult{}
+	}
+	if out.Stats.Answered == 0 {
+		out.Message = fmt.Sprintf("试了 %d 个，TLS 握手都没通过（服务器出站 TCP 可能被拦，或端点无应答）", out.Stats.Tried)
+	}
+	return out, nil
+}
+
 // warpProbeOne 对一个 endpoint 发一次握手 initiation 并等回包。
 // junk=true 时先发 4 个 AmneziaWG 式随机包（Throne WarpPresets
 // Jc=4/Jmin=40/Jmax=70），绕开只认 WireGuard 特征的 DPI。
@@ -1267,9 +1462,10 @@ func handleWarpGenerate(w http.ResponseWriter, r *http.Request) {
 }
 
 type warpIDReq struct {
-	ID       string `json:"id"`
-	Endpoint string `json:"endpoint"`
-	License  string `json:"license"`
+	ID        string `json:"id"`
+	Endpoint  string `json:"endpoint"`
+	Transport string `json:"transport"`
+	License   string `json:"license"`
 }
 
 func warpFindLocked(s *warpStore, id string) *warpIdentity {
@@ -1440,6 +1636,7 @@ func handleWarpRegen(w http.ResponseWriter, r *http.Request) {
 	if oldEndpoint != "" {
 		fresh.Endpoint = oldEndpoint
 	}
+	fresh.Transport = old.Transport // 传输档位与身份无关，一并保留
 	fresh.CreatedAt = time.Now().Format("2006-01-02 15:04:05")
 	*n = *fresh
 	err = saveWarpStoreLocked(s)
@@ -1457,6 +1654,46 @@ func handleWarpRegen(w http.ResponseWriter, r *http.Request) {
 		resp["license_error"] = "license 绑定失败，身份按免费版保存：" + bindErr.Error()
 	}
 	c.ok(resp)
+}
+
+// handleWarpTransport 改 MASQUE 传输档位（auto/h3/h2），落盘后
+// 三种导出随之变化；WireGuard 身份没有这个概念。
+func handleWarpTransport(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	var req warpIDReq
+	if !c.decode(&req) {
+		return
+	}
+	transport := strings.TrimSpace(req.Transport)
+	if transport != "auto" && transport != "h3" && transport != "h2" {
+		c.fail(http.StatusOK, "传输只能是 auto、h3 或 h2")
+		return
+	}
+	warpStoreMu.Lock()
+	s := loadWarpStoreLocked()
+	n := warpFindLocked(s, req.ID)
+	if n == nil {
+		warpStoreMu.Unlock()
+		c.fail(http.StatusOK, "这个 WARP 节点不在了")
+		return
+	}
+	if n.Type != "masque" {
+		warpStoreMu.Unlock()
+		c.fail(http.StatusOK, "只有 MASQUE 节点能改传输")
+		return
+	}
+	n.Transport = transport
+	err := saveWarpStoreLocked(s)
+	warpStoreMu.Unlock()
+	if err != nil {
+		c.fail(http.StatusOK, "保存失败：%v", err)
+		return
+	}
+	recordOp("改 MASQUE 传输", n.Name+" "+transport, nil)
+	c.ok(map[string]any{"ok": true, "node": n.public(), "nodes": warpList()})
 }
 
 // handleWarpProbe 服务器侧 endpoint 优选（结果仅供参考）。
@@ -1482,11 +1719,13 @@ func handleWarpProbe(w http.ResponseWriter, r *http.Request) {
 		c.fail(http.StatusOK, "这个 WARP 节点不在了")
 		return
 	}
+	var outcome *warpProbeOutcome
+	var err error
 	if cp.Type == "masque" {
-		c.fail(http.StatusOK, "MASQUE 不做优选")
-		return
+		outcome, err = warpProbeMasqueEndpoints(r.Context(), cp)
+	} else {
+		outcome, err = warpProbeEndpoints(r.Context(), cp)
 	}
-	outcome, err := warpProbeEndpoints(r.Context(), cp)
 	if err != nil {
 		c.fail(http.StatusOK, "%s", err.Error())
 		return

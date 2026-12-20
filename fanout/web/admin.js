@@ -4575,23 +4575,42 @@ function warpCardHTML(n){
     + '<div class="wprobe" hidden></div></div>';
 }
 
-// v1.7.36：按钮固定三行网格，任何屏宽都不换行、不重排：
-// 第一行 改 endpoint | 优选 endpoint 或 复制 Throne 链接 | 复制 JSON，
-// 第二行 重新生成 | 删除，第三行 二维码 | 复制链接。
+// v1.7.36：按钮固定行网格，任何屏宽都不换行、不重排。WireGuard 三行：
+// 改 endpoint | 优选 endpoint | 复制 JSON / 重新生成 | 删除 / 二维码 | 复制链接。
+// MASQUE 多一行传输分段（自动/H3/H2，当前档高亮），优选与 Throne 链接都有：
+// 改 endpoint | 优选 endpoint / 传输分段 / 复制 Throne 链接 | 复制 JSON /
+// 重新生成 | 删除 / 二维码 | 复制链接。
 function warpActsHTML(n, masque){
   const row = (btns) => '<div class="wrow" style="--n:' + btns.length + '">' + btns.join('') + '</div>';
   const b = (act, text) => '<button type="button" data-wact="' + act + '" title="' + text + '">' + text + '</button>';
-  const r1 = [b('endpoint', '改 endpoint')];
-  if(masque){ if(n.throne) r1.push(b('throne', '复制 Throne 链接')); }
-  else r1.push(b('probe', '优选 endpoint'));
-  if(n.json) r1.push(b('json', '复制 JSON'));
   const r3 = '<button type="button" class="icon" data-lqr="1" data-qrtitle="'
     + esc(n.name + ' ' + (masque ? 'MASQUE' : 'WireGuard')) + '" title="二维码">' + ICON.qr + '</button>'
     + '<button type="button" class="icon" data-wact="link" title="复制链接">' + ICON.copy + '</button>';
-  return '<div class="wacts">' + row(r1)
-    + row([b('regen', '重新生成'), b('delete', '删除')])
-    + '<div class="wrow wicons" style="--n:2">' + r3 + '</div></div>';
+  const tail = row([b('regen', '重新生成'), b('delete', '删除')])
+    + '<div class="wrow wicons" style="--n:2">' + r3 + '</div>';
+  if(!masque){
+    const r1 = [b('endpoint', '改 endpoint'), b('probe', '优选 endpoint')];
+    if(n.json) r1.push(b('json', '复制 JSON'));
+    return '<div class="wacts">' + row(r1) + tail + '</div>';
+  }
+  const cur = n.transport || 'auto';
+  const seg = [['auto', '自动'], ['h3', 'H3'], ['h2', 'H2']].map(([v, label]) =>
+    '<button type="button" data-wact="transport" data-wtransport="' + v + '"'
+    + (v === cur ? ' class="on"' : '') + ' title="传输 ' + label + '">' + label + '</button>').join('');
+  const r2 = [];
+  if(n.throne) r2.push(b('throne', '复制 Throne 链接'));
+  if(n.json) r2.push(b('json', '复制 JSON'));
+  return '<div class="wacts">'
+    + row([b('endpoint', '改 endpoint'), b('probe', '优选 endpoint')])
+    + '<div class="wrow" style="--n:3">' + seg + '</div>'
+    + (r2.length ? row(r2) : '')
+    + tail + '</div>';
 }
+
+// MASQUE 改 endpoint 的预设（官方 + .2 备用端口 + IPv6），与后端
+// warpMasquePresets 一致；点选走 data-wendpoint 的统一应用流程。
+var warpMasquePresets = ['162.159.198.2:443', '162.159.198.2:8443',
+  '162.159.198.2:4443', '162.159.198.2:8095', '[2606:4700:103::2]:443'];
 
 document.addEventListener('click', async e => {
   const btn = e.target.closest && e.target.closest('[data-wact]');
@@ -4628,7 +4647,29 @@ document.addEventListener('click', async e => {
     renderWarp(d.nodes || []);
     return;
   }
-  if(act === 'endpoint'){
+  if(act === 'transport'){
+    const transport = btn.dataset.wtransport;
+    if(!transport || transport === (n.transport || 'auto')) return;
+    const d = await withBusy(btn, () => postJSON('/api/warp/transport', {id, transport}));
+    if(d.error) return toast(d.error, true);
+    toast('传输已改：' + (transport === 'auto' ? '自动（H3 优先，失败落 H2）'
+      : transport === 'h3' ? '只走 H3' : '只走 H2'));
+    renderWarp(d.nodes || []);
+    return;
+  }
+  if(act === 'endpoint' && n.type === 'masque'){
+    // MASQUE 先给预设点选，手动输入在面板里再点。
+    const box = card.querySelector('.wprobe');
+    if(box){
+      box.hidden = false;
+      box.innerHTML = '<div class="hint">选一个 endpoint，或手动输入</div>'
+        + '<div class="wpres">' + warpMasquePresets.map(ep =>
+          '<button data-wendpoint="' + esc(ep) + '">' + esc(ep) + '</button>').join('')
+        + '<button data-wact="endpoint-manual">手动输入…</button></div>';
+    }
+    return;
+  }
+  if(act === 'endpoint' || act === 'endpoint-manual'){
     const v = await promptBox('endpoint（IP:端口 或 域名:端口）', n.endpoint || '');
     if(v === null) return;
     const d = await withBusy(btn, () => postJSON('/api/warp/endpoint', {id, endpoint: v.trim()}));
@@ -4649,7 +4690,7 @@ document.addEventListener('click', async e => {
       const st = d.stats || {};
       const statLine = st.tried ? '（' + (st.answered || 0) + '/' + st.tried + ' 有回包）' : '';
       if((d.results || []).length){
-        box.innerHTML = '<div class="hint">服务器侧测速' + esc(statLine) + '</div>'
+        box.innerHTML = '<div class="hint">服务器侧测速' + esc(statLine) + '，结果仅供参考，以客户端网络为准</div>'
           + '<div class="wpres">' + d.results.map(r =>
             '<button data-wendpoint="' + esc(r.endpoint) + '">' + esc(r.endpoint) + ' · ' + r.ms + 'ms</button>').join('') + '</div>';
       }else{

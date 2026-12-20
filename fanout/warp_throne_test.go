@@ -291,7 +291,7 @@ func TestWarpLinksImportInThrone(t *testing.T) {
 		t.Fatalf("MASQUE 链接 Throne 导入失败: %v\n%s", err, mq.throneMasqueLink())
 	}
 	if m.Name != mq.Name || m.Server != "162.159.198.2" || m.Port != 443 || m.PrivateKey != mq.PrivateKey ||
-		m.PeerPublicKey != mq.PeerPublicKey || m.SNI != warpMasqueSNI || m.HTTPVersion != 3 || !m.NoFallback ||
+		m.PeerPublicKey != mq.PeerPublicKey || m.SNI != warpMasqueSNI || m.HTTPVersion != 3 || m.NoFallback ||
 		len(m.Address) != 2 || m.Address[1] != "2606:4700:110:8aea::1/128" {
 		t.Fatalf("MASQUE 导入字段不对: %+v", m)
 	}

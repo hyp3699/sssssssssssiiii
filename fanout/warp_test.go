@@ -367,10 +367,24 @@ func TestWarpStoreAndHandlers(t *testing.T) {
 		m.Server != "162.159.198.10" || m.Port != 8095 {
 		t.Fatalf("改完 endpoint Throne 链接没跟上: %v %+v", err, m)
 	}
-	// MASQUE 不做优选
-	pr := call(handleWarpProbe, http.MethodPost, fmt.Sprintf(`{"id":%q}`, id))
-	if pr["error"] == nil || !strings.Contains(pr["error"].(string), "不做优选") {
-		t.Fatalf("MASQUE 优选应拒绝: %v", pr)
+	// 改传输档位：默认 auto，改 h2 后导出跟着变，落盘保留
+	if node["transport"] != "auto" {
+		t.Fatalf("新身份传输应默认 auto: %v", node["transport"])
+	}
+	tr := call(handleWarpTransport, http.MethodPost,
+		fmt.Sprintf(`{"id":%q,"transport":"h2"}`, id))
+	if tr["error"] != nil {
+		t.Fatalf("改传输失败: %v", tr)
+	}
+	tnode := tr["node"].(map[string]any)
+	if tnode["transport"] != "h2" ||
+		!strings.Contains(tnode["link"].(string), "transport=h2") {
+		t.Fatalf("改完传输链接没跟上: %v", tnode)
+	}
+	bad := call(handleWarpTransport, http.MethodPost,
+		fmt.Sprintf(`{"id":%q,"transport":"h9"}`, id))
+	if bad["error"] == nil {
+		t.Fatalf("非法传输应拒绝: %v", bad)
 	}
 	// 删除默认作废：先注销注册再删记录
 	del := call(handleWarpDelete, http.MethodPost, fmt.Sprintf(`{"id":%q}`, id))

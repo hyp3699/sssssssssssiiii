@@ -466,6 +466,7 @@ button.wide{width:100%;justify-content:center;padding:9px}
   -webkit-tap-highlight-color:transparent}
 .card .wrow button.icon{display:flex;align-items:center;justify-content:center;
   background:#222833;border-color:var(--line);color:var(--dim);padding:4px}
+.card .wrow button.on{color:var(--accent);border-color:var(--accent)}
 .card .wrow button:focus{outline:none}
 .card .wrow button:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
 /* 触屏没有真正的悬停：点过的按钮不留高亮边框 */

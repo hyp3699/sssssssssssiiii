@@ -203,6 +203,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/generate", handleWarpGenerate)
 	mux.HandleFunc("/api/warp/delete", handleWarpDelete)
 	mux.HandleFunc("/api/warp/endpoint", handleWarpEndpoint)
+	mux.HandleFunc("/api/warp/transport", handleWarpTransport)
 	mux.HandleFunc("/api/warp/regen", handleWarpRegen)
 	mux.HandleFunc("/api/warp/probe", handleWarpProbe)
 	// Reality 偷自己伪装站（测速/File Browser/Cloudreve 三选一）
