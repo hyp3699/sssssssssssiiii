@@ -452,30 +452,74 @@ button.wide{width:100%;justify-content:center;padding:9px}
 .tcm-bar button{height:30px;padding:0 12px;font-size:12px}
 .tcm-bar button.on{color:#0b0e12;background:var(--accent,#4ea1ff);border-color:var(--accent,#4ea1ff)}
 
-/* WARP 节点卡片（v1.7.29）：链接框 + endpoint 优选结果 */
+/* WARP 节点卡片（v1.7.72）：只留名称/标签/三个入口 + 一行 endpoint·时间，卡片大幅变矮；
+   链接框、操作按钮与测速结果都收进「管理」弹窗 #warpmanage */
 .card .share{margin-top:8px;overflow-wrap:anywhere;word-break:break-all}
-.card .wprobe{margin-top:9px;border-top:1px solid var(--line);padding-top:9px}
-.card .wprobe .hint{margin:0 0 8px}
-.card .wprobe .wpres{display:flex;gap:6px;flex-wrap:wrap}
-.card .wprobe .wpres button{font-size:11px;padding:4px 9px}
-/* v1.7.36：WARP 卡片按钮固定三行网格，任何屏宽都不换行；文字放不下就省略号 */
-.card .wacts{display:grid;gap:6px;margin-top:9px}
-.card .wrow{display:grid;grid-template-columns:repeat(var(--n,2),minmax(0,1fr));gap:6px}
-.card .wrow button{min-width:0;width:100%;height:28px;line-height:18px;justify-content:center;font-size:11px;padding:4px 4px;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;text-align:center;
-  -webkit-tap-highlight-color:transparent}
-.card .wrow button.icon{display:flex;align-items:center;justify-content:center;
-  background:#222833;border-color:var(--line);color:var(--dim);padding:4px}
-.card .wrow button.on{color:var(--accent);border-color:var(--accent)}
-.card .wrow button:focus{outline:none}
-.card .wrow button:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
+.card.warpcard{padding:10px 12px}
+.card.warpcard .top{gap:6px;flex-wrap:nowrap;align-items:center;min-width:0}
+.card.warpcard .name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card.warpcard .top>.badge{flex:none}
+.card.warpcard .warpacts{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none}
+.card.warpcard .warpacts button.icon{width:30px;height:30px;min-height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:7px;background:#222833;border-color:var(--line);color:var(--dim);-webkit-tap-highlight-color:transparent}
+.card.warpcard .warpacts button.icon svg{width:15px;height:15px}
+.card.warpcard .warpman{flex:none;min-height:30px;padding:3px 10px;border-radius:7px;font-size:12px;line-height:1.2;justify-content:center}
+.card.warpcard .warpacts button:focus{outline:none}
+.card.warpcard .warpacts button:focus-visible{outline:1px solid var(--accent);outline-offset:1px}
 /* 触屏没有真正的悬停：点过的按钮不留高亮边框 */
 @media (hover:none){
-  .card .wrow button:hover:not(:disabled){border-color:var(--line)}
-  .card .wrow button.icon:hover:not(:disabled){color:var(--dim)}
-  .card .wprobe .wpres button:hover:not(:disabled){border-color:var(--line)}
+  .card.warpcard .warpacts button:hover:not(:disabled){border-color:var(--line)}
+  .card.warpcard .warpacts button.icon:hover:not(:disabled){color:var(--dim)}
 }
-@media (max-width:360px){.card .wrow button{font-size:10px;padding:4px 1px}}
+
+/* WARP 管理弹窗（v1.7.72）：与用户详情弹窗同款居中卡片，内容多时内部滚动不漏底 */
+#warpmanage.modal{padding:20px;align-items:center;justify-content:center}
+#warpmanage .sheet{width:min(520px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#warpmanage .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0}
+#warpmanage .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column;gap:10px}
+#warpmanage .sheet .body>.fgrp{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px;margin:0}
+#warpmanage .sheet .body>.fgrp>h3{font-size:11px;font-weight:600;color:var(--dim);letter-spacing:.5px;margin:0 0 9px}
+#warpmanage .wminfo .top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+#warpmanage .wminfo .name{font-weight:600;font-size:13px;overflow-wrap:anywhere}
+#warpmanage .wmtags{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+#warpmanage .wminfo .sub{color:var(--dim);font-size:11px;margin-top:5px;overflow-wrap:anywhere}
+#warpmanage .linkbox{margin:9px 0 0;max-height:96px;font-size:12px;line-height:1.6;padding:9px 10px;border-radius:8px}
+#warpmanage .wmactions{display:flex;flex-wrap:wrap;gap:8px;margin-top:9px}
+#warpmanage .wmactions button{flex:1 1 calc(50% - 4px);min-width:0;min-height:36px;justify-content:center;padding:6px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#warpmanage .wmactions button.danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
+#warpmanage .wmep{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center}
+#warpmanage .wmep input{width:100%;min-width:0;margin:0}
+#warpmanage .wmep button{min-height:34px;justify-content:center;padding:5px 10px;font-size:12px;white-space:nowrap}
+#warpmanage .wmtrans{display:flex;align-items:center;gap:8px;margin-top:9px;min-width:0}
+#warpmanage .wmtrans>.dim{font-size:11px;flex:none}
+#warpmanage .wseg{display:flex;gap:0;flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:#0e1116}
+#warpmanage .wseg button{flex:1 1 0;min-width:0;min-height:30px;border:0;border-radius:0;background:transparent;font-size:12px;padding:3px 6px;justify-content:center;color:var(--dim)}
+#warpmanage .wseg button+button{border-left:1px solid var(--line)}
+#warpmanage .wseg button.on{color:var(--accent);background:rgba(74,158,218,.14);font-weight:600}
+#warpmanage .wpres{display:flex;gap:6px;flex-wrap:wrap}
+#warpmanage .wmpres{margin-top:8px}
+#warpmanage .wpres button{font-size:11px;padding:4px 9px;min-height:28px}
+#warpmanage .wpres button.on{color:var(--accent);border-color:var(--accent)}
+#warpmanage .wprobe{margin-top:10px;border-top:1px dashed var(--line);padding-top:9px}
+#warpmanage .wprobe .wphead{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;min-width:0}
+#warpmanage .wprobe .hint{flex:1;min-width:0;margin:0;line-height:1.5}
+#warpmanage .wprobe .wpclose{flex:none;min-height:26px;padding:2px 9px;font-size:11px;border-radius:7px;white-space:nowrap;color:var(--dim)}
+@media (hover:none){
+  #warpmanage .wpres button:hover:not(:disabled),#warpmanage .wprobe .wpclose:hover:not(:disabled),
+  #warpmanage .wseg button:hover:not(:disabled){border-color:var(--line)}
+  #warpmanage .wseg button.on:hover:not(:disabled){color:var(--accent);background:rgba(74,158,218,.14)}
+}
+@media (max-width:640px){
+  #warpmanage.modal{padding:10px}
+  #warpmanage .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}
+  #warpmanage .sheet .head{border-radius:12px 12px 0 0}
+  #warpmanage .sheet .body{padding:10px;gap:8px}
+  #warpmanage .sheet .body>.fgrp{padding:11px}
+  #warpmanage .wmactions button{min-height:40px;font-size:13px}
+  #warpmanage .wmep button{min-height:40px;font-size:13px}
+  #warpmanage .wseg button{min-height:36px;font-size:13px}
+  #warpmanage .wprobe .wpclose{min-height:32px;font-size:12px}
+}
 /* 手机弹窗修复：锁住底层页面防滚动穿透（地址栏收起导致弹窗被顶出屏幕/横向错位）、弹窗高度跟随 fixed 容器而非 100dvh、首个分区不画分隔线 */
 html{max-width:100%;overflow-x:hidden}
 body{max-width:100%;overflow-x:clip}

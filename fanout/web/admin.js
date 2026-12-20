@@ -4531,6 +4531,10 @@ document.addEventListener('click', e => {
 // 面板向 Cloudflare 注册 WARP 身份（WireGuard / MASQUE），生成链接导入客户端。
 
 var warpState = [];
+var wmId = '';             // 当前打开的 WARP 管理弹窗对应的节点 id
+var wmProbeOpen = false;   // 管理弹窗内测速结果区是否展开
+var wmProbeHint = '';
+var wmProbeItems = [];     // 测速候选：[{ep, label}]
 
 async function loadWarp(quiet){
   const gen = srvGen;
@@ -4558,53 +4562,47 @@ function renderWarp(nodes){
   $('#wcount').textContent = nodes.length + ' 个';
   box.innerHTML = nodes.length ? nodes.map(warpCardHTML).join('')
     : '<div class="empty small">还没有 WARP 节点</div>';
+  // 管理弹窗开着时跟着刷新；节点被删没了就关掉弹窗
+  if(!wmId) return;
+  const mgr = $('#warpmanage');
+  if(mgr && mgr.classList && mgr.classList.contains('open')){
+    if(!warpState.find(x => x.id === wmId)){
+      closeModal('warpmanage');
+      wmId = '';
+      return;
+    }
+    renderWarpManage();
+  }
 }
 
-function warpCardHTML(n){
+// 类型标签 + 套餐标签（列表卡片和管理弹窗共用）。
+function warpTagsHTML(n){
   const masque = n.type === 'masque';
   const acct = n.account_type === 'unlimited' ? tag('ok', 'WARP+')
     : n.has_license ? tag('acc', '已绑 license') : tag('', '免费版');
-  return '<div class="card lcard" data-warp="' + esc(n.id) + '" data-link="' + esc(n.link) + '">'
-    + '<div class="top"><span class="name">' + esc(n.name) + '</span>'
-    + '<span class="badge acc">' + (masque ? 'MASQUE' : 'WireGuard') + '</span>' + acct + '</div>'
-    + '<div class="sub">' + esc(n.endpoint) + ' · ' + esc(n.created_at || '') + '</div>'
-    // 链接只显示截断预览，完整链接在 data-link/data-copy 里供复制与二维码
-    + '<div class="share">' + esc(n.link && n.link.length > 96
-        ? n.link.slice(0, 96) + '…（共 ' + n.link.length + ' 字符）' : (n.link || '')) + '</div>'
-    + warpActsHTML(n, masque)
-    + '<div class="wprobe" hidden></div></div>';
+  return '<span class="badge acc">' + (masque ? 'MASQUE' : 'WireGuard') + '</span>' + acct;
 }
 
-// v1.7.36：按钮固定行网格，任何屏宽都不换行、不重排。WireGuard 三行：
-// 改 endpoint | 优选 endpoint | 复制 JSON / 重新生成 | 删除 / 二维码 | 复制链接。
-// MASQUE 多一行传输分段（自动/H3/H2，当前档高亮），优选与 Throne 链接都有：
-// 改 endpoint | 优选 endpoint / 传输分段 / 复制 Throne 链接 | 复制 JSON /
-// 重新生成 | 删除 / 二维码 | 复制链接。
-function warpActsHTML(n, masque){
-  const row = (btns) => '<div class="wrow" style="--n:' + btns.length + '">' + btns.join('') + '</div>';
-  const b = (act, text) => '<button type="button" data-wact="' + act + '" title="' + text + '">' + text + '</button>';
-  const r3 = '<button type="button" class="icon" data-lqr="1" data-qrtitle="'
-    + esc(n.name + ' ' + (masque ? 'MASQUE' : 'WireGuard')) + '" title="二维码">' + ICON.qr + '</button>'
-    + '<button type="button" class="icon" data-wact="link" title="复制链接">' + ICON.copy + '</button>';
-  const tail = row([b('regen', '重新生成'), b('delete', '删除')])
-    + '<div class="wrow wicons" style="--n:2">' + r3 + '</div>';
-  if(!masque){
-    const r1 = [b('endpoint', '改 endpoint'), b('probe', '优选 endpoint')];
-    if(n.json) r1.push(b('json', '复制 JSON'));
-    return '<div class="wacts">' + row(r1) + tail + '</div>';
-  }
-  const cur = n.transport || 'auto';
-  const seg = [['auto', '自动'], ['h3', 'H3'], ['h2', 'H2']].map(([v, label]) =>
-    '<button type="button" data-wact="transport" data-wtransport="' + v + '"'
-    + (v === cur ? ' class="on"' : '') + ' title="传输 ' + label + '">' + label + '</button>').join('');
-  const r2 = [];
-  if(n.throne) r2.push(b('throne', '复制 Throne 链接'));
-  if(n.json) r2.push(b('json', '复制 JSON'));
-  return '<div class="wacts">'
-    + row([b('endpoint', '改 endpoint'), b('probe', '优选 endpoint')])
-    + '<div class="wrow" style="--n:3">' + seg + '</div>'
-    + (r2.length ? row(r2) : '')
-    + tail + '</div>';
+// 长链接只显示截断预览，完整链接只进剪贴板/二维码/管理弹窗。
+function warpLinkPreview(l){
+  return l && l.length > 96 ? l.slice(0, 96) + '…（共 ' + l.length + ' 字符）' : (l || '');
+}
+
+// 列表卡片只留：名称 + 类型/套餐标签 + 二维码/复制/管理 + 一行 endpoint · 创建时间。
+// 长链接、操作按钮和测速结果都收进「管理」弹窗（#warpmanage）。
+function warpCardHTML(n){
+  const masque = n.type === 'masque';
+  return '<div class="card lcard warpcard" data-warp="' + esc(n.id) + '" data-link="' + esc(n.link) + '">'
+    + '<div class="top"><span class="name">' + esc(n.name) + '</span>'
+    + warpTagsHTML(n)
+    + '<span class="warpacts">'
+    + '<button type="button" class="icon" data-lqr="1" data-qrtitle="'
+      + esc(n.name + ' ' + (masque ? 'MASQUE' : 'WireGuard')) + '" title="二维码">' + ICON.qr + '</button>'
+    + '<button type="button" class="icon" data-wact="link" title="复制链接">' + ICON.copy + '</button>'
+    + '<button type="button" class="warpman" data-wact="manage" title="管理">管理</button>'
+    + '</span></div>'
+    + '<div class="sub">' + esc(n.endpoint) + ' · ' + esc(n.created_at || '') + '</div>'
+    + '</div>';
 }
 
 // MASQUE 改 endpoint 的预设（官方 + .2 备用端口 + IPv6），与后端
@@ -4612,6 +4610,74 @@ function warpActsHTML(n, masque){
 var warpMasquePresets = ['162.159.198.2:443', '162.159.198.2:8443',
   '162.159.198.2:4443', '162.159.198.2:8095', '[2606:4700:103::2]:443'];
 
+function openWarpManage(id){
+  const n = warpState.find(x => x.id === id);
+  if(!n) return;
+  wmId = id;
+  wmProbeOpen = false;
+  wmProbeHint = '';
+  wmProbeItems = [];
+  renderWarpManage();
+  openModal('warpmanage');
+}
+
+// 把 wmId 指向的节点同步进 #warpmanage：导出按钮、endpoint 输入框、
+// MASQUE 传输/预设、测速结果区都在这里刷新。
+function renderWarpManage(){
+  const n = wmId ? warpState.find(x => x.id === wmId) : null;
+  if(!n) return;
+  const masque = n.type === 'masque';
+  if($('#wmTitle')) $('#wmTitle').textContent = '管理 WARP 节点';
+  if($('#wmName')) $('#wmName').textContent = n.name || '';
+  if($('#wmTags')) $('#wmTags').innerHTML = warpTagsHTML(n);
+  if($('#wmSub')) $('#wmSub').textContent = (n.endpoint || '') + ' · ' + (n.created_at || '');
+  if($('#wmLink')) $('#wmLink').textContent = warpLinkPreview(n.link);
+  if($('#wmThroneBtn')) $('#wmThroneBtn').hidden = !n.throne;
+  if($('#wmJSONBtn')) $('#wmJSONBtn').hidden = !n.json;
+  if($('#wmEndpoint')) $('#wmEndpoint').value = n.endpoint || '';
+  const tw = $('#wmTransportWrap');
+  if(tw){
+    if(masque){
+      const cur = n.transport || 'auto';
+      tw.hidden = false;
+      tw.innerHTML = '<span class="dim">传输</span><div class="wseg">'
+        + [['auto', '自动'], ['h3', 'H3'], ['h2', 'H2']].map(([v, label]) =>
+          '<button type="button" data-wmact="transport" data-wtransport="' + v + '"'
+          + (v === cur ? ' class="on"' : '') + ' title="传输 ' + label + '">' + label + '</button>').join('')
+        + '</div>';
+    }else{
+      tw.hidden = true;
+      tw.innerHTML = '';
+    }
+  }
+  const pw = $('#wmPresets');
+  if(pw){
+    if(masque){
+      pw.hidden = false;
+      pw.innerHTML = warpMasquePresets.map(ep =>
+        '<button type="button" data-wendpoint="' + esc(ep) + '"'
+        + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(ep) + '</button>').join('');
+    }else{
+      pw.hidden = true;
+      pw.innerHTML = '';
+    }
+  }
+  const pr = $('#wmProbe');
+  if(pr){
+    pr.hidden = !wmProbeOpen;
+    if(wmProbeOpen){
+      if($('#wmProbeHint')) $('#wmProbeHint').textContent = wmProbeHint;
+      if($('#wmProbeList')) $('#wmProbeList').innerHTML = wmProbeItems.map(it =>
+        '<button type="button" data-wendpoint="' + esc(it.ep) + '"'
+        + (it.ep === n.endpoint ? ' class="on"' : '') + '>' + esc(it.label) + '</button>').join('');
+    }else{
+      if($('#wmProbeHint')) $('#wmProbeHint').textContent = '';
+      if($('#wmProbeList')) $('#wmProbeList').innerHTML = '';
+    }
+  }
+}
+
+// 列表卡片上的操作：复制链接、打开管理弹窗。
 document.addEventListener('click', async e => {
   const btn = e.target.closest && e.target.closest('[data-wact]');
   if(!btn) return;
@@ -4620,31 +4686,74 @@ document.addEventListener('click', async e => {
   const id = card.dataset.warp;
   const n = warpState.find(x => x.id === id) || {};
   const act = btn.dataset.wact;
-  if(act === 'json' || act === 'throne' || act === 'link'){
+  if(act === 'link'){
+    if(n.link) copy(n.link, '已复制链接');
+    return;
+  }
+  if(act === 'manage') openWarpManage(id);
+});
+
+// 管理弹窗内的操作（导出、保存 endpoint、优选测速、收起、传输档、重新生成、删除）。
+document.addEventListener('click', async e => {
+  const btn = e.target.closest && e.target.closest('[data-wmact]');
+  if(!btn) return;
+  const id = wmId;
+  const n = warpState.find(x => x.id === id) || {};
+  const act = btn.dataset.wmact;
+  if(act === 'link' || act === 'throne' || act === 'json'){
     const v = act === 'json' ? n.json : act === 'throne' ? n.throne : n.link;
     if(v) copy(v, act === 'json' ? '已复制 JSON' : act === 'throne' ? '已复制 Throne 链接' : '已复制链接');
     return;
   }
-  if(act === 'delete'){
-    // 点删除直接删、不弹窗：后端先注销作废（失败也删记录），
-    // toast 一句说清结果。
-    const d = await withBusy(btn, () => postJSON('/api/warp/delete', {id}));
-    if(d.error) return toast(d.error, true);
-    toast(d.revoked ? '已删除并作废'
-      : d.revoke_error ? '已删除但作废失败，链接仍可用'
-      : '旧身份已删除，链接仍可用');
-    renderWarp(d.nodes || []);
+  if(act === 'qr'){
+    const title = (n.name || '') + ' ' + (n.type === 'masque' ? 'MASQUE' : 'WireGuard');
+    showLinkQR({dataset: {link: n.link || ''}}, title);
     return;
   }
-  if(act === 'regen'){
-    // 重新生成同理直接执行、不弹窗；旧身份先注销，失败也继续。
-    const d = await withBusy(btn, () => postJSON('/api/warp/regen', {id}));
+  if(!id) return;
+  if(act === 'epsave'){
+    const input = $('#wmEndpoint');
+    const ep = input ? String(input.value || '').trim() : '';
+    if(!ep) return toast('先填 endpoint（IP:端口 或 域名:端口）', true);
+    const d = await withBusy(btn, () => postJSON('/api/warp/endpoint', {id, endpoint: ep}));
     if(d.error) return toast(d.error, true);
-    toast(d.revoked ? '已重新生成，旧链接已作废'
-      : d.revoke_error ? '已重新生成，但旧身份作废失败，旧链接仍可用'
-      : '已重新生成（旧身份链接仍可用）');
-    if(d.license_error) toast(d.license_error, true);
-    renderWarp(d.nodes || []);
+    toast('endpoint 已改');
+    if(Array.isArray(d.nodes)) renderWarp(d.nodes);
+    renderWarpManage();
+    return;
+  }
+  if(act === 'probe'){
+    wmProbeOpen = true;
+    wmProbeHint = '测速中…';
+    wmProbeItems = [];
+    renderWarpManage();
+    const d = await withBusy(btn, () => postJSON('/api/warp/probe', {id}));
+    if(d.error){
+      wmProbeOpen = true;
+      wmProbeHint = d.error;
+      wmProbeItems = [];
+      renderWarpManage();
+      return toast(d.error, true);
+    }
+    const st = d.stats || {};
+    const statLine = st.tried ? '（' + (st.answered || 0) + '/' + st.tried + ' 有回包）' : '';
+    if((d.results || []).length){
+      wmProbeHint = '服务器侧测速' + statLine + '，结果仅供参考，以客户端网络为准';
+      wmProbeItems = d.results.map(r => ({ep: r.endpoint, label: r.endpoint + ' · ' + r.ms + 'ms'}));
+    }else{
+      wmProbeHint = d.message || '没测到可用 endpoint';
+      wmProbeItems = (d.candidates || []).map(ep => ({ep, label: ep}));
+    }
+    wmProbeOpen = true;
+    renderWarpManage();
+    return;
+  }
+  if(act === 'probeclose'){
+    // 右上角「收起」：立即隐藏并清空测速列表，解决优选关不了的问题。
+    wmProbeOpen = false;
+    wmProbeHint = '';
+    wmProbeItems = [];
+    renderWarpManage();
     return;
   }
   if(act === 'transport'){
@@ -4654,65 +4763,50 @@ document.addEventListener('click', async e => {
     if(d.error) return toast(d.error, true);
     toast('传输已改：' + (transport === 'auto' ? '自动（H3 优先，失败落 H2）'
       : transport === 'h3' ? '只走 H3' : '只走 H2'));
-    renderWarp(d.nodes || []);
+    if(Array.isArray(d.nodes)) renderWarp(d.nodes);
+    renderWarpManage();
     return;
   }
-  if(act === 'endpoint' && n.type === 'masque'){
-    // MASQUE 先给预设点选，手动输入在面板里再点。
-    const box = card.querySelector('.wprobe');
-    if(box){
-      box.hidden = false;
-      box.innerHTML = '<div class="hint">选一个 endpoint，或手动输入</div>'
-        + '<div class="wpres">' + warpMasquePresets.map(ep =>
-          '<button data-wendpoint="' + esc(ep) + '">' + esc(ep) + '</button>').join('')
-        + '<button data-wact="endpoint-manual">手动输入…</button></div>';
-    }
-    return;
-  }
-  if(act === 'endpoint' || act === 'endpoint-manual'){
-    const v = await promptBox('endpoint（IP:端口 或 域名:端口）', n.endpoint || '');
-    if(v === null) return;
-    const d = await withBusy(btn, () => postJSON('/api/warp/endpoint', {id, endpoint: v.trim()}));
+  if(act === 'delete'){
+    // 直接删、不弹窗：后端先注销作废（失败也删记录），toast 说清结果。
+    const d = await withBusy(btn, () => postJSON('/api/warp/delete', {id}));
     if(d.error) return toast(d.error, true);
-    toast('endpoint 已改');
-    renderWarp(d.nodes || []);
+    toast(d.revoked ? '已删除并作废'
+      : d.revoke_error ? '已删除但作废失败，链接仍可用'
+      : '旧身份已删除，链接仍可用');
+    closeModal('warpmanage');
+    wmId = '';
+    if(Array.isArray(d.nodes)) renderWarp(d.nodes);
     return;
   }
-  if(act === 'probe'){
-    const box = card.querySelector('.wprobe');
-    if(box){ box.hidden = false; box.innerHTML = '<div class="hint">测速中…</div>'; }
-    const d = await withBusy(btn, () => postJSON('/api/warp/probe', {id}));
-    if(d.error){
-      if(box) box.innerHTML = '<div class="hint">' + esc(d.error) + '</div>';
-      return toast(d.error, true);
-    }
-    if(box){
-      const st = d.stats || {};
-      const statLine = st.tried ? '（' + (st.answered || 0) + '/' + st.tried + ' 有回包）' : '';
-      if((d.results || []).length){
-        box.innerHTML = '<div class="hint">服务器侧测速' + esc(statLine) + '，结果仅供参考，以客户端网络为准</div>'
-          + '<div class="wpres">' + d.results.map(r =>
-            '<button data-wendpoint="' + esc(r.endpoint) + '">' + esc(r.endpoint) + ' · ' + r.ms + 'ms</button>').join('') + '</div>';
-      }else{
-        box.innerHTML = '<div class="hint">' + esc(d.message || '没测到可用 endpoint') + '</div>'
-          + '<div class="wpres">' + (d.candidates || []).map(ep =>
-            '<button data-wendpoint="' + esc(ep) + '">' + esc(ep) + '</button>').join('') + '</div>';
-      }
-    }
+  if(act === 'regen'){
+    // 直接执行、不弹窗；旧身份先注销，失败也继续。
+    const d = await withBusy(btn, () => postJSON('/api/warp/regen', {id}));
+    if(d.error) return toast(d.error, true);
+    toast(d.revoked ? '已重新生成，旧链接已作废'
+      : d.revoke_error ? '已重新生成，但旧身份作废失败，旧链接仍可用'
+      : '已重新生成（旧身份链接仍可用）');
+    if(d.license_error) toast(d.license_error, true);
+    closeModal('warpmanage');
+    wmId = '';
+    if(Array.isArray(d.nodes)) renderWarp(d.nodes);
     return;
   }
 });
 
+// 点选测速结果 / MASQUE 预设：直接换 endpoint，并同步弹窗输入框、测速区与背景列表。
 document.addEventListener('click', async e => {
   const btn = e.target.closest && e.target.closest('[data-wendpoint]');
   if(!btn) return;
-  const card = btn.closest('[data-warp]');
-  if(!card) return;
-  const d = await withBusy(btn, () => postJSON('/api/warp/endpoint',
-    {id: card.dataset.warp, endpoint: btn.dataset.wendpoint}));
+  const card = btn.closest && btn.closest('[data-warp]');
+  const id = (card && card.dataset.warp) || wmId;
+  const ep = btn.dataset.wendpoint;
+  if(!id || !ep) return;
+  const d = await withBusy(btn, () => postJSON('/api/warp/endpoint', {id, endpoint: ep}));
   if(d.error) return toast(d.error, true);
   toast('endpoint 已换');
-  renderWarp(d.nodes || []);
+  if(Array.isArray(d.nodes)) renderWarp(d.nodes);
+  renderWarpManage();
 });
 
 // ================= Reality 偷自己伪装站 =================

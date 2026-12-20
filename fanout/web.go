@@ -1228,6 +1228,62 @@ const indexTemplate = `<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="warpmanage">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="wmTitle">管理 WARP 节点</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="warpmanage" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body">
+      <div class="fgrp">
+        <h3>节点信息与导出</h3>
+        <div class="wminfo">
+          <div class="top"><span class="name" id="wmName"></span><span class="wmtags" id="wmTags"></span></div>
+          <div class="sub" id="wmSub"></div>
+        </div>
+        <div class="linkbox mono" id="wmLink"></div>
+        <div class="wmactions wmexport">
+          <button type="button" data-wmact="link">复制链接</button>
+          <button type="button" data-wmact="qr">二维码</button>
+          <button type="button" data-wmact="throne" id="wmThroneBtn">复制 Throne 链接</button>
+          <button type="button" data-wmact="json" id="wmJSONBtn">复制 JSON</button>
+        </div>
+      </div>
+      <div class="fgrp">
+        <h3>Endpoint（手改 + 优选）</h3>
+        <div class="wmep">
+          <input type="text" id="wmEndpoint" autocomplete="off" spellcheck="false" placeholder="IP:端口 或 域名:端口">
+          <button type="button" class="primary" data-wmact="epsave">保存</button>
+          <button type="button" data-wmact="probe">优选测速</button>
+        </div>
+        <div class="wmtrans" id="wmTransportWrap" hidden></div>
+        <div class="wpres wmpres" id="wmPresets" hidden></div>
+        <div class="wprobe" id="wmProbe" hidden>
+          <div class="wphead">
+            <span class="hint" id="wmProbeHint"></span>
+            <button type="button" class="wpclose" data-wmact="probeclose">收起</button>
+          </div>
+          <div class="wpres" id="wmProbeList"></div>
+        </div>
+      </div>
+      <div class="fgrp">
+        <h3>维护操作</h3>
+        <div class="wmactions wmmaint">
+          <button type="button" data-wmact="regen">重新生成</button>
+          <button type="button" class="danger" data-wmact="delete">删除</button>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="warpmanage">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="fwmanage">
   <div class="sheet">
     <div class="head">
