@@ -500,6 +500,9 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpmanage .wmpres{margin-top:8px}
 #warpmanage .wpres button{font-size:11px;padding:4px 9px;min-height:28px}
 #warpmanage .wpres button.on{color:var(--accent);border-color:var(--accent)}
+#warpmanage .wmregion{flex:1 1 100%;min-width:0;margin-top:4px;border-top:1px dashed var(--line);padding-top:8px}
+#warpmanage .wmregtitle{font-size:11px;color:var(--dim);margin-bottom:6px}
+#warpmanage .wmreghint{font-size:11px;color:var(--dim);line-height:1.5;margin-top:6px;overflow-wrap:anywhere}
 #warpmanage .wprobe{margin-top:10px;border-top:1px dashed var(--line);padding-top:9px}
 #warpmanage .wprobe .wphead{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;min-width:0}
 #warpmanage .wprobe .hint{flex:1;min-width:0;margin:0;line-height:1.5}
@@ -518,6 +521,7 @@ button.wide{width:100%;justify-content:center;padding:9px}
   #warpmanage .wmactions button{min-height:40px;font-size:13px}
   #warpmanage .wmep button{min-height:40px;font-size:13px}
   #warpmanage .wseg button{min-height:36px;font-size:13px}
+  #warpmanage .wmregion .wpres button{min-height:32px;font-size:12px;padding:4px 12px}
   #warpmanage .wprobe .wpclose{min-height:32px;font-size:12px}
 }
 /* 手机弹窗修复：锁住底层页面防滚动穿透（地址栏收起导致弹窗被顶出屏幕/横向错位）、弹窗高度跟随 fixed 容器而非 100dvh、首个分区不画分隔线 */

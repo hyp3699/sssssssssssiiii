@@ -367,6 +367,24 @@ func TestWarpStoreAndHandlers(t *testing.T) {
 		m.Server != "162.159.198.10" || m.Port != 8095 {
 		t.Fatalf("改完 endpoint Throne 链接没跟上: %v %+v", err, m)
 	}
+	// 地区出口预设（第三方 NAT64 IPv6）能通过保存校验，链接跟上
+	for _, regionEP := range []string{
+		"[2602:fc59:b0:64::a29f:c602]:443",
+		"[2001:67c:2b0:db32::a29f:c602]:443",
+		"[2001:67c:2960:6464::a29f:c602]:443",
+		"[2a00:1098:2c::5:a29f:c602]:443",
+		"[2a00:1098:2b::1:a29f:c602]:443",
+		"[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443",
+	} {
+		rep := call(handleWarpEndpoint, http.MethodPost,
+			fmt.Sprintf(`{"id":%q,"endpoint":%q}`, id, regionEP))
+		if rep["error"] != nil {
+			t.Fatalf("地区预设 endpoint 保存失败 %s: %v", regionEP, rep)
+		}
+		if !strings.Contains(rep["node"].(map[string]any)["link"].(string), "@"+regionEP+"?") {
+			t.Fatalf("地区预设保存后链接没跟上: %v", rep["node"])
+		}
+	}
 	// 改传输档位：默认 auto，改 h2 后导出跟着变，落盘保留
 	if node["transport"] != "auto" {
 		t.Fatalf("新身份传输应默认 auto: %v", node["transport"])

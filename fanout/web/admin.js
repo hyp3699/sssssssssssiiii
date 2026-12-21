@@ -4608,6 +4608,18 @@ function warpCardHTML(n){
 var warpMasquePresets = ['162.159.198.2:443', '162.159.198.2:8443',
   '162.159.198.2:4443', '162.159.198.2:8095', '[2606:4700:103::2]:443'];
 
+// 地区出口预设：各国第三方 NAT64 网关前缀 + 官方端点 162.159.198.2
+// 的嵌入尾巴 a29f:c602。流量先到该国网关再进 Cloudflare，出口大致
+// 落在该国；硬编码不拉订阅，网关失效就手动换回官方预设。
+var warpMasqueRegionPresets = [
+  ['美国', '[2602:fc59:b0:64::a29f:c602]:443'],
+  ['芬兰', '[2001:67c:2b0:db32::a29f:c602]:443'],
+  ['德国', '[2001:67c:2960:6464::a29f:c602]:443'],
+  ['英国', '[2a00:1098:2c::5:a29f:c602]:443'],
+  ['荷兰', '[2a00:1098:2b::1:a29f:c602]:443'],
+  ['大马', '[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443'],
+];
+
 function openWarpManage(id){
   const n = warpState.find(x => x.id === id);
   if(!n) return;
@@ -4654,7 +4666,12 @@ function renderWarpManage(){
       pw.hidden = false;
       pw.innerHTML = warpMasquePresets.map(ep =>
         '<button type="button" data-wendpoint="' + esc(ep) + '"'
-        + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(ep) + '</button>').join('');
+        + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(ep) + '</button>').join('')
+        + '<div class="wmregion"><div class="wmregtitle">地区出口（第三方 NAT64）</div>'
+        + '<div class="wpres">' + warpMasqueRegionPresets.map(([label, ep]) =>
+          '<button type="button" data-wendpoint="' + esc(ep) + '" title="' + esc(ep) + '"'
+          + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(label) + '</button>').join('')
+        + '</div><div class="wmreghint">第三方网关转发，流量不经你的服务器，但网关能看到你的真实 IP 与流量元数据；手机网络需支持 IPv6，出口国家大致对应、不保证。</div></div>';
     }else{
       pw.hidden = true;
       pw.innerHTML = '';

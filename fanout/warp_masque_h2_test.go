@@ -106,6 +106,46 @@ func TestWarpMasqueIPv6EndpointExports(t *testing.T) {
 	}
 }
 
+// 地区出口预设（第三方 NAT64 IPv6 endpoint，前端 warpMasqueRegionPresets
+// 同一份清单）：六个地址都能被 SplitHostPort 解析（保存校验同路），
+// 三种导出格式正确（masque:// 带方括号、Throne/JSON 裸 IPv6）。
+func TestWarpMasqueRegionPresetExports(t *testing.T) {
+	presets := []string{
+		"[2602:fc59:b0:64::a29f:c602]:443",            // 美国
+		"[2001:67c:2b0:db32::a29f:c602]:443",          // 芬兰
+		"[2001:67c:2960:6464::a29f:c602]:443",         // 德国
+		"[2a00:1098:2c::5:a29f:c602]:443",             // 英国
+		"[2a00:1098:2b::1:a29f:c602]:443",             // 荷兰
+		"[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443", // 大马
+	}
+	for _, ep := range presets {
+		host, port, err := net.SplitHostPort(ep)
+		if err != nil || port != "443" || net.ParseIP(host) == nil ||
+			!strings.Contains(host, ":") {
+			t.Fatalf("地区预设 endpoint 解析不对: %s (%v)", ep, err)
+		}
+		id := &warpIdentity{
+			Name: "WARP-MASQUE", Type: "masque", Transport: "auto",
+			PrivateKey: testMasquePriv(t), PeerPublicKey: testMasquePub(t),
+			IPv4: "172.16.0.2", Endpoint: ep,
+		}
+		if !strings.Contains(id.link(), "@"+ep+"?transport=h3&") {
+			t.Fatalf("masque 链接地区 endpoint 不对: %s", id.link())
+		}
+		td := throneDoc(t, id.throneMasqueLink())
+		if td["server"] != host || td["server_port"] != float64(443) {
+			t.Fatalf("throne 地区 server/port 不对: %v", td)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(id.masqueJSON()), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc["server"] != host || doc["server_port"] != float64(443) {
+			t.Fatalf("JSON 地区 server/port 不对: %v", doc)
+		}
+	}
+}
+
 // 探针候选：当前 endpoint 在前、含官方/备用端口、去重、坏格式剔除。
 func TestWarpMasqueProbeCandidates(t *testing.T) {
 	got := warpMasqueProbeCandidates("162.159.198.10:443",

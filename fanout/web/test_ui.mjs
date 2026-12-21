@@ -5075,6 +5075,21 @@ async function run(name, want, fn){
     el('#wmTransportWrap').innerHTML.includes('H2'), 'MASQUE 管理弹窗有传输三档且当前档高亮');
   assert(el('#wmPresets').hidden === false && el('#wmPresets').innerHTML.includes('162.159.198.2:8443') &&
     el('#wmPresets').innerHTML.includes('data-wendpoint="162.159.198.2:443"'), 'MASQUE 管理弹窗保留端点预设');
+  const wmPresetsHTML = el('#wmPresets').innerHTML;
+  assert(wmPresetsHTML.includes('地区出口（第三方 NAT64）'), 'MASQUE 预设区有地区出口分组');
+  for(const [label, ep] of [['美国', '[2602:fc59:b0:64::a29f:c602]:443'],
+      ['芬兰', '[2001:67c:2b0:db32::a29f:c602]:443'],
+      ['德国', '[2001:67c:2960:6464::a29f:c602]:443'],
+      ['英国', '[2a00:1098:2c::5:a29f:c602]:443'],
+      ['荷兰', '[2a00:1098:2b::1:a29f:c602]:443'],
+      ['大马', '[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443']])
+    assert(wmPresetsHTML.includes('data-wendpoint="' + ep + '"') && wmPresetsHTML.includes('>' + label + '<'),
+      '地区预设按钮：' + label + ' ' + ep);
+  assert(wmPresetsHTML.includes('第三方网关转发') && wmPresetsHTML.includes('不经你的服务器') &&
+    wmPresetsHTML.includes('真实 IP') && wmPresetsHTML.includes('IPv6') &&
+    wmPresetsHTML.includes('出口国家大致对应、不保证'), '地区预设带第三方网关风险提示');
+  assert(warpCss.includes('#warpmanage .wmregion{flex:1 1 100%') &&
+    warpCss.includes('#warpmanage .wmreghint{'), '地区预设分组整行排布与提示样式（窄屏不溢出）');
   assert(el('#wmProbe').hidden === true && el('#wmProbeList').innerHTML === '', '管理弹窗初始不展开测速区');
   for(const act of ['throne', 'json', 'link']) await clickWm(act);
   ctx.copy = realCopy;
@@ -5163,6 +5178,17 @@ async function run(name, want, fn){
     sent['api/warp/endpoint'].endpoint === '162.159.198.2:8443' && el('#toast').textContent === 'endpoint 已换',
     'MASQUE 点选预设/测速 endpoint 同样直接切换');
   await clickWm('probeclose');
+  // 点选地区预设（美国 NAT64）：同样直接应用，输入框同步、按钮高亮
+  const usEP = '[2602:fc59:b0:64::a29f:c602]:443';
+  responses['api/warp/endpoint'] = {ok: true, nodes: mkNodes({}, {endpoint: usEP})};
+  delete sent['api/warp/endpoint'];
+  await clickWendpoint(usEP);
+  assert(sent['api/warp/endpoint'] && sent['api/warp/endpoint'].id === 'w2' &&
+    sent['api/warp/endpoint'].endpoint === usEP && el('#toast').textContent === 'endpoint 已换',
+    '点选地区预设直接调用 /api/warp/endpoint 切换');
+  assert(el('#wmEndpoint').value === usEP &&
+    el('#wmPresets').innerHTML.includes('data-wendpoint="' + usEP + '" title="' + usEP + '" class="on">美国<'),
+    '地区预设点选后输入框同步且美国按钮高亮');
 
   // 删除 / 重新生成：直接执行不弹确认窗，toast 逻辑不变，成功/作废后关闭弹窗并刷新列表
   let confirmCalls = 0;
