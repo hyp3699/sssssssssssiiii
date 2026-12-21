@@ -1330,10 +1330,14 @@ const indexTemplate = `<!DOCTYPE html>
       </div>
       <div id="warpZTSvcWrap" hidden>
         <label class="field"><span>客户端 ID（以 .access 结尾）</span><input id="warpZTClientID" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx.access"></label>
-        <label class="field"><span>客户端密钥</span><input id="warpZTClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="只用一次，不保存"></label>
+        <label class="field"><span>客户端密钥</span><input id="warpZTClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="加密保存在面板，留空沿用"></label>
+      </div>
+      <div id="warpZTSavedBox" class="ztsaved" hidden>
+        <div class="hint" id="warpZTSavedInfo"></div>
+        <button type="button" class="danger" id="warpZTDeleteSaved" hidden>删除已保存信息</button>
       </div>
       <label class="field"><span>名称（留空自动 WARP-ZT…）</span><input id="warpZTName" type="text" autocomplete="off" spellcheck="false" placeholder="WARP-ZT"></label>
-      <div class="hint" id="warpZTRisk">风险提示：令牌是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，令牌本身不保存、不进日志。</div>
+      <div class="hint" id="warpZTRisk">风险提示：令牌是登录凭证，只用自己的团队；令牌本身不保存、不进日志。注册信息默认保存在面板服务端（客户端密钥用面板密钥加密落盘），可随时删除。</div>
     </div>
     <div class="foot">
       <span class="spacer"></span>

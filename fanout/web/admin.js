@@ -4701,6 +4701,23 @@ async function loadWarpEndpoints(manual){
 
 var warpZTReplaceId = '';
 var warpZTMode = 'paste';
+var warpZTSaved = {saved: false};
+const WARP_ZT_SECRET_PH = '加密保存在面板，留空沿用';
+
+// 把已保存的 ZeroTrust 注册信息同步到弹窗：密钥只显示掩码占位符与状态，
+// 永远不回填明文；有保存记录时显示「删除已保存信息」按钮。
+function applyWarpZTSaved(){
+  const sv = warpZTSaved || {};
+  const has = !!(sv.saved && sv.has_secret);
+  if($('#warpZTClientSecret')) $('#warpZTClientSecret').placeholder = has
+    ? '已保存（' + (sv.secret_hint || '****') + '），留空沿用' : WARP_ZT_SECRET_PH;
+  if($('#warpZTSavedBox')) $('#warpZTSavedBox').hidden = !sv.saved;
+  if($('#warpZTSavedInfo')) $('#warpZTSavedInfo').textContent = sv.saved
+    ? '已保存：团队 ' + (sv.team || '—') + (sv.client_id ? ' · 客户端 ID ' + sv.client_id : '')
+      + (has ? ' · 密钥 ' + (sv.secret_hint || '已保存') : '')
+    : '';
+  if($('#warpZTDeleteSaved')) $('#warpZTDeleteSaved').hidden = !sv.saved;
+}
 function setWarpZTMode(mode){
   warpZTMode = mode === 'service' ? 'service' : 'paste';
   const svc = warpZTMode === 'service';
@@ -4718,18 +4735,33 @@ function setWarpZTMode(mode){
       + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。令牌 60 秒过期，动作要快。手机上拿不到源码就用「服务令牌」方式。<br>'
       + '3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。');
   if($('#warpZTRisk')) $('#warpZTRisk').textContent = svc
-    ? '风险提示：客户端密钥是团队凭证，只用自己的团队；面板服务器只用它换一次注册令牌，客户端密钥不保存、不进日志。'
-    : '风险提示：令牌是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，令牌本身不保存、不进日志。';
+    ? '风险提示：客户端密钥是团队凭证，只用自己的团队；注册成功后默认加密保存在面板服务端、不进日志，可随时点「删除已保存信息」删除。'
+    : '风险提示：令牌是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，令牌本身不保存、不进日志；注册信息默认保存在面板服务端（客户端密钥加密落盘），可随时删除。';
 }
-function openWarpZT(replaceNode){
+async function openWarpZT(replaceNode){
   warpZTReplaceId = replaceNode ? replaceNode.id : '';
   if($('#warpZTTeam')) $('#warpZTTeam').value = replaceNode ? (replaceNode.team || '') : '';
   if($('#warpZTToken')) $('#warpZTToken').value = '';
   if($('#warpZTClientID')) $('#warpZTClientID').value = '';
   if($('#warpZTClientSecret')) $('#warpZTClientSecret').value = '';
   if($('#warpZTName')) $('#warpZTName').value = '';
+  warpZTSaved = {saved: false};
+  applyWarpZTSaved();
   setWarpZTMode(replaceNode && replaceNode.zt_auth === 'service-token' ? 'service' : 'paste');
   openModal('warpztbox');
+  let sv = null;
+  try{
+    const d = await api('/api/warp/zerotrust/saved');
+    if(d && d.saved) sv = d;
+  }catch(e){}
+  warpZTSaved = sv || {saved: false};
+  if(sv){
+    if((!replaceNode || !replaceNode.team) && $('#warpZTTeam'))
+      $('#warpZTTeam').value = sv.team || '';
+    if($('#warpZTClientID')) $('#warpZTClientID').value = sv.client_id || '';
+    if(!replaceNode) setWarpZTMode(sv.mode === 'service' ? 'service' : 'paste');
+  }
+  applyWarpZTSaved();
 }
 
 function openWarpManage(id){
@@ -4912,7 +4944,7 @@ document.addEventListener('click', async e => {
     return;
   }
   if(act === 'regen'){
-    if(n.zerotrust){ openWarpZT(n); return; }
+    if(n.zerotrust){ await openWarpZT(n); return; }
     // 直接执行、不弹窗；旧身份先注销，失败也继续。
     const d = await withBusy(btn, () => postJSON('/api/warp/regen', {id}));
     if(d.error) return toast(d.error, true);
@@ -5103,6 +5135,22 @@ function initAdmin(){
     renderWarp(d.nodes || []);
   };
   if($('#warpZTNew')) $('#warpZTNew').onclick = () => openWarpZT(null);
+  if($('#warpZTDeleteSaved')) $('#warpZTDeleteSaved').onclick = async e => {
+    const btn = e && e.currentTarget;
+    let d;
+    try{
+      d = await withBusy(btn, () => api('/api/warp/zerotrust/saved', {method: 'DELETE'}));
+    }catch(err){
+      return toast('删除失败：' + String((err && err.message) || err), true);
+    }
+    if(d && d.error) return toast(d.error, true);
+    warpZTSaved = {saved: false};
+    if(!warpZTReplaceId && $('#warpZTTeam')) $('#warpZTTeam').value = '';
+    if($('#warpZTClientID')) $('#warpZTClientID').value = '';
+    if($('#warpZTClientSecret')) $('#warpZTClientSecret').value = '';
+    applyWarpZTSaved();
+    toast('已删除保存的 Zero Trust 信息');
+  };
   if($('#warpZTModePaste')) $('#warpZTModePaste').onclick = () => setWarpZTMode('paste');
   if($('#warpZTModeSvc')) $('#warpZTModeSvc').onclick = () => setWarpZTMode('service');
   if($('#warpZTLogin')) $('#warpZTLogin').onclick = () => {
@@ -5119,7 +5167,9 @@ function initAdmin(){
       body.client_secret = $('#warpZTClientSecret').value;
       if(!body.client_id.endsWith('.access'))
         return toast('客户端 ID 格式不对：应以 .access 结尾', true);
-      if(!body.client_secret) return toast('先填客户端密钥', true);
+      const hasSavedSecret = !!(warpZTSaved && warpZTSaved.saved && warpZTSaved.has_secret);
+      if(!body.client_secret && !hasSavedSecret) return toast('先填客户端密钥', true);
+      if(!body.client_secret) body.use_saved_secret = true;
     }else{
       body.token = $('#warpZTToken').value;
       if(!body.token.trim()) return toast('先粘贴登录成功页源码或令牌', true);

@@ -499,6 +499,11 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpztbox .wseg{margin-bottom:8px}
 #warpztbox .wmactions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
 #warpztbox .wmactions button{flex:1 1 auto;min-width:0;min-height:36px;justify-content:center}
+#warpztbox .ztsaved{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+#warpztbox .ztsaved[hidden]{display:none}
+#warpztbox .ztsaved .hint{flex:1;min-width:0;margin:0;line-height:1.5;overflow-wrap:anywhere}
+#warpztbox .ztsaved button{flex:none;min-height:30px;padding:3px 10px;font-size:12px;border-radius:7px;white-space:nowrap}
+#warpztbox .ztsaved button.danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
 #warpmanage .wpres{display:flex;gap:6px;flex-wrap:wrap}
 #warpmanage .wmpres{margin-top:8px}
 #warpmanage .wpres button{font-size:11px;padding:4px 9px;min-height:28px}

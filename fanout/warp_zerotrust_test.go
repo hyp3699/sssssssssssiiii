@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -342,7 +343,245 @@ func TestWarpZeroTrustServiceTokenHandler(t *testing.T) {
 		strings.NewReader(`{"team":"my-team","client_id":"abc","client_secret":"x"}`))
 	rec2 := httptest.NewRecorder()
 	handleWarpZeroTrust(rec2, req2)
-	if !strings.Contains(rec2.Body.String(), "Client ID 格式不对") {
+	if !strings.Contains(rec2.Body.String(), "客户端 ID 格式不对") {
 		t.Fatalf("坏 Client ID 应拒绝: %s", rec2.Body.String())
+	}
+}
+
+// newWarpZTMock 起假的 Access 与注册接口，记录面板带去的服务令牌请求头。
+type warpZTMock struct {
+	mu        sync.Mutex
+	gotID     string
+	gotSecret string
+}
+
+func (m *warpZTMock) tokenHeaders() (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gotID, m.gotSecret
+}
+
+func newWarpZTMock(t *testing.T, wantID, wantSecret string) *warpZTMock {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	m := &warpZTMock{}
+	access := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("CF-Access-Client-Id")
+		sec := r.Header.Get("CF-Access-Client-Secret")
+		m.mu.Lock()
+		m.gotID, m.gotSecret = id, sec
+		m.mu.Unlock()
+		if id != wantID || sec != wantSecret {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r,
+			"com.cloudflare.warp://my-team.cloudflareaccess.com/auth?token="+testZTJWT,
+			http.StatusFound)
+	}))
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"result":{"id":"dev-zt-saved","token":"device-token-saved","account":{"id":"a"},
+			"config":{"interface":{"addresses":{"v4":"172.16.0.10","v6":"2606:4700:110::10"}},
+			"peers":[{"public_key":%q,"endpoint":{"v4":"162.159.197.1:0","ports":[443]}}]}}}`, peerPEM)
+	}))
+	oldBase, oldReg := warpZTAccessBase, warpZTRegURL
+	warpZTAccessBase, warpZTRegURL = access.URL, reg.URL+"/v0/reg"
+	t.Cleanup(func() {
+		access.Close()
+		reg.Close()
+		warpZTAccessBase, warpZTRegURL = oldBase, oldReg
+	})
+	return m
+}
+
+func doZTHandler(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, path, nil)
+	} else {
+		r = httptest.NewRequest(method, path, strings.NewReader(body))
+	}
+	rec := httptest.NewRecorder()
+	if path == "/api/warp/zerotrust" {
+		handleWarpZeroTrust(rec, r)
+	} else {
+		handleWarpZTSaved(rec, r)
+	}
+	return rec
+}
+
+// 注册成功后默认加密保存到 0600 文件：client_secret 不明文落盘，GET 只回掩码。
+func TestWarpZTSavedEncryptedAtRest(t *testing.T) {
+	dir := t.TempDir()
+	oldLayout := layoutOverride
+	layoutOverride = &panelLayout{WarpFile: filepath.Join(dir, "warp-nodes.json")}
+	t.Cleanup(func() { layoutOverride = oldLayout })
+	const secret = "cfast_1234abcd"
+	newWarpZTMock(t, "abc123.access", secret)
+
+	rec := doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"my-team","client_id":"abc123.access","client_secret":"cfast_1234abcd"}`)
+	if strings.Contains(rec.Body.String(), secret) || strings.Contains(rec.Body.String(), testZTJWT) {
+		t.Fatalf("响应里不能有 Secret/JWT: %s", rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["error"] != nil {
+		t.Fatalf("服务令牌注册失败: %v %s", err, rec.Body.String())
+	}
+	savedPath := filepath.Join(dir, "warp-zt-saved.json")
+	st, err := os.Stat(savedPath)
+	if err != nil {
+		t.Fatalf("注册成功后应自动保存: %v", err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Fatalf("保存文件权限应为 0600，实际 %o", st.Mode().Perm())
+	}
+	blob, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blob), secret) {
+		t.Fatal("client_secret 不能明文落盘")
+	}
+	var sv warpZTSaved
+	if err := json.Unmarshal(blob, &sv); err != nil {
+		t.Fatal(err)
+	}
+	if sv.Team != "my-team" || sv.Mode != "service" || sv.ClientID != "abc123.access" || sv.SecretEnc == "" {
+		t.Fatalf("保存内容不对: %+v", sv)
+	}
+	if plain, err := warpZTOpenSecret(sv.SecretEnc); err != nil || plain != secret {
+		t.Fatalf("密文解密应还原原密钥: %q %v", plain, err)
+	}
+	keySt, err := os.Stat(filepath.Join(dir, "sshhosts.key"))
+	if err != nil || keySt.Mode().Perm() != 0600 {
+		t.Fatalf("主密钥文件应为 0600: %v", err)
+	}
+
+	rec2 := doZTHandler(t, http.MethodGet, "/api/warp/zerotrust/saved", "")
+	if strings.Contains(rec2.Body.String(), secret) {
+		t.Fatal("GET 接口不能回传 client_secret 明文")
+	}
+	var view map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view["saved"] != true || view["team"] != "my-team" || view["mode"] != "service" ||
+		view["client_id"] != "abc123.access" || view["has_secret"] != true ||
+		view["secret_hint"] != "****abcd" {
+		t.Fatalf("GET saved 返回不对: %v", view)
+	}
+}
+
+// 密钥留空沿用已存密文、粘贴模式保留服务令牌信息、删除接口彻底清除。
+func TestWarpZeroTrustReuseSavedAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	oldLayout := layoutOverride
+	layoutOverride = &panelLayout{WarpFile: filepath.Join(dir, "warp-nodes.json")}
+	t.Cleanup(func() { layoutOverride = oldLayout })
+	const secret = "cfast_1234abcd"
+	m := newWarpZTMock(t, "abc123.access", secret)
+
+	// 尚未保存过密钥：留空应报「客户端密钥没填或格式不对」
+	rec := doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"my-team","client_id":"abc123.access","client_secret":""}`)
+	if !strings.Contains(rec.Body.String(), "客户端密钥没填或格式不对") {
+		t.Fatalf("无保存密钥且留空应报错: %s", rec.Body.String())
+	}
+
+	// 第一次带明文密钥注册 → 默认保存
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"my-team","client_id":"abc123.access","client_secret":"cfast_1234abcd"}`)
+	var first map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil || first["error"] != nil {
+		t.Fatalf("首次注册失败: %v %s", err, rec.Body.String())
+	}
+	savedPath := filepath.Join(dir, "warp-zt-saved.json")
+	blob1, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sv1 warpZTSaved
+	if err := json.Unmarshal(blob1, &sv1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第二次密钥留空 + use_saved_secret：解密已存密文换令牌，密文保持不变
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"my-team","client_id":"abc123.access","client_secret":"","use_saved_secret":true}`)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out["error"] != nil || out["ok"] != true {
+		t.Fatalf("留空沿用已存密文注册失败: %s", rec.Body.String())
+	}
+	if id, sec := m.tokenHeaders(); id != "abc123.access" || sec != secret {
+		t.Fatalf("沿用已存密钥时请求头不对: %q %q", id, sec)
+	}
+	blob2, _ := os.ReadFile(savedPath)
+	var sv2 warpZTSaved
+	if err := json.Unmarshal(blob2, &sv2); err != nil {
+		t.Fatal(err)
+	}
+	if sv2.SecretEnc != sv1.SecretEnc {
+		t.Fatal("沿用旧密钥时应保留原密文")
+	}
+
+	// team 不匹配时不能沿用旧密钥
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"other-team","client_id":"abc123.access","client_secret":""}`)
+	if !strings.Contains(rec.Body.String(), "客户端密钥没填或格式不对") {
+		t.Fatalf("团队不匹配时应要求重填密钥: %s", rec.Body.String())
+	}
+
+	// 文案改为「客户端 ID / 客户端密钥」
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"my-team","client_id":"abc","client_secret":"x"}`)
+	if !strings.Contains(rec.Body.String(), "客户端 ID 格式不对") {
+		t.Fatalf("坏客户端 ID 文案不对: %s", rec.Body.String())
+	}
+
+	// 粘贴模式只更新 team/mode，保留之前存的服务令牌信息
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust",
+		`{"team":"paste-team","token":"token=`+testZTJWT+`"}`)
+	var pasteOut map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &pasteOut)
+	if pasteOut["error"] != nil {
+		t.Fatalf("粘贴令牌注册失败: %s", rec.Body.String())
+	}
+	blob3, _ := os.ReadFile(savedPath)
+	var sv3 warpZTSaved
+	if err := json.Unmarshal(blob3, &sv3); err != nil {
+		t.Fatal(err)
+	}
+	if sv3.Team != "paste-team" || sv3.Mode != "paste" ||
+		sv3.ClientID != "abc123.access" || sv3.SecretEnc != sv1.SecretEnc {
+		t.Fatalf("粘贴模式保存不对（应保留 client_id/secret_enc）: %+v", sv3)
+	}
+
+	// DELETE 彻底删除
+	rec = doZTHandler(t, http.MethodDelete, "/api/warp/zerotrust/saved", "")
+	if !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("删除接口失败: %s", rec.Body.String())
+	}
+	if _, err := os.Stat(savedPath); !os.IsNotExist(err) {
+		t.Fatalf("删除后保存文件应不存在: %v", err)
+	}
+	rec = doZTHandler(t, http.MethodGet, "/api/warp/zerotrust/saved", "")
+	if !strings.Contains(rec.Body.String(), `"saved":false`) {
+		t.Fatalf("删除后 GET 应返回 saved:false: %s", rec.Body.String())
+	}
+	// POST /saved/delete 同样支持（幂等）
+	rec = doZTHandler(t, http.MethodPost, "/api/warp/zerotrust/saved/delete", "")
+	if !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("POST 删除接口失败: %s", rec.Body.String())
 	}
 }

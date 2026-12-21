@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,8 +15,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,8 +33,10 @@ import (
 // PeronGH/wgcf-teams-go 的 -m 模式（单步 POST
 // api.devices.cloudflare.com/v0/reg，Cf-Access-Jwt-Assertion 头，
 // P-256 密钥 key_type secp256r1 / tunnel_type masque）与
-// Diniboy1123/usque 的 register --jwt。JWT 与服务令牌 Secret 都只用
-// 一次，绝不落盘、不进日志、不回显；device token 按现有规则存 0600。
+// Diniboy1123/usque 的 register --jwt。JWT 只用一次，绝不落盘、不进日志、
+// 不回显；注册成功后默认把本次输入（team、mode、client_id 与服务令牌
+// Secret 的 AES-256-GCM 密文）存到 warp-zt-saved.json（0600），前端只
+// 拿掩码，可随时删除；device token 按现有规则存 0600。
 
 var (
 	// 注册接口完整 URL，单测里指向 httptest。
@@ -225,12 +232,13 @@ func warpZTRegister(ctx context.Context, team, jwt string) (*warpIdentity, error
 }
 
 type warpZTReq struct {
-	Team      string `json:"team"`
-	Token     string `json:"token"`                   // 粘贴内容（HTML/链接/JWT），只用一次不落盘
-	ClientID  string `json:"client_id,omitempty"`     // 服务令牌 Client ID（与 Secret 二选一于 Token）
-	Secret    string `json:"client_secret,omitempty"` // 服务令牌 Secret，只用一次不落盘
-	Name      string `json:"name,omitempty"`
-	ReplaceID string `json:"replace_id,omitempty"` // 重新生成时替换的旧身份 id
+	Team           string `json:"team"`
+	Token          string `json:"token"`                      // 粘贴内容（HTML/链接/JWT），只用一次不落盘
+	ClientID       string `json:"client_id,omitempty"`        // 服务令牌 Client ID（与 Secret 二选一于 Token）
+	Secret         string `json:"client_secret,omitempty"`    // 服务令牌 Secret，默认加密保存，绝不明文落盘/回传
+	UseSavedSecret bool   `json:"use_saved_secret,omitempty"` // Secret 留空时沿用服务端已保存的密钥
+	Name           string `json:"name,omitempty"`
+	ReplaceID      string `json:"replace_id,omitempty"` // 重新生成时替换的旧身份 id
 }
 
 // handleWarpZeroTrust 注册 ZeroTrust MASQUE 身份；replace_id 非空时
@@ -249,18 +257,47 @@ func handleWarpZeroTrust(w http.ResponseWriter, r *http.Request) {
 		c.fail(http.StatusOK, "团队名格式不对：小写字母、数字和连字符（如 my-team）")
 		return
 	}
-	svcMode := strings.TrimSpace(req.ClientID) != "" || req.Secret != ""
+	clientID := strings.TrimSpace(req.ClientID)
+	svcMode := clientID != "" || req.Secret != "" || req.UseSavedSecret
 	authMode := "paste"
+	var secret string
+	var newSecretEnc, reusedSecretEnc string
 	if svcMode {
 		authMode = "service-token"
-		if !validWarpZTClientID(strings.TrimSpace(req.ClientID)) {
-			c.fail(http.StatusOK, "Client ID 格式不对：应以 .access 结尾")
+		if clientID == "" && req.UseSavedSecret {
+			if sv := loadWarpZTSaved(); sv != nil {
+				clientID = sv.ClientID
+			}
+		}
+		if !validWarpZTClientID(clientID) {
+			c.fail(http.StatusOK, "客户端 ID 格式不对：应以 .access 结尾")
 			return
 		}
-		if req.Secret == "" || len(req.Secret) > 512 ||
-			strings.ContainsAny(req.Secret, " \t\r\n") {
-			c.fail(http.StatusOK, "Client Secret 没填或格式不对")
+		secret = req.Secret
+		if secret == "" {
+			// Secret 留空：沿用服务端已保存的密钥（team 与 client_id 必须对得上）。
+			if sv := loadWarpZTSaved(); sv != nil && sv.SecretEnc != "" &&
+				sv.ClientID == clientID && (sv.Team == "" || sv.Team == team) {
+				if plain, err := warpZTOpenSecret(sv.SecretEnc); err == nil {
+					secret = plain
+					reusedSecretEnc = sv.SecretEnc
+				}
+			}
+			if secret == "" {
+				c.fail(http.StatusOK, "客户端密钥没填或格式不对")
+				return
+			}
+		} else if len(secret) > 512 || strings.ContainsAny(secret, " \t\r\n") {
+			c.fail(http.StatusOK, "客户端密钥没填或格式不对")
 			return
+		}
+		if reusedSecretEnc == "" {
+			enc, err := warpZTSealSecret(secret)
+			if err != nil {
+				c.fail(http.StatusOK, "加密保存客户端密钥失败：%v", err)
+				return
+			}
+			newSecretEnc = enc
 		}
 	}
 	// 替换模式先确认旧身份存在且是 ZeroTrust，免得 token 白白过期。
@@ -285,9 +322,9 @@ func handleWarpZeroTrust(w http.ResponseWriter, r *http.Request) {
 	var jwt string
 	var err error
 	if svcMode {
-		jwt, err = warpZTFetchJWT(r.Context(), team,
-			strings.TrimSpace(req.ClientID), req.Secret)
-		req.Secret = "" // 用完即弃，不落盘不进日志
+		jwt, err = warpZTFetchJWT(r.Context(), team, clientID, secret)
+		secret = ""     // 用完即弃，不落盘不进日志（需要保存的是密文）
+		req.Secret = "" // 同上
 	} else {
 		jwt, err = extractWarpZTToken(req.Token)
 	}
@@ -355,11 +392,281 @@ func handleWarpZeroTrust(w http.ResponseWriter, r *http.Request) {
 		c.fail(http.StatusOK, "保存失败：%v", err)
 		return
 	}
+	// 默认自动保存本次注册输入：服务令牌模式保存加密后的密钥；粘贴令牌
+	// 模式只更新 team/mode，保留此前存过的 client_id/secret_enc 免得切模式误丢。
+	var savedErr error
+	if svcMode {
+		sv := &warpZTSaved{Team: team, Mode: "service", ClientID: clientID, SecretEnc: newSecretEnc}
+		if reusedSecretEnc != "" {
+			sv.SecretEnc = reusedSecretEnc
+		}
+		savedErr = saveWarpZTSaved(sv)
+	} else {
+		sv := &warpZTSaved{Team: team, Mode: "paste"}
+		if prev := loadWarpZTSaved(); prev != nil {
+			sv.ClientID = prev.ClientID
+			sv.SecretEnc = prev.SecretEnc
+		}
+		savedErr = saveWarpZTSaved(sv)
+	}
 	recordOp("ZeroTrust 注册", fresh.Name+"（"+team+"）", nil)
 	resp := map[string]any{"ok": true, "revoked": revoked,
-		"node": fresh.public(), "nodes": warpList()}
+		"node": fresh.public(), "nodes": warpList(), "zt_saved": savedErr == nil}
 	if revokeErr != "" {
 		resp["revoke_error"] = revokeErr
 	}
+	if savedErr != nil {
+		resp["saved_error"] = savedErr.Error()
+	}
 	c.ok(resp)
+}
+
+// ---- ZeroTrust 注册信息默认保存（加密落盘，可删除） ----
+//
+// 注册成功后默认把本次输入保存到 warp-nodes.json 同目录的
+// warp-zt-saved.json（0600）：team、mode、client_id 明文，client_secret
+// 用面板现有的 AES-256-GCM 主密钥加密成 secret_enc 落盘（与 SSH 保存
+// 共用 <workdir>/sshhosts.key），绝不明文落盘、绝不回传前端，只给
+// ****xxxx 掩码。删除接口把整个文件删掉。
+
+const warpZTSavedFile = "warp-zt-saved.json"
+
+var (
+	warpZTSavedMu sync.Mutex
+	warpZTKeyMu   sync.Mutex
+	warpZTSealAAD = []byte("fanout-warp-zt-v1")
+)
+
+type warpZTSaved struct {
+	Team      string `json:"team"`
+	Mode      string `json:"mode"`                 // service（服务令牌） / paste（粘贴令牌）
+	ClientID  string `json:"client_id,omitempty"`  // 服务令牌 Client ID
+	SecretEnc string `json:"secret_enc,omitempty"` // AES-256-GCM 密文（base64）
+}
+
+type warpZTSavedView struct {
+	Saved      bool   `json:"saved"`
+	Team       string `json:"team"`
+	Mode       string `json:"mode"`
+	ClientID   string `json:"client_id"`
+	HasSecret  bool   `json:"has_secret"`
+	SecretHint string `json:"secret_hint"`
+}
+
+func warpZTSavedPath() string {
+	wf := warpFilePath()
+	if wf == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(wf), warpZTSavedFile)
+}
+
+// warpZTKeyPath 复用面板现有的 AES-256-GCM 主密钥（SSH 保存用的
+// <workdir>/sshhosts.key）；单测 layout 没配 FanoutDir 时放 WARP 存储目录。
+func warpZTKeyPath() string {
+	lp := panelPaths()
+	if lp.FanoutDir != "" {
+		return filepath.Join(lp.FanoutDir, sshMasterKeyFile)
+	}
+	wf := warpFilePath()
+	if wf != "" {
+		return filepath.Join(filepath.Dir(wf), sshMasterKeyFile)
+	}
+	return ""
+}
+
+// warpZTMasterKey 读主密钥；没有就生成 32 字节随机密钥（0600）。
+func warpZTMasterKey() ([]byte, error) {
+	p := warpZTKeyPath()
+	if p == "" {
+		return nil, fmt.Errorf("找不到 ZeroTrust 保存密钥路径")
+	}
+	warpZTKeyMu.Lock()
+	defer warpZTKeyMu.Unlock()
+	if b, err := os.ReadFile(p); err == nil {
+		if len(b) != 32 {
+			return nil, fmt.Errorf("主密钥文件损坏（长度不对）")
+		}
+		return b, nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	k := make([]byte, 32)
+	if _, err := rand.Read(k); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(p, k, 0600); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// sealSecret 用 AES-256-GCM 加密一段明文，返回 base64(nonce||密文)。
+func sealSecret(key, aad []byte, plain string) (string, error) {
+	if len(key) != 32 {
+		return "", fmt.Errorf("主密钥长度不对")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	g, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, g.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(g.Seal(nonce, nonce, []byte(plain), aad)), nil
+}
+
+// openSecret 解密 sealSecret 的结果。
+func openSecret(key, aad []byte, enc string) (string, error) {
+	if len(key) != 32 {
+		return "", fmt.Errorf("主密钥长度不对")
+	}
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		return "", fmt.Errorf("密文损坏")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	g, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) < g.NonceSize() {
+		return "", fmt.Errorf("密文损坏")
+	}
+	out, err := g.Open(nil, raw[:g.NonceSize()], raw[g.NonceSize():], aad)
+	if err != nil {
+		return "", fmt.Errorf("解密失败（主密钥换了？）")
+	}
+	return string(out), nil
+}
+
+func warpZTSealSecret(plain string) (string, error) {
+	key, err := warpZTMasterKey()
+	if err != nil {
+		return "", err
+	}
+	return sealSecret(key, warpZTSealAAD, plain)
+}
+
+func warpZTOpenSecret(enc string) (string, error) {
+	key, err := warpZTMasterKey()
+	if err != nil {
+		return "", err
+	}
+	return openSecret(key, warpZTSealAAD, enc)
+}
+
+// loadWarpZTSavedLocked 读已保存的 ZeroTrust 注册信息；没有/损坏返回 nil。
+// 调用方须已持有 warpZTSavedMu。
+func loadWarpZTSavedLocked() *warpZTSaved {
+	p := warpZTSavedPath()
+	if p == "" {
+		return nil
+	}
+	blob, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var s warpZTSaved
+	if err := json.Unmarshal(blob, &s); err != nil {
+		return nil
+	}
+	if strings.TrimSpace(s.Team) == "" && s.Mode == "" && s.ClientID == "" && s.SecretEnc == "" {
+		return nil
+	}
+	return &s
+}
+
+func loadWarpZTSaved() *warpZTSaved {
+	warpZTSavedMu.Lock()
+	defer warpZTSavedMu.Unlock()
+	return loadWarpZTSavedLocked()
+}
+
+func saveWarpZTSaved(s *warpZTSaved) error {
+	p := warpZTSavedPath()
+	if p == "" {
+		return fmt.Errorf("找不到 ZeroTrust 保存路径")
+	}
+	blob, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	warpZTSavedMu.Lock()
+	defer warpZTSavedMu.Unlock()
+	return writeFileAtomic(p, append(blob, '\n'), 0600)
+}
+
+func deleteWarpZTSaved() error {
+	p := warpZTSavedPath()
+	if p == "" {
+		return fmt.Errorf("找不到 ZeroTrust 保存路径")
+	}
+	warpZTSavedMu.Lock()
+	defer warpZTSavedMu.Unlock()
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// maskSecretHint 只给末 4 位掩码（如 ****abcd），不泄漏前缀与长度。
+func maskSecretHint(secret string) string {
+	if len(secret) <= 4 {
+		return "****"
+	}
+	return "****" + secret[len(secret)-4:]
+}
+
+// handleWarpZTSaved 读取 / 删除已保存的 ZeroTrust 注册信息。
+// GET 返回 {saved, team, mode, client_id, has_secret, secret_hint}；
+// DELETE（或 POST /api/warp/zerotrust/saved/delete）彻底删除保存文件。
+// 鉴权与同源/CSRF 由 auth.Wrap 统一处理，绝不返回 client_secret 明文。
+func handleWarpZTSaved(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	switch r.Method {
+	case http.MethodGet:
+		sv := loadWarpZTSaved()
+		if sv == nil {
+			c.ok(warpZTSavedView{})
+			return
+		}
+		view := warpZTSavedView{Saved: true, Team: sv.Team, Mode: sv.Mode, ClientID: sv.ClientID}
+		if sv.SecretEnc != "" {
+			if plain, err := warpZTOpenSecret(sv.SecretEnc); err == nil && plain != "" {
+				view.HasSecret = true
+				view.SecretHint = maskSecretHint(plain)
+			}
+		}
+		c.ok(view)
+	case http.MethodDelete:
+		if err := deleteWarpZTSaved(); err != nil {
+			c.fail(http.StatusOK, "删除失败：%v", err)
+			return
+		}
+		c.ok(map[string]any{"ok": true})
+	case http.MethodPost:
+		// 只认 POST /api/warp/zerotrust/saved/delete；普通 POST /saved 返回 405。
+		if !strings.HasSuffix(r.URL.Path, "/delete") {
+			w.Header().Set("Allow", "GET, DELETE")
+			c.fail(http.StatusMethodNotAllowed, "只支持 GET 或 DELETE")
+			return
+		}
+		if err := deleteWarpZTSaved(); err != nil {
+			c.fail(http.StatusOK, "删除失败：%v", err)
+			return
+		}
+		c.ok(map[string]any{"ok": true})
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
+		c.fail(http.StatusMethodNotAllowed, "只支持 GET 或 DELETE")
+	}
 }

@@ -5278,7 +5278,9 @@ async function run(name, want, fn){
       '令牌是登录凭证，只用自己的团队', '令牌本身不保存',
       'id="warpZTModePaste"', 'id="warpZTModeSvc"', '服务令牌',
       '客户端 ID（以 .access 结尾）', '客户端密钥',
-      'id="warpZTClientID"', 'id="warpZTClientSecret"', 'type="password"'])
+      'id="warpZTClientID"', 'id="warpZTClientSecret"', 'type="password"',
+      'id="warpZTSavedBox"', 'id="warpZTSavedInfo"', 'id="warpZTDeleteSaved"',
+      '删除已保存信息', '加密保存在面板', '客户端密钥用面板密钥加密落盘'])
     assert(webGoWarp.includes(t), 'ZeroTrust 注册弹窗含：' + t);
   // 服务令牌方式切换：表单显隐、步骤文案、密钥说明（全中文）
   ctx.setWarpZTMode('service');
@@ -5289,12 +5291,84 @@ async function run(name, want, fn){
     el('#warpZTSteps').innerHTML.includes('操作选「服务身份验证」、规则类型选「包括」、选择器选「服务令牌」') &&
     el('#warpZTSteps').innerHTML.includes('选「允许」不行') &&
     el('#warpZTSteps').innerHTML.includes('无用户身份') &&
-    el('#warpZTRisk').textContent.includes('客户端密钥不保存'),
+    el('#warpZTRisk').textContent.includes('默认加密保存在面板服务端') &&
+    el('#warpZTRisk').textContent.includes('删除已保存信息') &&
+    el('#warpZTRisk').textContent.includes('不进日志'),
     'ZT 服务令牌方式切换与步骤文案');
   ctx.setWarpZTMode('paste');
   assert(el('#warpZTPasteWrap').hidden === false && el('#warpZTSvcWrap').hidden === true &&
-    el('#warpZTSteps').innerHTML.includes('60 秒过期'),
+    el('#warpZTSteps').innerHTML.includes('60 秒过期') &&
+    el('#warpZTRisk').textContent.includes('客户端密钥加密落盘'),
     'ZT 切回粘贴令牌方式');
+
+  // ZeroTrust 注册信息默认保存：打开弹窗回填团队名/客户端 ID、密钥只给掩码占位符
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'saved-team', mode: 'service',
+    client_id: 'saved.access', has_secret: true, secret_hint: '****9xyz'};
+  await ctx.openWarpZT(null);
+  assert(el('#warpztbox').classList.contains('open') &&
+    el('#warpZTTeam').value === 'saved-team' &&
+    el('#warpZTClientID').value === 'saved.access' &&
+    el('#warpZTClientSecret').value === '' &&
+    el('#warpZTClientSecret').placeholder === '已保存（****9xyz），留空沿用' &&
+    el('#warpZTSavedBox').hidden === false &&
+    el('#warpZTSavedInfo').textContent.includes('saved-team') &&
+    el('#warpZTSavedInfo').textContent.includes('saved.access') &&
+    el('#warpZTSavedInfo').textContent.includes('****9xyz') &&
+    el('#warpZTDeleteSaved').hidden === false &&
+    el('#warpZTSvcWrap').hidden === false,
+    '打开 ZT 弹窗回填已保存团队名/客户端 ID 与密钥掩码，显示删除按钮');
+  // 重新生成节点时 replaceNode.team 优先于已保存团队名
+  await ctx.openWarpZT({id: 'w3', team: 'node-team', zt_auth: 'service-token'});
+  assert(el('#warpZTTeam').value === 'node-team' &&
+    el('#warpZTClientID').value === 'saved.access' &&
+    el('#warpZTClientSecret').placeholder === '已保存（****9xyz），留空沿用',
+    '重新生成时 replaceNode 团队名优先，客户端 ID/密钥掩码仍回填');
+  // 服务令牌模式且服务端有已存密钥：密钥留空允许提交并带 use_saved_secret
+  const ztSent = {};
+  const realFetchZT = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ ztSent[url] = JSON.parse(opts.body); }catch(e){} }
+    return realFetchZT(url, opts);
+  };
+  responses['api/warp/zerotrust'] = {ok: true, nodes: [], zt_saved: true};
+  el('#warpZTClientSecret').value = '';
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册'}});
+  assert(ztSent['api/warp/zerotrust'] &&
+    ztSent['api/warp/zerotrust'].team === 'node-team' &&
+    ztSent['api/warp/zerotrust'].client_id === 'saved.access' &&
+    ztSent['api/warp/zerotrust'].client_secret === '' &&
+    ztSent['api/warp/zerotrust'].use_saved_secret === true,
+    'ZT 服务令牌密钥留空时允许提交并带 use_saved_secret');
+  assert(el('#toast').textContent === 'ZeroTrust 身份已重新生成',
+    'ZT 留空沿存密钥注册成功提示，实际「' + el('#toast').textContent + '」');
+  // 重新打开（非替换模式）后点「删除已保存信息」：DELETE 接口、清空表单、恢复占位符、隐藏状态
+  await ctx.openWarpZT(null);
+  assert(el('#warpZTTeam').value === 'saved-team' && el('#warpZTSavedBox').hidden === false,
+    '删除前重新打开显示已保存状态');
+  let ztDelMethod = '';
+  ctx.fetch = async (url, opts) => {
+    if(url === 'api/warp/zerotrust/saved' && opts && opts.method) ztDelMethod = opts.method;
+    return realFetchZT(url, opts);
+  };
+  responses['api/warp/zerotrust/saved'] = {ok: true};
+  await el('#warpZTDeleteSaved').onclick({currentTarget: el('#warpZTDeleteSaved')});
+  assert(ztDelMethod === 'DELETE', '点删除已保存信息调用 DELETE /api/warp/zerotrust/saved');
+  assert(el('#warpZTTeam').value === '' && el('#warpZTClientID').value === '' &&
+    el('#warpZTClientSecret').value === '' &&
+    el('#warpZTClientSecret').placeholder === '加密保存在面板，留空沿用' &&
+    el('#warpZTSavedBox').hidden === true && el('#warpZTDeleteSaved').hidden === true &&
+    el('#toast').textContent === '已删除保存的 Zero Trust 信息',
+    '删除已保存信息后清空团队名/客户端 ID/密钥、恢复占位符并隐藏在保存状态');
+  ctx.fetch = realFetchZT;
+  // 没有已保存记录时：占位符默认、状态区隐藏
+  responses['api/warp/zerotrust/saved'] = {saved: false, team: '', mode: '', client_id: '',
+    has_secret: false, secret_hint: ''};
+  await ctx.openWarpZT(null);
+  assert(el('#warpZTTeam').value === '' && el('#warpZTClientID').value === '' &&
+    el('#warpZTClientSecret').placeholder === '加密保存在面板，留空沿用' &&
+    el('#warpZTSavedBox').hidden === true && el('#warpZTDeleteSaved').hidden === true,
+    '没有已保存记录时 ZT 弹窗保持空白且不显示删除按钮');
+  delete responses['api/warp/zerotrust/saved'];
   ctx.renderWarp(mkNodes());
 
   // 删除 / 重新生成：直接执行不弹确认窗，toast 逻辑不变，成功/作废后关闭弹窗并刷新列表
