@@ -75,6 +75,7 @@ type warpIdentity struct {
 	Transport     string `json:"transport,omitempty"` // MASQUE 传输：auto（缺省）/ h3 / h2
 	ZeroTrust     bool   `json:"zerotrust,omitempty"` // ZeroTrust 团队身份（SNI/端点池与普通 WARP 不同）
 	Team          string `json:"team,omitempty"`      // ZeroTrust 团队名
+	ZTAuth        string `json:"zt_auth,omitempty"`   // ZeroTrust 注册方式：paste / service-token（只记方式，不存凭证）
 	Reserved      [3]int `json:"reserved"`
 	License       string `json:"license,omitempty"`
 	AccountType   string `json:"account_type,omitempty"` // free / unlimited（绑定 license 后）
@@ -300,6 +301,7 @@ type warpPublic struct {
 	Transport   string `json:"transport,omitempty"` // MASQUE 传输档位 auto/h3/h2
 	ZeroTrust   bool   `json:"zerotrust,omitempty"`
 	Team        string `json:"team,omitempty"`
+	ZTAuth      string `json:"zt_auth,omitempty"`
 	IPv4        string `json:"ipv4"`
 	IPv6        string `json:"ipv6,omitempty"`
 	AccountType string `json:"account_type,omitempty"`
@@ -314,7 +316,7 @@ func (w *warpIdentity) public() warpPublic {
 	p := warpPublic{
 		ID: w.ID, Name: w.Name, Type: w.Type, CreatedAt: w.CreatedAt, Endpoint: w.Endpoint,
 		IPv4: w.IPv4, IPv6: w.IPv6, AccountType: w.AccountType,
-		ZeroTrust: w.ZeroTrust, Team: w.Team,
+		ZeroTrust: w.ZeroTrust, Team: w.Team, ZTAuth: w.ZTAuth,
 		HasLicense: w.boundLicense() != "", Revocable: w.revocable(), Link: w.link(),
 	}
 	if p.Type == "" {

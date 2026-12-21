@@ -5274,8 +5274,23 @@ async function run(name, want, fn){
   // 注册弹窗元素与步骤文案（web.go 静态 HTML）
   for(const t of ['id="warpZTNew"', 'id="warpztbox"', 'id="warpZTTeam"', 'id="warpZTLogin"',
       'id="warpZTToken"', 'id="warpZTGo"', '查看源代码', '60 秒过期',
-      'token 是登录凭证，只用自己的团队', 'token 本身不保存'])
+      'token 是登录凭证，只用自己的团队', 'token 本身不保存',
+      'id="warpZTModePaste"', 'id="warpZTModeSvc"', '服务令牌',
+      'id="warpZTClientID"', 'id="warpZTClientSecret"', 'type="password"'])
     assert(webGoWarp.includes(t), 'ZeroTrust 注册弹窗含：' + t);
+  // 服务令牌方式切换：表单显隐、步骤文案、Secret 说明
+  ctx.setWarpZTMode('service');
+  assert(el('#warpZTSvcWrap').hidden === false && el('#warpZTPasteWrap').hidden === true &&
+    el('#warpZTModeSvc').classList.contains('on') &&
+    el('#warpZTSteps').innerHTML.includes('Service Auth') &&
+    el('#warpZTSteps').innerHTML.includes('Allow 不行') &&
+    el('#warpZTSteps').innerHTML.includes('non_identity') &&
+    el('#warpZTRisk').textContent.includes('Secret 不保存'),
+    'ZT 服务令牌方式切换与步骤文案');
+  ctx.setWarpZTMode('paste');
+  assert(el('#warpZTPasteWrap').hidden === false && el('#warpZTSvcWrap').hidden === true &&
+    el('#warpZTSteps').innerHTML.includes('60 秒过期'),
+    'ZT 切回粘贴 token 方式');
   ctx.renderWarp(mkNodes());
 
   // 删除 / 重新生成：直接执行不弹确认窗，toast 逻辑不变，成功/作废后关闭弹窗并刷新列表

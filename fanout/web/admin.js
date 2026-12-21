@@ -4700,16 +4700,35 @@ async function loadWarpEndpoints(manual){
 }
 
 var warpZTReplaceId = '';
+var warpZTMode = 'paste';
+function setWarpZTMode(mode){
+  warpZTMode = mode === 'service' ? 'service' : 'paste';
+  const svc = warpZTMode === 'service';
+  if($('#warpZTModePaste')) $('#warpZTModePaste').classList.toggle('on', !svc);
+  if($('#warpZTModeSvc')) $('#warpZTModeSvc').classList.toggle('on', svc);
+  if($('#warpZTPasteWrap')) $('#warpZTPasteWrap').hidden = svc;
+  if($('#warpZTSvcWrap')) $('#warpZTSvcWrap').hidden = !svc;
+  const pre = warpZTReplaceId
+    ? '重新生成 ZeroTrust 身份需要重新验证，不能静默生成；旧身份会先注销作废。<br>' : '';
+  if($('#warpZTSteps')) $('#warpZTSteps').innerHTML = pre + (svc
+    ? '1. Zero Trust 后台 Access controls &gt; Service credentials &gt; Service Tokens 建一个令牌（Secret 只显示一次）。<br>'
+      + '2. Team &amp; Resources &gt; Devices &gt; Management 的 Device enrollment permissions 里加策略：Action=Service Auth、Include 刚建的令牌（Allow 不行）。<br>'
+      + '3. 把团队名、Client ID、Client Secret 填下面点「注册」，不用登录抢 60 秒。设备身份是 non_identity，基于用户身份的 Gateway 策略/日志用不了，当出口节点没影响。'
+    : '1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>'
+      + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。手机上拿不到源码就用「服务令牌」方式。<br>'
+      + '3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。');
+  if($('#warpZTRisk')) $('#warpZTRisk').textContent = svc
+    ? '风险提示：Client Secret 是团队凭证，只用自己的团队；面板服务器只用它换一次注册 token，Secret 不保存、不进日志。'
+    : '风险提示：token 是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，token 本身不保存、不进日志。';
+}
 function openWarpZT(replaceNode){
   warpZTReplaceId = replaceNode ? replaceNode.id : '';
   if($('#warpZTTeam')) $('#warpZTTeam').value = replaceNode ? (replaceNode.team || '') : '';
   if($('#warpZTToken')) $('#warpZTToken').value = '';
+  if($('#warpZTClientID')) $('#warpZTClientID').value = '';
+  if($('#warpZTClientSecret')) $('#warpZTClientSecret').value = '';
   if($('#warpZTName')) $('#warpZTName').value = '';
-  if($('#warpZTSteps')) $('#warpZTSteps').innerHTML =
-    (replaceNode ? '重新生成 ZeroTrust 身份需要重新登录团队粘贴 token，不能静默生成；旧身份会先注销作废。<br>' : '')
-    + '1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>'
-    + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。<br>'
-    + '3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。';
+  setWarpZTMode(replaceNode && replaceNode.zt_auth === 'service-token' ? 'service' : 'paste');
   openModal('warpztbox');
 }
 
@@ -5084,6 +5103,8 @@ function initAdmin(){
     renderWarp(d.nodes || []);
   };
   if($('#warpZTNew')) $('#warpZTNew').onclick = () => openWarpZT(null);
+  if($('#warpZTModePaste')) $('#warpZTModePaste').onclick = () => setWarpZTMode('paste');
+  if($('#warpZTModeSvc')) $('#warpZTModeSvc').onclick = () => setWarpZTMode('service');
   if($('#warpZTLogin')) $('#warpZTLogin').onclick = () => {
     const team = $('#warpZTTeam').value.trim().toLowerCase();
     if(!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(team))
@@ -5092,10 +5113,19 @@ function initAdmin(){
   };
   if($('#warpZTGo')) $('#warpZTGo').onclick = async e => {
     const body = {team: $('#warpZTTeam').value.trim().toLowerCase(),
-      token: $('#warpZTToken').value, name: $('#warpZTName').value.trim(),
-      replace_id: warpZTReplaceId};
-    if(!body.token.trim()) return toast('先粘贴登录成功页源码或 token', true);
+      name: $('#warpZTName').value.trim(), replace_id: warpZTReplaceId};
+    if(warpZTMode === 'service'){
+      body.client_id = $('#warpZTClientID').value.trim();
+      body.client_secret = $('#warpZTClientSecret').value;
+      if(!body.client_id.endsWith('.access'))
+        return toast('Client ID 格式不对：应以 .access 结尾', true);
+      if(!body.client_secret) return toast('先填 Client Secret', true);
+    }else{
+      body.token = $('#warpZTToken').value;
+      if(!body.token.trim()) return toast('先粘贴登录成功页源码或 token', true);
+    }
     const d = await withBusy((e && e.currentTarget), () => postJSON('/api/warp/zerotrust', body));
+    if($('#warpZTClientSecret')) $('#warpZTClientSecret').value = '';
     if(d.error) return toast(d.error, true);
     $('#warpZTToken').value = '';
     closeModal('warpztbox');

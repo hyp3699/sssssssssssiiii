@@ -492,10 +492,13 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpmanage .wmep button{min-height:34px;justify-content:center;padding:5px 10px;font-size:12px;white-space:nowrap}
 #warpmanage .wmtrans{display:flex;align-items:center;gap:8px;margin-top:9px;min-width:0}
 #warpmanage .wmtrans>.dim{font-size:11px;flex:none}
-#warpmanage .wseg{display:flex;gap:0;flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:#0e1116}
-#warpmanage .wseg button{flex:1 1 0;min-width:0;min-height:30px;border:0;border-radius:0;background:transparent;font-size:12px;padding:3px 6px;justify-content:center;color:var(--dim)}
-#warpmanage .wseg button+button{border-left:1px solid var(--line)}
-#warpmanage .wseg button.on{color:var(--accent);background:rgba(74,158,218,.14);font-weight:600}
+#warpmanage .wseg,#warpztbox .wseg{display:flex;gap:0;flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:#0e1116}
+#warpmanage .wseg button,#warpztbox .wseg button{flex:1 1 0;min-width:0;min-height:30px;border:0;border-radius:0;background:transparent;font-size:12px;padding:3px 6px;justify-content:center;color:var(--dim)}
+#warpmanage .wseg button+button,#warpztbox .wseg button+button{border-left:1px solid var(--line)}
+#warpmanage .wseg button.on,#warpztbox .wseg button.on{color:var(--accent);background:rgba(74,158,218,.14);font-weight:600}
+#warpztbox .wseg{margin-bottom:8px}
+#warpztbox .wmactions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+#warpztbox .wmactions button{flex:1 1 auto;min-width:0;min-height:36px;justify-content:center}
 #warpmanage .wpres{display:flex;gap:6px;flex-wrap:wrap}
 #warpmanage .wmpres{margin-top:8px}
 #warpmanage .wpres button{font-size:11px;padding:4px 9px;min-height:28px}

@@ -1320,12 +1320,22 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body">
+      <div class="wseg" id="warpZTModeSeg">
+        <button type="button" id="warpZTModePaste" class="on">粘贴 token</button>
+        <button type="button" id="warpZTModeSvc">服务令牌</button>
+      </div>
       <div class="hint" id="warpZTSteps">1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。<br>3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。</div>
       <label class="field"><span>团队名（xxx.cloudflareaccess.com 的 xxx）</span><input id="warpZTTeam" type="text" autocomplete="off" spellcheck="false" placeholder="my-team"></label>
-      <div class="wmactions"><button type="button" id="warpZTLogin">打开登录页</button></div>
-      <label class="field"><span>粘贴成功页源码 / com.cloudflare.warp:// 链接 / token</span><textarea id="warpZTToken" rows="4" autocomplete="off" spellcheck="false" placeholder="粘贴到这里"></textarea></label>
+      <div id="warpZTPasteWrap">
+        <div class="wmactions"><button type="button" id="warpZTLogin">打开登录页</button></div>
+        <label class="field"><span>粘贴成功页源码 / com.cloudflare.warp:// 链接 / token</span><textarea id="warpZTToken" rows="4" autocomplete="off" spellcheck="false" placeholder="粘贴到这里"></textarea></label>
+      </div>
+      <div id="warpZTSvcWrap" hidden>
+        <label class="field"><span>Client ID（以 .access 结尾）</span><input id="warpZTClientID" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx.access"></label>
+        <label class="field"><span>Client Secret</span><input id="warpZTClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="只用一次，不保存"></label>
+      </div>
       <label class="field"><span>名称（留空自动 WARP-ZT…）</span><input id="warpZTName" type="text" autocomplete="off" spellcheck="false" placeholder="WARP-ZT"></label>
-      <div class="hint">风险提示：token 是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，token 本身不保存、不进日志。</div>
+      <div class="hint" id="warpZTRisk">风险提示：token 是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，token 本身不保存、不进日志。</div>
     </div>
     <div class="foot">
       <span class="spacer"></span>
