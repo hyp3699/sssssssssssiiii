@@ -542,6 +542,26 @@ func (r *RouteRule) needsResolve() bool {
 	return false
 }
 
+// strictIPFamilyForOutbound 判断规则的目标出站是不是「仅 IPv4 / 仅 IPv6」这类单栈出站。
+//
+// 这两个出站是 direct + domain_resolver(strategy)：客户端发来域名时能按单栈解析；
+// 但客户端没开 FakeDNS 时会先在本地把域名解成 IP，发给服务器的是裸 IP，单栈出站的
+// domain_resolver 就不起作用了，流量会走服务器另一栈 IP 直连出去（偷跑）。
+// 所以命中这两个出站的规则要在服务端加硬拦截：强制嗅探拿到域名、按单栈策略 resolve，
+// 再把对端协议栈的 CIDR 一律 reject。
+//
+//	仅IPv6 → strategy=ipv6_only，reject 0.0.0.0/0
+//	仅IPv4 → strategy=ipv4_only，reject ::/0
+func strictIPFamilyForOutbound(outbound string) (strategy, rejectCIDR string, ok bool) {
+	switch outbound {
+	case "仅IPv6":
+		return "ipv6_only", "0.0.0.0/0", true
+	case "仅IPv4":
+		return "ipv4_only", "::/0", true
+	}
+	return "", "", false
+}
+
 // ---- 生成 sing-box 路由 ----
 
 // buildOptions 是生成路由时依赖的环境信息。
@@ -587,6 +607,10 @@ func buildRouteRules(rules []*RouteRule, live map[string]string, existing map[st
 		sets        []resolvedRuleSet
 		// local 是引用的已有规则集；localIP 是其中需要解析后再匹配一遍的
 		local, localIP []string
+		// strict 表示目标是「仅IPv4 / 仅IPv6」单栈出站，需要服务端强制单栈拦截
+		strict bool
+		// strategy / rejectCIDR 是单栈拦截用的解析策略与要拦掉的对端协议栈 CIDR
+		strategy, rejectCIDR string
 	}
 	foreignOut := opts.Foreign.outboundTags()
 	var active []activeRule
@@ -631,6 +655,7 @@ func buildRouteRules(rules []*RouteRule, live map[string]string, existing map[st
 			}
 			outbound = o
 		}
+		strategy, rejectCIDR, strict := strictIPFamilyForOutbound(outbound)
 		var tags []string
 		for _, t := range ruleUsers(r, opts.InboundUsers) {
 			if existing[t] {
@@ -647,7 +672,8 @@ func buildRouteRules(rules []*RouteRule, live map[string]string, existing map[st
 		if len(tags) == 0 && len(inTags) == 0 {
 			continue
 		}
-		a := activeRule{r: r, users: toAnySlice(tags), inboundTags: toAnySlice(inTags), outbound: outbound}
+		a := activeRule{r: r, users: toAnySlice(tags), inboundTags: toAnySlice(inTags), outbound: outbound,
+			strict: strict, strategy: strategy, rejectCIDR: rejectCIDR}
 		if !r.All {
 			for _, t := range r.LocalRuleSets {
 				frs, ok := opts.Foreign.ruleSet(t)
@@ -685,7 +711,9 @@ func buildRouteRules(rules []*RouteRule, live map[string]string, existing map[st
 			a.sets = append(a.sets, rs)
 		}
 		active = append(active, a)
-		if !r.All {
+		// 单栈出站（仅IPv4 / 仅IPv6）即使是「全部流量」也必须嗅探：
+		// 客户端发来裸 IP 时靠 SNI / Host 拿回域名，才能按单栈重解析并拦住对端栈。
+		if !r.All || a.strict {
 			for _, t := range tags {
 				if !sniffSeen[t] {
 					sniffSeen[t] = true
@@ -741,6 +769,113 @@ func buildRouteRules(rules []*RouteRule, live map[string]string, existing map[st
 				out = append(out, cp)
 			}
 			return out
+		}
+		if a.strict {
+			// 目标是「仅IPv4 / 仅IPv6」单栈出站：每个条件块发射
+			// resolve(单栈策略) → reject(对端栈 CIDR) → route。
+			//
+			// resolve 只对域名目标生效（客户端发裸 IP 时 destination 已经是 IP，
+			// resolve 不改写它）；这时 reject 把对端栈 IP 直接拦掉，绝不偷跑。
+			resolveBlock := func(m map[string]any) []any {
+				out := make([]any, 0, len(matchers))
+				for _, mt := range matchers {
+					cp := map[string]any{}
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp[mt.key] = mt.vals
+					cp["action"] = "resolve"
+					cp["strategy"] = a.strategy
+					out = append(out, cp)
+				}
+				return out
+			}
+			// rejectBlock：条件 m 命中，且目标 IP 落在对端协议栈 CIDR 里 → reject。
+			// m 为空表示 All 规则（整条入站），直接按匹配主体拦对端栈 IP。
+			rejectBlock := func(m map[string]any) []any {
+				out := make([]any, 0, len(matchers))
+				if len(m) == 0 {
+					for _, mt := range matchers {
+						out = append(out, map[string]any{
+							mt.key:    mt.vals,
+							"ip_cidr": []any{a.rejectCIDR},
+							"action":  "reject",
+						})
+					}
+					return out
+				}
+				// sing-box 的默认规则里域名条件和 ip_cidr 同属目标地址组，是「或」
+				// 关系：直接往 m 里塞 ip_cidr 会变成「命中域名 或 任意对端栈 IP」，
+				// 把没命中该规则的流量也拦掉。所以用 logical(and) 把匹配主体、
+				// 条件 m、对端栈 CIDR 串成「与」。匹配主体只能放进子规则
+				// （sing-box 的 logical 规则外层没有 auth_user / inbound 字段）。
+				for _, mt := range matchers {
+					cond := map[string]any{}
+					for k, v := range m {
+						cond[k] = v
+					}
+					out = append(out, map[string]any{
+						"type": "logical",
+						"mode": "and",
+						"rules": []any{
+							map[string]any{mt.key: mt.vals},
+							cond,
+							map[string]any{"ip_cidr": []any{a.rejectCIDR}},
+						},
+						"action": "reject",
+					})
+				}
+				return out
+			}
+			emitBlock := func(m map[string]any) {
+				outRules = append(outRules, resolveBlock(m)...)
+				outRules = append(outRules, rejectBlock(m)...)
+				outRules = append(outRules, route(m)...)
+			}
+
+			if a.r.All {
+				emitBlock(nil)
+				continue
+			}
+			fields := domainFields(a.r.Domains)
+			if len(fields) > 0 {
+				m := map[string]any{}
+				for _, k := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr"} {
+					if len(fields[k]) > 0 {
+						m[k] = toAnySlice(fields[k])
+					}
+				}
+				emitBlock(m)
+			}
+			setTags := append([]string{}, a.local...)
+			ipSetTags := append([]string{}, a.localIP...)
+			for _, rs := range a.sets {
+				setTags = append(setTags, rs.Tag)
+				if rs.IP || (!rs.Domain && a.r.ResolveIP) {
+					ipSetTags = append(ipSetTags, rs.Tag)
+				}
+			}
+			if len(setTags) > 0 {
+				emitBlock(map[string]any{"rule_set": toAnySlice(setTags)})
+			}
+			if a.r.needsResolve() || len(a.localIP) > 0 {
+				// 第三段：IP 类条件（ip_cidr、geoip）要先把域名解析出来再匹配。
+				// 已经走过单栈 resolve + reject，这里沿用单栈策略（不能用
+				// prefer_ipv4，会把流量带偏到另一栈）；匹配 ip_cidr / ipSetTags
+				// 之前先把同样条件下的对端栈 IP reject 掉。
+				outRules = append(outRules, resolveBlock(nil)...)
+				if cidr := fields["ip_cidr"]; len(cidr) > 0 {
+					ipCond := map[string]any{"ip_cidr": toAnySlice(cidr)}
+					outRules = append(outRules, rejectBlock(ipCond)...)
+					outRules = append(outRules, route(ipCond)...)
+				}
+				if len(ipSetTags) > 0 {
+					setCond := map[string]any{"rule_set": toAnySlice(ipSetTags)}
+					outRules = append(outRules, rejectBlock(setCond)...)
+					outRules = append(outRules, route(setCond)...)
+				}
+			}
+			continue
 		}
 		if a.r.All {
 			outRules = append(outRules, route(map[string]any{})...)
