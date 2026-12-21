@@ -777,3 +777,14 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #pane-infra>.ngxbar>h2{flex:none;font-size:11px}
   #pane-infra>.ngxbar>button{flex:0 0 auto;min-width:0;min-height:32px;justify-content:center;padding:5px 7px;font-size:11.5px;white-space:nowrap}
 }
+
+/* 国家端点小窗（v1.7.80）：盖在管理弹窗上，逐条列完整 IP */
+#warpepcountry .sheet{width:min(480px,calc(100vw - 32px));max-height:80vh;max-height:80svh;margin:auto}
+#warpepcountry .body{overflow:auto}
+.wepclist{display:flex;flex-direction:column;gap:6px}
+.wepclist button{display:block;width:100%;text-align:left;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;padding:8px 10px;min-height:36px;overflow-wrap:anywhere;word-break:break-all}
+.wepclist button.on{color:var(--accent);border-color:var(--accent)}
+@media (max-width:640px){
+  #warpepcountry.modal{padding:10px}
+  .wepclist button{min-height:40px;font-size:12px}
+}

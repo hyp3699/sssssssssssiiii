@@ -5007,8 +5007,8 @@ async function run(name, want, fn){
       epItem('152.175.4.12:65534', '香港'), epItem('152.175.4.12:65535', '香港')],
   };
   warpEpGroups.warp_ipv6[0] = epItem('[2602:fc59:b0:64::a29f:c602]:443', '美国');
-  responses['api/warp/endpoints'] = {groups: warpEpGroups, updated_at: 0, total: 41, builtin: true, stale: false};
-  responses['api/warp/endpoints/update'] = {groups: warpEpGroups, updated_at: 1766300000, total: 41, builtin: false, stale: false};
+  responses['api/warp/endpoints'] = {groups: warpEpGroups, updated_at: 0, total: 41, builtin: true, stale: false, masque_total: 41, nat64_total: 33};
+  responses['api/warp/endpoints/update'] = {groups: warpEpGroups, updated_at: 1766300000, total: 41, builtin: false, stale: false, masque_total: 41, nat64_total: 33};
 
   ctx.renderWarp(mkNodes());
   const warpHTML = el('#warpnodes').innerHTML;
@@ -5103,24 +5103,49 @@ async function run(name, want, fn){
       'ZeroTrust IPv6（需 ZeroTrust 身份，面板身份用不了）（12）',
       'ZeroTrust IPv4（需 ZeroTrust 身份，面板身份用不了）（4）'])
     assert(wmPresetsHTML.includes(t), '第三方端点分组：' + t);
-  assert(wmPresetsHTML.includes('data-wendpoint="[2602:fc59:b0:64::a29f:c602]:443"') &&
-    wmPresetsHTML.includes('>美国1<') && wmPresetsHTML.includes('>美国8<') &&
-    wmPresetsHTML.includes('>芬兰6<') && wmPresetsHTML.includes('>大马2<') &&
-    wmPresetsHTML.includes('data-wendpoint="47.236.6.10:8883"') &&
-    wmPresetsHTML.includes('>新加坡1<'), 'WARP 组国家编号按钮全量渲染');
-  assert((wmPresetsHTML.match(/disabled/g) || []).length === 16 &&
-    !wmPresetsHTML.includes('data-wendpoint="103.192.212.176:443"'),
-    'ZeroTrust 两组 16 个按钮禁用且不可点选');
+  assert(wmPresetsHTML.includes('>美国<') && wmPresetsHTML.includes('>芬兰<') &&
+    wmPresetsHTML.includes('>大马<') && wmPresetsHTML.includes('>新加坡<') &&
+    !wmPresetsHTML.includes('>美国1<') && !wmPresetsHTML.includes('>美国8<') &&
+    !wmPresetsHTML.includes('>芬兰6<') && !wmPresetsHTML.includes('>新加坡1<'),
+    '每国一个按钮、无编号按钮');
+  assert(wmPresetsHTML.includes('data-wmact="epcountry" data-epgroup="warp_ipv6" data-epcountry="美国"') &&
+    wmPresetsHTML.includes('title="8 条，点击选择具体 IP"') &&
+    !wmPresetsHTML.includes('data-wendpoint="[2602:fc59:b0:64::a29f:c602]:443"'),
+    '国家按钮带组/国家数据，具体 IP 不直接铺在预设区');
+  assert((wmPresetsHTML.match(/disabled/g) || []).length === 3 &&
+    !wmPresetsHTML.includes('data-epgroup="zt_ipv6"') &&
+    !wmPresetsHTML.includes('data-epgroup="zt_ipv4"'),
+    'ZeroTrust 两组国家按钮禁用且不可点选（不弹窗）');
+  assert(wmBlock.includes('id="warpepcountry"') && wmBlock.includes('id="wepcList"') &&
+    wmBlock.includes('data-close="warpepcountry"'), '有国家端点小窗弹窗');
   assert(wmPresetsHTML.includes('data-wmact="epupdate"') && wmPresetsHTML.includes('更新端点') &&
     wmPresetsHTML.includes('内置快照') && wmPresetsHTML.includes('共 41 条'),
     '端点更新按钮与快照状态显示');
   assert(wmPresetsHTML.includes('第三方网关/中继转发') && wmPresetsHTML.includes('不经你的服务器') &&
     wmPresetsHTML.includes('真实 IP') && wmPresetsHTML.includes('IPv6') &&
     wmPresetsHTML.includes('出口国家大致对应、不保证') &&
-    wmPresetsHTML.includes('面板服务器会访问 masque.pages.dev'), '地区预设带第三方风险与更新来源提示');
+    wmPresetsHTML.includes('面板服务器会访问 nat64.net') && wmPresetsHTML.includes('masque.pages.dev') &&
+    wmPresetsHTML.includes('masque 41 · nat64.net 33'), '地区预设带第三方风险与双源更新来源提示');
   assert(warpCss.includes('#warpmanage .wmregion{flex:1 1 100%') &&
     warpCss.includes('#warpmanage .wmepgroups{max-height:220px;overflow-y:auto'),
     '地区预设分组整行排布与滚动区样式（窄屏不溢出）');
+  // 点国家按钮弹小窗列具体 IP，点选应用并关小窗，当前条与国家按钮高亮
+  await clickWm('epcountry', {epgroup: 'warp_ipv6', epcountry: '美国'});
+  assert(el('#warpepcountry').classList.contains('open'), '点美国按钮打开国家端点小窗');
+  assert(el('#wepcTitle').textContent === '美国端点（8 条）', '小窗标题显示国家与条数');
+  assert((el('#wepcList').innerHTML.match(/data-wendpoint=/g) || []).length === 8 &&
+    el('#wepcList').innerHTML.includes('>[2602:fc59:b0:64::a29f:c602]:443</button>'),
+    '小窗逐条列完整 IP');
+  responses['api/warp/endpoint'] = {ok: true, nodes: mkNodes({}, {endpoint: '[2602:fc59:b0:64::a29f:c602]:443'})};
+  await clickWendpoint('[2602:fc59:b0:64::a29f:c602]:443');
+  assert(!el('#warpepcountry').classList.contains('open'), '点选具体 IP 后关小窗');
+  assert(el('#wmEndpoint').value === '[2602:fc59:b0:64::a29f:c602]:443', '点选后 endpoint 输入框同步');
+  assert(/data-epcountry="美国"[^>]*class="on"/.test(el('#wmPresets').innerHTML),
+    '当前 endpoint 所属国家按钮高亮');
+  await clickWm('epcountry', {epgroup: 'warp_ipv6', epcountry: '美国'});
+  assert(el('#wepcList').innerHTML.includes('data-wendpoint="[2602:fc59:b0:64::a29f:c602]:443" class="on"'),
+    '小窗当前选中条高亮');
+  ctx.closeModal('warpepcountry');
   // 手动更新端点
   await clickWm('epupdate');
   await new Promise(r => setTimeout(r, 0));
@@ -5223,7 +5248,7 @@ async function run(name, want, fn){
     sent['api/warp/endpoint'].endpoint === usEP && el('#toast').textContent === 'endpoint 已换',
     '点选地区预设直接调用 /api/warp/endpoint 切换');
   assert(el('#wmEndpoint').value === usEP &&
-    el('#wmPresets').innerHTML.includes('data-wendpoint="' + usEP + '" title="' + usEP + '" class="on">美国1<'),
+    /data-epcountry="美国"[^>]*class="on">美国</.test(el('#wmPresets').innerHTML),
     '地区预设点选后输入框同步且美国按钮高亮');
 
   // ZeroTrust 身份：官方预设换 ZT 端点，ZT 两组可用、WARP 两组禁用
@@ -5236,10 +5261,10 @@ async function run(name, want, fn){
   const ztHTML = el('#wmPresets').innerHTML;
   assert(ztHTML.includes('data-wendpoint="162.159.197.2:443"') &&
     ztHTML.includes('ZeroTrust IPv6（12）') &&
-    ztHTML.includes('data-wendpoint="103.192.212.176:443"') &&
+    ztHTML.includes('data-epgroup="zt_ipv4" data-epcountry="日本"') &&
     ztHTML.includes('WARP IPv6（NAT64）（需普通 WARP 身份）（24）') &&
-    (ztHTML.match(/disabled/g) || []).length === 25,
-    'ZT 身份预设联动：ZT 组可用、WARP 组 25 个禁用');
+    (ztHTML.match(/disabled/g) || []).length === 7,
+    'ZT 身份预设联动：ZT 组国家按钮可用、WARP 组 7 个国家按钮禁用');
   // ZT 重新生成打开注册弹窗（不静默生成）
   await clickWm('regen');
   assert(el('#warpztbox').classList.contains('open') &&

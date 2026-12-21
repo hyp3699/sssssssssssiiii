@@ -4610,25 +4610,47 @@ var warpMasquePresets = ['162.159.198.2:443', '162.159.198.2:8443',
   '162.159.198.2:4443', '162.159.198.2:8095', '[2606:4700:103::2]:443'];
 var warpZTMasquePresets = ['162.159.197.2:443'];
 
-// 第三方端点预设（v1.7.79）：masque.pages.dev 四份列表（WARP/ZeroTrust
-// × IPv4/IPv6），后端内置快照 + 可更新缓存，前端打开弹窗时拉
+// 第三方端点预设（v1.7.79 起，v1.7.80 双源整合）：masque.pages.dev
+// 四份列表 + nat64.net 源头（服务商清单→DNS64 查询反推前缀→自己拼
+// 端点）合并去重，后端内置快照 + 可更新缓存，前端打开弹窗时拉
 // /api/warp/endpoints，缓存超 24 小时自动更新一次（失败静默用旧数据）。
 // IPv6 组是各国公共 NAT64 网关嵌套官方端点，出口大致落在该国；
-// ZeroTrust 组需 ZeroTrust 身份，面板生成的是普通 WARP 身份，只展示禁用。
-var warpEpData = null;   // {groups, updated_at, total, builtin, stale}
+// ZeroTrust 组需 ZeroTrust 身份，按身份类型启用/禁用。每国一个按钮，
+// 点击弹小窗列具体 IP 再选（不要美国1/美国2 编号按钮）。
+var warpEpData = null;   // {groups, updated_at, total, builtin, stale, masque_total, nat64_total}
 var warpEpBusy = false;
 
-function warpEpGroupHTML(title, items, cur, disabled){
-  const counts = {};
-  const btns = (items || []).map(it => {
-    counts[it.country] = (counts[it.country] || 0) + 1;
-    const label = it.country + counts[it.country];
-    return '<button type="button"' + (disabled ? ' disabled' : ' data-wendpoint="' + esc(it.endpoint) + '"')
-      + ' title="' + esc(it.endpoint) + '"'
-      + (!disabled && it.endpoint === cur ? ' class="on"' : '') + '>' + esc(label) + '</button>';
+function warpEpGroupHTML(title, key, items, cur, disabled){
+  const countries = [];
+  const byCountry = {};
+  for(const it of (items || [])){
+    if(!byCountry[it.country]){ byCountry[it.country] = []; countries.push(it.country); }
+    byCountry[it.country].push(it);
+  }
+  const btns = countries.map(country => {
+    const list = byCountry[country];
+    const on = !disabled && list.some(it => it.endpoint === cur);
+    return '<button type="button"' + (disabled ? ' disabled'
+      : ' data-wmact="epcountry" data-epgroup="' + esc(key) + '" data-epcountry="' + esc(country) + '"')
+      + ' title="' + list.length + ' 条，点击选择具体 IP"'
+      + (on ? ' class="on"' : '') + '>' + esc(country) + '</button>';
   }).join('');
   return '<div class="wmregtitle">' + esc(title) + '（' + (items || []).length + '）</div>'
     + '<div class="wpres">' + (btns || '<span class="dim">暂无</span>') + '</div>';
+}
+
+// 点国家按钮弹小窗：逐条列完整 endpoint，当前选中高亮，
+// 点某条走 data-wendpoint 统一应用流程并关小窗。
+function openWarpEpCountry(key, country){
+  const n = warpState.find(x => x.id === wmId) || {};
+  const items = ((warpEpData && warpEpData.groups && warpEpData.groups[key]) || [])
+    .filter(it => it.country === country);
+  if(!items.length) return;
+  if($('#wepcTitle')) $('#wepcTitle').textContent = country + '端点（' + items.length + ' 条）';
+  if($('#wepcList')) $('#wepcList').innerHTML = items.map(it =>
+    '<button type="button" data-wendpoint="' + esc(it.endpoint) + '"'
+    + (it.endpoint === n.endpoint ? ' class="on"' : '') + '>' + esc(it.endpoint) + '</button>').join('');
+  openModal('warpepcountry');
 }
 
 function warpEpHTML(cur, zt){
@@ -4637,18 +4659,19 @@ function warpEpHTML(cur, zt){
   if(warpEpData){
     const when = warpEpData.builtin ? '内置快照'
       : '更新于 ' + new Date(warpEpData.updated_at * 1000).toLocaleString('zh-CN', {hour12: false});
-    meta = when + ' · 共 ' + warpEpData.total + ' 条';
+    meta = when + ' · 共 ' + warpEpData.total + ' 条'
+      + '（masque ' + (warpEpData.masque_total || 0) + ' · nat64.net ' + (warpEpData.nat64_total || 0) + '）';
     const g = warpEpData.groups || {};
-    groups = warpEpGroupHTML('WARP IPv6（NAT64）' + (zt ? '（需普通 WARP 身份）' : ''), g.warp_ipv6, cur, !!zt)
-      + warpEpGroupHTML('WARP IPv4（中继）' + (zt ? '（需普通 WARP 身份）' : ''), g.warp_ipv4, cur, !!zt)
-      + warpEpGroupHTML('ZeroTrust IPv6' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), g.zt_ipv6, cur, !zt)
-      + warpEpGroupHTML('ZeroTrust IPv4' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), g.zt_ipv4, cur, !zt);
+    groups = warpEpGroupHTML('WARP IPv6（NAT64）' + (zt ? '（需普通 WARP 身份）' : ''), 'warp_ipv6', g.warp_ipv6, cur, !!zt)
+      + warpEpGroupHTML('WARP IPv4（中继）' + (zt ? '（需普通 WARP 身份）' : ''), 'warp_ipv4', g.warp_ipv4, cur, !!zt)
+      + warpEpGroupHTML('ZeroTrust IPv6' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), 'zt_ipv6', g.zt_ipv6, cur, !zt)
+      + warpEpGroupHTML('ZeroTrust IPv4' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), 'zt_ipv4', g.zt_ipv4, cur, !zt);
   }
   return '<div class="wmregion"><div class="wmregtitle">地区出口（第三方端点）'
     + '<button type="button" class="wmepupd" data-wmact="epupdate">更新端点</button>'
     + '<span class="wmepmeta">' + esc(meta) + '</span></div>'
     + '<div class="wmepgroups">' + groups + '</div>'
-    + '<div class="wmreghint">第三方网关/中继转发，流量不经你的服务器，但对方能看到你的真实 IP 与流量元数据；IPv6 端点需手机网络支持 IPv6，出口国家大致对应、不保证。点「更新端点」时面板服务器会访问 masque.pages.dev 拉取最新列表。</div></div>';
+    + '<div class="wmreghint">第三方网关/中继转发，流量不经你的服务器，但对方能看到你的真实 IP 与流量元数据；IPv6 端点需手机网络支持 IPv6，出口国家大致对应、不保证。点「更新端点」时面板服务器会访问 nat64.net（公共 NAT64 服务商清单，并向各服务商 DNS64 查询前缀）和 masque.pages.dev（端点列表）两个来源，整合去重后使用。</div></div>';
 }
 
 async function loadWarpEndpoints(manual){
@@ -4796,6 +4819,10 @@ document.addEventListener('click', async e => {
     await withBusy(btn, () => loadWarpEndpoints(true));
     return;
   }
+  if(act === 'epcountry'){
+    openWarpEpCountry(btn.dataset.epgroup, btn.dataset.epcountry);
+    return;
+  }
   if(!id) return;
   if(act === 'epsave'){
     const input = $('#wmEndpoint');
@@ -4892,6 +4919,7 @@ document.addEventListener('click', async e => {
   const d = await withBusy(btn, () => postJSON('/api/warp/endpoint', {id, endpoint: ep}));
   if(d.error) return toast(d.error, true);
   toast('endpoint 已换');
+  closeModal('warpepcountry');
   if(Array.isArray(d.nodes)) renderWarp(d.nodes);
   renderWarpManage();
 });
