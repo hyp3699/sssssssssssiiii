@@ -5171,6 +5171,8 @@ function initAdmin(){
   $('#logclose').onclick = () => closeModal('logbox');
   // v1.5.33：顶部 CF 按钮（设置齿轮左边），打开 Cloudflare 管理弹窗。
   $('#cfBtn').onclick = openCFManage;
+  // v1.7.75：#cfmanage 底栏右侧「权限」打开 CF Token 权限说明弹窗（叠在 #cfmanage 之上）。
+  $('#cfmPerms').onclick = () => openModal('cfperms');
   if(typeof initServers === 'function') initServers();
   if(typeof initTerm === 'function') initTerm();
   if(typeof initFiles === 'function') initFiles();

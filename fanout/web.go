@@ -1004,9 +1004,98 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body" id="cfmbody"></div>
+    <!-- v1.7.75：底栏改成 80/20 两键：关闭占约 80%，右侧「权限」占约 20%。 -->
+    <div class="foot">
+      <button data-close="cfmanage">关闭</button>
+      <button id="cfmPerms">权限</button>
+    </div>
+  </div>
+</div>
+
+<!-- v1.7.75：CF Token 权限说明弹窗（#cfmanage 底栏「权限」打开，叠在 #cfmanage 之上，关闭后仍回到 #cfmanage）。
+     DOM 排在 #cfmanage 之后；openModal 还会把后开的挪到 body 最后。 -->
+<div class="modal cfperms" id="cfperms">
+  <div class="sheet">
+    <div class="head">
+      <h2>CF Token 权限说明</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="cfperms" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body">
+      <div class="hintline">在 Cloudflare 控制台「我的个人资料 → API 令牌 → 创建令牌 → 自定义令牌」里按需勾选下面各项（中文控制台名称 / 英文原名对照）：</div>
+      <div class="cfcard">
+        <h3>申请 / 续期域名证书</h3>
+        <div class="cfpermlist">
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域 → 读取<em>Zone · Zone · Read</em></div>
+            <div class="cfperm-use">获取域名 Zone ID</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → DNS → 编辑<em>Zone · DNS · Edit</em></div>
+            <div class="cfperm-use">自动写入 / 清理 _acme-challenge TXT 验证记录</div>
+          </div>
+        </div>
+      </div>
+      <div class="cfcard">
+        <h3>DNS 管理</h3>
+        <div class="cfpermlist">
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域 → 读取<em>Zone · Zone · Read</em></div>
+            <div class="cfperm-use">列出域名</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → DNS → 编辑<em>Zone · DNS · Edit</em></div>
+            <div class="cfperm-use">查询、新增、修改、删除解析记录</div>
+          </div>
+        </div>
+      </div>
+      <div class="cfcard">
+        <h3>隧道管理</h3>
+        <div class="cfpermlist">
+          <div class="cfperm-item">
+            <div class="cfperm-name">账户 → Cloudflare Tunnel → 编辑<em>Account · Cloudflare Tunnel · Edit</em></div>
+            <div class="cfperm-use">创建 / 删除固定隧道、取 Token、修改路由配置、清理旧连接</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域 → 读取 + 区域 → DNS → 编辑<em>Zone · Zone · Read + Zone · DNS · Edit</em></div>
+            <div class="cfperm-use">给隧道自动绑定 / 更新 CNAME 域名</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → Analytics → 读取<span class="badge acc cfperm-opt">可选</span><em>Zone · Analytics · Read</em></div>
+            <div class="cfperm-use">拉取隧道绑定域名的近 24 小时流量（不配不影响隧道使用，仅不显示 24h 流量）</div>
+          </div>
+        </div>
+      </div>
+      <div class="cfcard">
+        <h3>回源管理</h3>
+        <div class="cfpermlist">
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域 → 读取<em>Zone · Zone · Read</em></div>
+            <div class="cfperm-use">列出域名</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 源站规则 → 编辑<em>Zone · Origin Rules · Edit</em></div>
+            <div class="cfperm-use">查询、新建、修改、删除回源规则（仅查看可给「读取」）</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域设置 → 编辑<span class="badge acc cfperm-opt">可选</span><em>Zone · Zone Settings · Edit</em></div>
+            <div class="cfperm-use">查询与切换域名 SSL 模式（Flexible / Full / Strict）</div>
+          </div>
+        </div>
+      </div>
+      <div class="cfcard">
+        <h3>补充说明</h3>
+        <ul class="cfperm-notes">
+          <li>区域资源建议选「所有区域」（<span class="mono">All zones</span>）；若只管单个域名，也可只选指定区域。</li>
+          <li>若直接填 <span class="mono">Global API Key</span> + 账号邮箱，则自带全权限，无需单独勾选上述条目。</li>
+        </ul>
+      </div>
+    </div>
     <div class="foot">
       <span class="spacer"></span>
-      <button data-close="cfmanage">关闭</button>
+      <button data-close="cfperms">关闭</button>
     </div>
   </div>
 </div>

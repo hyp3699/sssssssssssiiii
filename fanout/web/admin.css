@@ -726,6 +726,38 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #certmgr .sheet .body{padding:10px;gap:8px}
   #certmgr .sheet .foot{border-radius:0 0 12px 12px}
 }
+/* v1.7.75：#cfmanage 底栏 80/20 两键布局（关闭约 80%，右侧「权限」约 20%）。
+   统一底栏规则（v1.7.60）带 13 个 :not(#id) 优先级很高，这里把 #cfmanage 接在同一串
+   :not() 后面，优先级高于统一规则，才能覆盖 flex:1 1 0；两键文字都不换行。 */
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#cfmanage .sheet .foot>button{flex:1 1 0;white-space:nowrap}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#cfmanage .sheet .foot>button[data-close="cfmanage"]{flex:4 1 0}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#cfmanage .sheet .foot>#cfmPerms{flex:1 1 0}
+/* v1.7.75：CF Token 权限说明弹窗 #cfperms（与 #warpmanage / #certmgr 同款居中圆角卡片，内容多时内部滚动） */
+#cfperms.modal{padding:20px;align-items:center;justify-content:center}
+#cfperms .sheet{width:min(560px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#cfperms .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0;gap:8px;min-width:0}
+#cfperms .sheet .head h2{flex:none}
+#cfperms .sheet .head .icon{flex:none}
+#cfperms .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column;gap:10px}
+#cfperms .sheet .body>.hintline{margin:0;line-height:1.6}
+#cfperms .cfcard{margin-bottom:0;padding:10px 11px}
+#cfperms .cfcard>h3{margin-bottom:8px;font-weight:600}
+#cfperms .cfpermlist{display:flex;flex-direction:column;gap:7px}
+#cfperms .cfperm-item{border:1px solid var(--line);border-radius:8px;background:#0e1116;padding:8px 10px;min-width:0}
+#cfperms .cfperm-name{font-size:12px;font-weight:600;line-height:1.5;color:var(--text);overflow-wrap:anywhere}
+#cfperms .cfperm-name em{display:block;font-style:normal;font-weight:400;font-size:11px;color:#8cc6ee;margin-top:2px;overflow-wrap:anywhere}
+#cfperms .cfperm-opt{margin-left:6px;vertical-align:middle}
+#cfperms .cfperm-use{font-size:11px;color:var(--dim);line-height:1.55;margin-top:4px;overflow-wrap:anywhere}
+#cfperms .cfperm-notes{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:11px;color:var(--dim);line-height:1.6}
+#cfperms .cfperm-notes .mono{color:var(--text)}
+#cfperms .sheet .foot{border-radius:0 0 10px 10px}
+@media (max-width:640px){
+  #cfperms.modal{padding:10px}
+  #cfperms .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}
+  #cfperms .sheet .head{border-radius:12px 12px 0 0}
+  #cfperms .sheet .body{padding:10px;gap:8px}
+  #cfperms .sheet .foot{border-radius:0 0 12px 12px}
+}
 /* v1.7.74：Nginx 栏去掉数量、反代站点取消常亮；「Nginx」标题与 4 个按钮
    （证书 | 测试配置 | 重载 | 反代站点）在桌面和手机窄屏都排在同一行、不换行不溢出。 */
 #pane-infra>.ngxbar{flex-wrap:nowrap;align-items:center}

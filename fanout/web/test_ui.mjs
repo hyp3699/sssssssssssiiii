@@ -1598,14 +1598,14 @@ assert(adminCss.includes('#updbox .sheet .body'), '更新弹窗 body 不再拉�
 // v1.5.36：隧道的“管理”也改成弹窗，#cfmtundetail（路由列表）与 #cfmtunroute（添加路由表单）
 // 加入同一组豁免；六个 id 共用一条合并的居中规则。
 assert(adminCss.includes('#cfmtunnew.modal,#cfmtundetail.modal,#cfmtunroute.modal,#cfmdnsdetail.modal,#cfmdnsform.modal,#cfmornew.modal{padding:20px'), 'CF 子弹窗在手机端恢复居中（六 id 共用一条规则）');
-assert((adminCss.match(/\.modal\{padding:20px/g) || []).length === 11, '手机端豁免的弹窗是 confirmbox、logbox、updbox、CF 子弹窗组、安全验证窗、二维码弹窗 qrbox、出口导出 ovpnbox、用户详情 submgr、修改订阅域名弹窗 subsitebox、WARP 管理弹窗 warpmanage 与证书管理弹窗 certmgr');
+assert((adminCss.match(/\.modal\{padding:20px/g) || []).length === 12, '手机端豁免的弹窗是 confirmbox、logbox、updbox、CF 子弹窗组、安全验证窗、二维码弹窗 qrbox、出口导出 ovpnbox、用户详情 submgr、修改订阅域名弹窗 subsitebox、WARP 管理弹窗 warpmanage、证书管理弹窗 certmgr 与 CF Token 权限说明弹窗 cfperms');
 {
   // v1.7.60：手机弹窗铺满整个视口，不再用 100svh 定高导致底部漏出底层页面
   assert(!/\.modal\{[^}]*100svh/.test(adminCss), '弹窗不再用 100svh 定高（地址栏收起时底部漏底）');
   assert(adminCss.includes('.modal{inset:0;height:auto;overscroll-behavior:contain;touch-action:pan-y}'), '手机弹窗 inset:0 铺满整个视口');
   const footSel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)';
   assert(adminCss.includes(footSel + ' .sheet .foot{'), '非 VPS 弹窗统一底栏选择器排除所有 VPS 弹窗');
-  for (const id of ['confirmbox', 'updbox', 'promptbox', 'qrbox', 'ovpnbox', 'certrenew', 'certmgr', 'cfmtunnew', 'cfmdnsform', 'submgr', 'subsitebox', 'nodecreate', 'settings', 'certnew'])
+  for (const id of ['confirmbox', 'updbox', 'promptbox', 'qrbox', 'ovpnbox', 'certrenew', 'certmgr', 'cfmtunnew', 'cfmdnsform', 'submgr', 'subsitebox', 'nodecreate', 'settings', 'certnew', 'cfmanage', 'cfperms'])
     assert(!footSel.includes(':not(#' + id + ')'), '非 VPS 弹窗不被排除：' + id);
   for (const id of ['fwmanage', 'fwalllow', 'fwpm'])
     assert(!footSel.includes(':not(#' + id + ')'), 'v1.7.61：' + id + ' 不再按 VPS 弹窗排除，改用统一等宽大按钮底栏');
@@ -2085,6 +2085,50 @@ const adminJs1534 = fs.readFileSync('web/admin.js', 'utf8');
   assert(iCFH2 >= 0 && iCFH2 < iCFHeadCred && iCFHeadCred < iCFClose, 'v1.7.70：CF 凭证下拉容器在弹窗顶部栏（Cloudflare 标题与关闭按钮之间）');
   assert(!cfManageHTML.includes('class="cfcred"'), 'v1.7.70：CF 管理弹窗不再有 .cfcred 凭证卡片');
   assert(adminJs1534.includes("$('#cfBtn').onclick = openCFManage;"), 'CF 按钮绑 openCFManage');
+  // v1.7.75：#cfmanage 底栏改成 80/20 两键（关闭 + 权限），并新增 CF Token 权限说明弹窗 #cfperms。
+  const cfFootStart = cfManageHTML.indexOf('<div class="foot">');
+  const cfFootHTML = cfFootStart >= 0 ? cfManageHTML.slice(cfFootStart, cfManageHTML.indexOf('</div>', cfFootStart)) : '';
+  assert(cfFootHTML.includes('<button data-close="cfmanage">关闭</button>') && cfFootHTML.includes('<button id="cfmPerms">权限</button>'),
+    'v1.7.75：#cfmanage 底栏有「关闭」与「权限」两个按钮');
+  assert(cfFootHTML.indexOf('data-close="cfmanage"') < cfFootHTML.indexOf('id="cfmPerms"'),
+    'v1.7.75：#cfmPerms 在关闭按钮右侧');
+  assert(!cfManageHTML.includes('<span class="spacer"></span>') || cfFootStart === -1, 'v1.7.75：#cfmanage 底栏不再依赖 spacer 分隔');
+  assert(adminJs1534.includes("$('#cfmPerms').onclick = () => openModal('cfperms');"), 'v1.7.75：权限按钮绑 openModal("cfperms")');
+  const cfCssAll = fs.readFileSync('web/admin.css', 'utf8');
+  const cfm80Sel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#cfmanage .sheet .foot>';
+  assert(cfCssAll.includes(cfm80Sel + 'button{flex:1 1 0;white-space:nowrap}'),
+    'v1.7.75：#cfmanage 底栏按钮用高优先级规则覆盖统一 flex:1，且不换行');
+  assert(cfCssAll.includes(cfm80Sel + 'button[data-close="cfmanage"]{flex:4 1 0}'),
+    'v1.7.75：#cfmanage 底栏关闭按钮占约 80%（flex:4 1 0）');
+  assert(cfCssAll.includes(cfm80Sel + '#cfmPerms{flex:1 1 0}'),
+    'v1.7.75：#cfmanage 底栏权限按钮占约 20%（flex:1 1 0）');
+  const cfpStart = webGo.indexOf('<div class="modal cfperms" id="cfperms">');
+  const cfpEnd = cfpStart >= 0 ? webGo.indexOf('<div class="modal', cfpStart + 10) : -1;
+  assert(cfpStart > webGo.indexOf('<div class="modal cfmanage" id="cfmanage">') && cfpStart < webGo.indexOf('<div class="modal cfmodal" id="cfmtunnew">'),
+    'v1.7.75：#cfperms DOM 排在 #cfmanage 之后、其它 CF 子弹窗之前');
+  const cfpHTML = cfpStart >= 0 ? webGo.slice(cfpStart, cfpEnd) : '';
+  assert(cfpHTML.includes('<h2>CF Token 权限说明</h2>') && cfpHTML.includes('data-close="cfperms"') &&
+    cfpHTML.includes('<div class="foot">') && cfpHTML.includes('<button data-close="cfperms">关闭</button>'),
+    'v1.7.75：#cfperms 有标题、关闭图标与底栏「关闭」按钮');
+  const cfpNeed = [
+    '申请 / 续期域名证书', '区域 → 区域 → 读取', 'Zone · Zone · Read',
+    '区域 → DNS → 编辑', 'Zone · DNS · Edit', '_acme-challenge TXT',
+    'DNS 管理', '查询、新增、修改、删除解析记录',
+    '隧道管理', '账户 → Cloudflare Tunnel → 编辑', 'Account · Cloudflare Tunnel · Edit',
+    '区域 → Analytics → 读取', 'Zone · Analytics · Read', '24 小时流量',
+    '回源管理', '区域 → 源站规则 → 编辑', 'Zone · Origin Rules · Edit',
+    '区域 → 区域设置 → 编辑', 'Zone · Zone Settings · Edit', 'Flexible / Full / Strict',
+    '所有区域', 'All zones', 'Global API Key',
+  ];
+  for (const t of cfpNeed)
+    assert(cfpHTML.includes(t), 'v1.7.75：#cfperms 权限说明包含「' + t + '」');
+  assert(cfCssAll.includes('#cfperms.modal{padding:20px;align-items:center;justify-content:center}') &&
+    cfCssAll.includes('#cfperms .sheet{width:min(560px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}') &&
+    cfCssAll.includes('#cfperms .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto'),
+    'v1.7.75：#cfperms 与 #warpmanage / #certmgr 同款居中圆角卡片、内容多时 .body 内部滚动');
+  assert(cfCssAll.includes('#cfperms.modal{padding:10px}') &&
+    cfCssAll.includes('#cfperms .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}'),
+    'v1.7.75：#cfperms 手机端居中不铺满整屏（左右留 10px、最高 92svh）');
 }
 // 顶层：凭证选择器（移进顶部栏）+ 三个按钮，不再把 6 项全摊开。
 ctx.infraState.cfCreds = { creds: [
@@ -2144,6 +2188,19 @@ assert(el('#cfmHeadCred').innerHTML.includes('id="cfmCred"') && el('#cfmHeadCred
 assert(!el('#cfmbody').innerHTML.includes('cfcred'), 'v1.7.70：打开后 #cfmbody 里没有 .cfcred 卡片');
 assert(el('#cfmbody').innerHTML.includes('隧道管理'), '管理弹窗顶层有三个按钮');
 assert(!el('#cfmbody').innerHTML.includes('id="cfmTunList"'), '没进隧道页时不渲染隧道列表');
+// v1.7.75：点底栏「权限」打开 #cfperms 叠在 #cfmanage 之上，关闭 #cfperms 后仍留在 #cfmanage。
+ctx.closeModal('cfperms');
+el('#cfmPerms').onclick();
+assert(el('#cfperms').classList.contains('open') && el('#cfmanage').classList.contains('open'),
+  '点 #cfmPerms 打开 #cfperms，且 #cfmanage 留在后面');
+{
+  const cfBodyCh = ctx.document.body.children;
+  assert(cfBodyCh.lastIndexOf(el('#cfmanage')) < cfBodyCh.lastIndexOf(el('#cfperms')),
+    '#cfperms 追加在 #cfmanage 之后（同一 z-index 下画在上层）');
+}
+ctx.closeModal('cfperms');
+assert(!el('#cfperms').classList.contains('open') && el('#cfmanage').classList.contains('open'),
+  '关闭 #cfperms 后回到仍打开的 #cfmanage');
 // 点进隧道管理：有添加隧道按钮与隧道列表。
 // v1.5.35：顶部按钮顺序是 返回、刷新、添加隧道；点添加隧道弹弹窗，不再内嵌输入框。
 {
