@@ -4578,7 +4578,8 @@ function warpTagsHTML(n){
   const masque = n.type === 'masque';
   const acct = n.account_type === 'unlimited' ? tag('ok', 'WARP+')
     : n.has_license ? tag('acc', '已绑 license') : tag('', '免费版');
-  return '<span class="badge acc">' + (masque ? 'MASQUE' : 'WireGuard') + '</span>' + acct;
+  const zt = n.zerotrust ? '<span class="badge acc">ZeroTrust' + (n.team ? ' · ' + esc(n.team) : '') + '</span>' : '';
+  return '<span class="badge acc">' + (masque ? 'MASQUE' : 'WireGuard') + '</span>' + zt + acct;
 }
 
 // 长链接只显示截断预览，完整链接只进剪贴板/二维码/管理弹窗。
@@ -4607,18 +4608,87 @@ function warpCardHTML(n){
 // warpMasquePresets 一致；点选走 data-wendpoint 的统一应用流程。
 var warpMasquePresets = ['162.159.198.2:443', '162.159.198.2:8443',
   '162.159.198.2:4443', '162.159.198.2:8095', '[2606:4700:103::2]:443'];
+var warpZTMasquePresets = ['162.159.197.2:443'];
 
-// 地区出口预设：各国第三方 NAT64 网关前缀 + 官方端点 162.159.198.2
-// 的嵌入尾巴 a29f:c602。流量先到该国网关再进 Cloudflare，出口大致
-// 落在该国；硬编码不拉订阅，网关失效就手动换回官方预设。
-var warpMasqueRegionPresets = [
-  ['美国', '[2602:fc59:b0:64::a29f:c602]:443'],
-  ['芬兰', '[2001:67c:2b0:db32::a29f:c602]:443'],
-  ['德国', '[2001:67c:2960:6464::a29f:c602]:443'],
-  ['英国', '[2a00:1098:2c::5:a29f:c602]:443'],
-  ['荷兰', '[2a00:1098:2b::1:a29f:c602]:443'],
-  ['大马', '[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443'],
-];
+// 第三方端点预设（v1.7.79）：masque.pages.dev 四份列表（WARP/ZeroTrust
+// × IPv4/IPv6），后端内置快照 + 可更新缓存，前端打开弹窗时拉
+// /api/warp/endpoints，缓存超 24 小时自动更新一次（失败静默用旧数据）。
+// IPv6 组是各国公共 NAT64 网关嵌套官方端点，出口大致落在该国；
+// ZeroTrust 组需 ZeroTrust 身份，面板生成的是普通 WARP 身份，只展示禁用。
+var warpEpData = null;   // {groups, updated_at, total, builtin, stale}
+var warpEpBusy = false;
+
+function warpEpGroupHTML(title, items, cur, disabled){
+  const counts = {};
+  const btns = (items || []).map(it => {
+    counts[it.country] = (counts[it.country] || 0) + 1;
+    const label = it.country + counts[it.country];
+    return '<button type="button"' + (disabled ? ' disabled' : ' data-wendpoint="' + esc(it.endpoint) + '"')
+      + ' title="' + esc(it.endpoint) + '"'
+      + (!disabled && it.endpoint === cur ? ' class="on"' : '') + '>' + esc(label) + '</button>';
+  }).join('');
+  return '<div class="wmregtitle">' + esc(title) + '（' + (items || []).length + '）</div>'
+    + '<div class="wpres">' + (btns || '<span class="dim">暂无</span>') + '</div>';
+}
+
+function warpEpHTML(cur, zt){
+  let meta = '加载中…';
+  let groups = '';
+  if(warpEpData){
+    const when = warpEpData.builtin ? '内置快照'
+      : '更新于 ' + new Date(warpEpData.updated_at * 1000).toLocaleString('zh-CN', {hour12: false});
+    meta = when + ' · 共 ' + warpEpData.total + ' 条';
+    const g = warpEpData.groups || {};
+    groups = warpEpGroupHTML('WARP IPv6（NAT64）' + (zt ? '（需普通 WARP 身份）' : ''), g.warp_ipv6, cur, !!zt)
+      + warpEpGroupHTML('WARP IPv4（中继）' + (zt ? '（需普通 WARP 身份）' : ''), g.warp_ipv4, cur, !!zt)
+      + warpEpGroupHTML('ZeroTrust IPv6' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), g.zt_ipv6, cur, !zt)
+      + warpEpGroupHTML('ZeroTrust IPv4' + (zt ? '' : '（需 ZeroTrust 身份，面板身份用不了）'), g.zt_ipv4, cur, !zt);
+  }
+  return '<div class="wmregion"><div class="wmregtitle">地区出口（第三方端点）'
+    + '<button type="button" class="wmepupd" data-wmact="epupdate">更新端点</button>'
+    + '<span class="wmepmeta">' + esc(meta) + '</span></div>'
+    + '<div class="wmepgroups">' + groups + '</div>'
+    + '<div class="wmreghint">第三方网关/中继转发，流量不经你的服务器，但对方能看到你的真实 IP 与流量元数据；IPv6 端点需手机网络支持 IPv6，出口国家大致对应、不保证。点「更新端点」时面板服务器会访问 masque.pages.dev 拉取最新列表。</div></div>';
+}
+
+async function loadWarpEndpoints(manual){
+  if(warpEpBusy) return;
+  warpEpBusy = true;
+  try{
+    if(manual){
+      const d = await postJSON('/api/warp/endpoints/update', {});
+      if(d.error){ toast(d.error, true); return; }
+      warpEpData = d;
+      toast('端点已更新，共 ' + d.total + ' 条');
+    }else{
+      const d = await api('/api/warp/endpoints');
+      if(d && !d.error) warpEpData = d;
+      if(warpEpData && warpEpData.stale){
+        const u = await postJSON('/api/warp/endpoints/update', {});
+        if(u && !u.error) warpEpData = u; // 自动更新失败静默保留旧数据
+      }
+    }
+  }catch(e){
+    if(manual) toast('更新端点失败：' + String((e && e.message) || e), true);
+  }finally{
+    warpEpBusy = false;
+    renderWarpManage();
+  }
+}
+
+var warpZTReplaceId = '';
+function openWarpZT(replaceNode){
+  warpZTReplaceId = replaceNode ? replaceNode.id : '';
+  if($('#warpZTTeam')) $('#warpZTTeam').value = replaceNode ? (replaceNode.team || '') : '';
+  if($('#warpZTToken')) $('#warpZTToken').value = '';
+  if($('#warpZTName')) $('#warpZTName').value = '';
+  if($('#warpZTSteps')) $('#warpZTSteps').innerHTML =
+    (replaceNode ? '重新生成 ZeroTrust 身份需要重新登录团队粘贴 token，不能静默生成；旧身份会先注销作废。<br>' : '')
+    + '1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>'
+    + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。<br>'
+    + '3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。';
+  openModal('warpztbox');
+}
 
 function openWarpManage(id){
   const n = warpState.find(x => x.id === id);
@@ -4629,6 +4699,7 @@ function openWarpManage(id){
   wmProbeItems = [];
   renderWarpManage();
   openModal('warpmanage');
+  if(n.type === 'masque') loadWarpEndpoints(false);
 }
 
 // 把 wmId 指向的节点同步进 #warpmanage：导出按钮、endpoint 输入框、
@@ -4664,14 +4735,10 @@ function renderWarpManage(){
   if(pw){
     if(masque){
       pw.hidden = false;
-      pw.innerHTML = warpMasquePresets.map(ep =>
+      pw.innerHTML = (n.zerotrust ? warpZTMasquePresets : warpMasquePresets).map(ep =>
         '<button type="button" data-wendpoint="' + esc(ep) + '"'
         + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(ep) + '</button>').join('')
-        + '<div class="wmregion"><div class="wmregtitle">地区出口（第三方 NAT64）</div>'
-        + '<div class="wpres">' + warpMasqueRegionPresets.map(([label, ep]) =>
-          '<button type="button" data-wendpoint="' + esc(ep) + '" title="' + esc(ep) + '"'
-          + (ep === n.endpoint ? ' class="on"' : '') + '>' + esc(label) + '</button>').join('')
-        + '</div><div class="wmreghint">第三方网关转发，流量不经你的服务器，但网关能看到你的真实 IP 与流量元数据；手机网络需支持 IPv6，出口国家大致对应、不保证。</div></div>';
+        + warpEpHTML(n.endpoint, n.zerotrust);
     }else{
       pw.hidden = true;
       pw.innerHTML = '';
@@ -4723,6 +4790,10 @@ document.addEventListener('click', async e => {
   if(act === 'qr'){
     const title = (n.name || '') + ' ' + (n.type === 'masque' ? 'MASQUE' : 'WireGuard');
     showLinkQR({dataset: {link: n.link || ''}}, title);
+    return;
+  }
+  if(act === 'epupdate'){
+    await withBusy(btn, () => loadWarpEndpoints(true));
     return;
   }
   if(!id) return;
@@ -4795,6 +4866,7 @@ document.addEventListener('click', async e => {
     return;
   }
   if(act === 'regen'){
+    if(n.zerotrust){ openWarpZT(n); return; }
     // 直接执行、不弹窗；旧身份先注销，失败也继续。
     const d = await withBusy(btn, () => postJSON('/api/warp/regen', {id}));
     if(d.error) return toast(d.error, true);
@@ -4981,6 +5053,26 @@ function initAdmin(){
     closeModal('warpbox');
     toast('WARP 节点已生成');
     if(d.license_error) toast(d.license_error, true);
+    renderWarp(d.nodes || []);
+  };
+  if($('#warpZTNew')) $('#warpZTNew').onclick = () => openWarpZT(null);
+  if($('#warpZTLogin')) $('#warpZTLogin').onclick = () => {
+    const team = $('#warpZTTeam').value.trim().toLowerCase();
+    if(!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(team))
+      return toast('团队名格式不对：小写字母、数字和连字符', true);
+    window.open('https://' + team + '.cloudflareaccess.com/warp', '_blank');
+  };
+  if($('#warpZTGo')) $('#warpZTGo').onclick = async e => {
+    const body = {team: $('#warpZTTeam').value.trim().toLowerCase(),
+      token: $('#warpZTToken').value, name: $('#warpZTName').value.trim(),
+      replace_id: warpZTReplaceId};
+    if(!body.token.trim()) return toast('先粘贴登录成功页源码或 token', true);
+    const d = await withBusy((e && e.currentTarget), () => postJSON('/api/warp/zerotrust', body));
+    if(d.error) return toast(d.error, true);
+    $('#warpZTToken').value = '';
+    closeModal('warpztbox');
+    toast(warpZTReplaceId ? 'ZeroTrust 身份已重新生成' : 'ZeroTrust 节点已注册');
+    warpZTReplaceId = '';
     renderWarp(d.nodes || []);
   };
   $('#quickNew').onclick = async () => {

@@ -160,6 +160,7 @@ const indexTemplate = `<!DOCTYPE html>
       <h2>WARP 节点</h2>
       <span class="count" id="wcount"></span>
       <span class="spacer"></span>
+      <button id="warpZTNew">ZeroTrust 注册</button>
       <button class="primary" id="warpNew">生成 WARP 节点</button>
     </div>
     <div id="warpnodes"></div>
@@ -1305,6 +1306,31 @@ const indexTemplate = `<!DOCTYPE html>
       <span class="spacer"></span>
       <button data-close="warpbox">取消</button>
       <button class="primary" id="warpGo">生成</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="warpztbox">
+  <div class="sheet">
+    <div class="head">
+      <h2>ZeroTrust 注册</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="warpztbox" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body">
+      <div class="hint" id="warpZTSteps">1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。<br>3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。</div>
+      <label class="field"><span>团队名（xxx.cloudflareaccess.com 的 xxx）</span><input id="warpZTTeam" type="text" autocomplete="off" spellcheck="false" placeholder="my-team"></label>
+      <div class="wmactions"><button type="button" id="warpZTLogin">打开登录页</button></div>
+      <label class="field"><span>粘贴成功页源码 / com.cloudflare.warp:// 链接 / token</span><textarea id="warpZTToken" rows="4" autocomplete="off" spellcheck="false" placeholder="粘贴到这里"></textarea></label>
+      <label class="field"><span>名称（留空自动 WARP-ZT…）</span><input id="warpZTName" type="text" autocomplete="off" spellcheck="false" placeholder="WARP-ZT"></label>
+      <div class="hint">风险提示：token 是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，token 本身不保存、不进日志。</div>
+    </div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="warpztbox">取消</button>
+      <button class="primary" id="warpZTGo">注册</button>
     </div>
   </div>
 </div>

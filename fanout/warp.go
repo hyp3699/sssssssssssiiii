@@ -73,6 +73,8 @@ type warpIdentity struct {
 	IPv6          string `json:"ipv6,omitempty"`
 	Endpoint      string `json:"endpoint"`
 	Transport     string `json:"transport,omitempty"` // MASQUE 传输：auto（缺省）/ h3 / h2
+	ZeroTrust     bool   `json:"zerotrust,omitempty"` // ZeroTrust 团队身份（SNI/端点池与普通 WARP 不同）
+	Team          string `json:"team,omitempty"`      // ZeroTrust 团队名
 	Reserved      [3]int `json:"reserved"`
 	License       string `json:"license,omitempty"`
 	AccountType   string `json:"account_type,omitempty"` // free / unlimited（绑定 license 后）
@@ -103,8 +105,10 @@ func (w *warpIdentity) revocable() bool {
 // sing-box 1.15 warp 模式与 Throne 都认；H2 端点是 162.159.198.0/24
 // 整段 :443（.1 除外），H3 只有 .1/.2 与 2606:4700:103::1/::2。
 const (
-	warpMasqueEndpoint = "162.159.198.2:443"
-	warpMasqueSNI      = "consumer-masque.cloudflareclient.com"
+	warpMasqueEndpoint   = "162.159.198.2:443"
+	warpMasqueSNI        = "consumer-masque.cloudflareclient.com"
+	warpZTMasqueEndpoint = "162.159.197.2:443"
+	warpZTMasqueSNI      = "zt-masque.cloudflareclient.com"
 	// MASQUE 边缘证书 CN，H2 优选探针据此认端点（.1 的证书是
 	// cloudflareclient.com，不是 MASQUE 边缘）。
 	warpMasqueCertCN = "masque.cloudflareclient.com"
@@ -127,6 +131,14 @@ func (w *warpIdentity) masqueTransport() string {
 	}
 }
 
+// masqueSNI 按身份类型选 SNI：ZeroTrust 身份走 zt-masque，普通走 consumer-masque。
+func (w *warpIdentity) masqueSNI() string {
+	if w.ZeroTrust {
+		return warpZTMasqueSNI
+	}
+	return warpMasqueSNI
+}
+
 func (w *warpIdentity) link() string {
 	if w.Type == "masque" {
 		// Throne 的 MASQUE 没有标准分享链接（分享走 throne:// 深链）；
@@ -141,7 +153,7 @@ func (w *warpIdentity) link() string {
 			transport = "h2"
 		}
 		return "masque://" + url.QueryEscape(w.PrivateKey) + "@" + w.Endpoint +
-			"?transport=" + transport + "&address=" + w.IPv4 + "/32&mtu=1280&sni=" + warpMasqueSNI +
+			"?transport=" + transport + "&address=" + w.IPv4 + "/32&mtu=1280&sni=" + w.masqueSNI() +
 			"&insecure=1&keepalive=5#" + w.Name
 	}
 	local := w.IPv4 + "/32"
@@ -192,7 +204,7 @@ func (w *warpIdentity) throneMasqueLink() string {
 		"mtu":                      1280,
 		"http_version":             httpVersion,
 		"disable_version_fallback": w.masqueTransport() != "auto",
-		"tls":                      map[string]any{"enabled": true, "server_name": warpMasqueSNI},
+		"tls":                      map[string]any{"enabled": true, "server_name": w.masqueSNI()},
 	}
 	if w.PeerPublicKey != "" {
 		doc["peer_public_key"] = w.PeerPublicKey
@@ -234,7 +246,7 @@ func (w *warpIdentity) masqueJSON() string {
 			"private_key":     w.PrivateKey,
 			"peer_public_key": w.PeerPublicKey,
 		},
-		"tls": map[string]any{"server_name": warpMasqueSNI},
+		"tls": map[string]any{"server_name": w.masqueSNI()},
 	}
 	if w.masqueTransport() == "h3" {
 		doc["disable_version_fallback"] = true
@@ -286,6 +298,8 @@ type warpPublic struct {
 	CreatedAt   string `json:"created_at"`
 	Endpoint    string `json:"endpoint"`
 	Transport   string `json:"transport,omitempty"` // MASQUE 传输档位 auto/h3/h2
+	ZeroTrust   bool   `json:"zerotrust,omitempty"`
+	Team        string `json:"team,omitempty"`
 	IPv4        string `json:"ipv4"`
 	IPv6        string `json:"ipv6,omitempty"`
 	AccountType string `json:"account_type,omitempty"`
@@ -300,6 +314,7 @@ func (w *warpIdentity) public() warpPublic {
 	p := warpPublic{
 		ID: w.ID, Name: w.Name, Type: w.Type, CreatedAt: w.CreatedAt, Endpoint: w.Endpoint,
 		IPv4: w.IPv4, IPv6: w.IPv6, AccountType: w.AccountType,
+		ZeroTrust: w.ZeroTrust, Team: w.Team,
 		HasLicense: w.boundLicense() != "", Revocable: w.revocable(), Link: w.link(),
 	}
 	if p.Type == "" {
@@ -390,6 +405,9 @@ func warpNextName(s *warpStore, typ string) string {
 	base := "WARP"
 	if typ == "masque" {
 		base = "WARP-MASQUE"
+	}
+	if typ == "zerotrust" {
+		base = "WARP-ZT"
 	}
 	used := map[string]bool{}
 	for _, n := range s.Nodes {
@@ -1588,6 +1606,12 @@ func handleWarpRegen(w http.ResponseWriter, r *http.Request) {
 	warpStoreMu.Unlock()
 	if old == nil {
 		c.fail(http.StatusOK, "这个 WARP 节点不在了")
+		return
+	}
+	if old.ZeroTrust {
+		// ZeroTrust 身份不能静默重新生成：要重新登录团队粘贴 token，
+		// 走 /api/warp/zerotrust 的 replace_id 流程。
+		c.fail(http.StatusOK, "ZeroTrust 身份重新生成需要重新登录团队粘贴 token，请用「ZeroTrust 注册」流程")
 		return
 	}
 	license := strings.TrimSpace(req.License)

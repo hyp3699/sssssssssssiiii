@@ -4989,6 +4989,26 @@ async function run(name, want, fn){
     link: 'masque://BBB%3D@162.159.198.2:443?transport=h3#WARP-MASQUE',
     json: '{"type":"masque-client"}', throne: 'throne://add/eyJ0eXBlIjoibWFzcXVlIn0'};
   const mkNodes = (o1, o2) => [Object.assign({}, baseW1, o1 || {}), Object.assign({}, baseW2, o2 || {})];
+  // 第三方端点接口（内置快照形态：24/1/12/4）
+  const epItem = (endpoint, country) => ({endpoint, country});
+  const warpEpGroups = {
+    warp_ipv6: [
+      ...Array.from({length: 8}, (_, i) => epItem('[2602:fc59:b0:64::a29f:c60' + i + ']:443', '美国')),
+      ...Array.from({length: 6}, (_, i) => epItem('[2001:67c:2b0:db32::a29f:c60' + i + ']:443', '芬兰')),
+      ...Array.from({length: 4}, (_, i) => epItem('[2001:67c:2960:6464::a29f:c60' + i + ']:443', '德国')),
+      epItem('[2a00:1098:2c::5:a29f:c602]:443', '英国'), epItem('[2a00:1098:2c::5:a29f:c702]:443', '英国'),
+      epItem('[2a00:1098:2b::1:a29f:c602]:443', '荷兰'), epItem('[2a00:1098:2b::1:a29f:c702]:443', '荷兰'),
+      epItem('[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443', '大马'),
+      epItem('[2402:4e20:b00b:7fff:64:ff9b:a29f:c702]:443', '大马'),
+    ],
+    warp_ipv4: [epItem('47.236.6.10:8883', '新加坡')],
+    zt_ipv6: Array.from({length: 12}, (_, i) => epItem('[2602:fc59:b0:64::a29f:c50' + (i % 10) + ']:443', '美国')),
+    zt_ipv4: [epItem('103.192.212.176:443', '日本'), epItem('158.101.89.186:443', '日本'),
+      epItem('152.175.4.12:65534', '香港'), epItem('152.175.4.12:65535', '香港')],
+  };
+  warpEpGroups.warp_ipv6[0] = epItem('[2602:fc59:b0:64::a29f:c602]:443', '美国');
+  responses['api/warp/endpoints'] = {groups: warpEpGroups, updated_at: 0, total: 41, builtin: true, stale: false};
+  responses['api/warp/endpoints/update'] = {groups: warpEpGroups, updated_at: 1766300000, total: 41, builtin: false, stale: false};
 
   ctx.renderWarp(mkNodes());
   const warpHTML = el('#warpnodes').innerHTML;
@@ -5063,6 +5083,8 @@ async function run(name, want, fn){
   ctx.copy = (t, l) => { copied.push([t, l]); };
   await clickWact('w2', 'link');
   await clickWact('w2', 'manage');
+  await new Promise(r => setTimeout(r, 0));
+  await new Promise(r => setTimeout(r, 0));
   assert(el('#warpmanage').classList.contains('open'), '点 WARP 卡片「管理」打开 #warpmanage 弹窗');
   assert(el('#wmName').textContent === 'WARP-MASQUE' && el('#wmTags').innerHTML.includes('MASQUE') &&
     el('#wmTags').innerHTML.includes('WARP+'), '管理弹窗显示名称与类型/套餐标签');
@@ -5076,20 +5098,34 @@ async function run(name, want, fn){
   assert(el('#wmPresets').hidden === false && el('#wmPresets').innerHTML.includes('162.159.198.2:8443') &&
     el('#wmPresets').innerHTML.includes('data-wendpoint="162.159.198.2:443"'), 'MASQUE 管理弹窗保留端点预设');
   const wmPresetsHTML = el('#wmPresets').innerHTML;
-  assert(wmPresetsHTML.includes('地区出口（第三方 NAT64）'), 'MASQUE 预设区有地区出口分组');
-  for(const [label, ep] of [['美国', '[2602:fc59:b0:64::a29f:c602]:443'],
-      ['芬兰', '[2001:67c:2b0:db32::a29f:c602]:443'],
-      ['德国', '[2001:67c:2960:6464::a29f:c602]:443'],
-      ['英国', '[2a00:1098:2c::5:a29f:c602]:443'],
-      ['荷兰', '[2a00:1098:2b::1:a29f:c602]:443'],
-      ['大马', '[2402:4e20:b00b:7fff:64:ff9b:a29f:c602]:443']])
-    assert(wmPresetsHTML.includes('data-wendpoint="' + ep + '"') && wmPresetsHTML.includes('>' + label + '<'),
-      '地区预设按钮：' + label + ' ' + ep);
-  assert(wmPresetsHTML.includes('第三方网关转发') && wmPresetsHTML.includes('不经你的服务器') &&
+  assert(wmPresetsHTML.includes('地区出口（第三方端点）'), 'MASQUE 预设区有地区出口分组');
+  for(const t of ['WARP IPv6（NAT64）（24）', 'WARP IPv4（中继）（1）',
+      'ZeroTrust IPv6（需 ZeroTrust 身份，面板身份用不了）（12）',
+      'ZeroTrust IPv4（需 ZeroTrust 身份，面板身份用不了）（4）'])
+    assert(wmPresetsHTML.includes(t), '第三方端点分组：' + t);
+  assert(wmPresetsHTML.includes('data-wendpoint="[2602:fc59:b0:64::a29f:c602]:443"') &&
+    wmPresetsHTML.includes('>美国1<') && wmPresetsHTML.includes('>美国8<') &&
+    wmPresetsHTML.includes('>芬兰6<') && wmPresetsHTML.includes('>大马2<') &&
+    wmPresetsHTML.includes('data-wendpoint="47.236.6.10:8883"') &&
+    wmPresetsHTML.includes('>新加坡1<'), 'WARP 组国家编号按钮全量渲染');
+  assert((wmPresetsHTML.match(/disabled/g) || []).length === 16 &&
+    !wmPresetsHTML.includes('data-wendpoint="103.192.212.176:443"'),
+    'ZeroTrust 两组 16 个按钮禁用且不可点选');
+  assert(wmPresetsHTML.includes('data-wmact="epupdate"') && wmPresetsHTML.includes('更新端点') &&
+    wmPresetsHTML.includes('内置快照') && wmPresetsHTML.includes('共 41 条'),
+    '端点更新按钮与快照状态显示');
+  assert(wmPresetsHTML.includes('第三方网关/中继转发') && wmPresetsHTML.includes('不经你的服务器') &&
     wmPresetsHTML.includes('真实 IP') && wmPresetsHTML.includes('IPv6') &&
-    wmPresetsHTML.includes('出口国家大致对应、不保证'), '地区预设带第三方网关风险提示');
+    wmPresetsHTML.includes('出口国家大致对应、不保证') &&
+    wmPresetsHTML.includes('面板服务器会访问 masque.pages.dev'), '地区预设带第三方风险与更新来源提示');
   assert(warpCss.includes('#warpmanage .wmregion{flex:1 1 100%') &&
-    warpCss.includes('#warpmanage .wmreghint{'), '地区预设分组整行排布与提示样式（窄屏不溢出）');
+    warpCss.includes('#warpmanage .wmepgroups{max-height:220px;overflow-y:auto'),
+    '地区预设分组整行排布与滚动区样式（窄屏不溢出）');
+  // 手动更新端点
+  await clickWm('epupdate');
+  await new Promise(r => setTimeout(r, 0));
+  assert(el('#wmPresets').innerHTML.includes('更新于') &&
+    el('#wmPresets').innerHTML.includes('共 41 条'), '点更新端点后显示更新时间');
   assert(el('#wmProbe').hidden === true && el('#wmProbeList').innerHTML === '', '管理弹窗初始不展开测速区');
   for(const act of ['throne', 'json', 'link']) await clickWm(act);
   ctx.copy = realCopy;
@@ -5187,8 +5223,35 @@ async function run(name, want, fn){
     sent['api/warp/endpoint'].endpoint === usEP && el('#toast').textContent === 'endpoint 已换',
     '点选地区预设直接调用 /api/warp/endpoint 切换');
   assert(el('#wmEndpoint').value === usEP &&
-    el('#wmPresets').innerHTML.includes('data-wendpoint="' + usEP + '" title="' + usEP + '" class="on">美国<'),
+    el('#wmPresets').innerHTML.includes('data-wendpoint="' + usEP + '" title="' + usEP + '" class="on">美国1<'),
     '地区预设点选后输入框同步且美国按钮高亮');
+
+  // ZeroTrust 身份：官方预设换 ZT 端点，ZT 两组可用、WARP 两组禁用
+  const ztNode = Object.assign({}, baseW2, {id: 'w3', name: 'WARP-ZT', zerotrust: true,
+    team: 'my-team', endpoint: '162.159.197.2:443'});
+  ctx.renderWarp([baseW1, ztNode]);
+  assert(el('#warpnodes').innerHTML.includes('ZeroTrust · my-team'), 'ZT 身份卡片带团队标签');
+  await clickWact('w3', 'manage');
+  await new Promise(r => setTimeout(r, 0));
+  const ztHTML = el('#wmPresets').innerHTML;
+  assert(ztHTML.includes('data-wendpoint="162.159.197.2:443"') &&
+    ztHTML.includes('ZeroTrust IPv6（12）') &&
+    ztHTML.includes('data-wendpoint="103.192.212.176:443"') &&
+    ztHTML.includes('WARP IPv6（NAT64）（需普通 WARP 身份）（24）') &&
+    (ztHTML.match(/disabled/g) || []).length === 25,
+    'ZT 身份预设联动：ZT 组可用、WARP 组 25 个禁用');
+  // ZT 重新生成打开注册弹窗（不静默生成）
+  await clickWm('regen');
+  assert(el('#warpztbox').classList.contains('open') &&
+    el('#warpZTTeam').value === 'my-team' &&
+    el('#warpZTSteps').innerHTML.includes('不能静默生成'),
+    'ZT 重新生成打开粘贴 token 流程');
+  // 注册弹窗元素与步骤文案（web.go 静态 HTML）
+  for(const t of ['id="warpZTNew"', 'id="warpztbox"', 'id="warpZTTeam"', 'id="warpZTLogin"',
+      'id="warpZTToken"', 'id="warpZTGo"', '查看源代码', '60 秒过期',
+      'token 是登录凭证，只用自己的团队', 'token 本身不保存'])
+    assert(webGoWarp.includes(t), 'ZeroTrust 注册弹窗含：' + t);
+  ctx.renderWarp(mkNodes());
 
   // 删除 / 重新生成：直接执行不弹确认窗，toast 逻辑不变，成功/作废后关闭弹窗并刷新列表
   let confirmCalls = 0;

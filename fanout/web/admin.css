@@ -503,6 +503,12 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpmanage .wmregion{flex:1 1 100%;min-width:0;margin-top:4px;border-top:1px dashed var(--line);padding-top:8px}
 #warpmanage .wmregtitle{font-size:11px;color:var(--dim);margin-bottom:6px}
 #warpmanage .wmreghint{font-size:11px;color:var(--dim);line-height:1.5;margin-top:6px;overflow-wrap:anywhere}
+#warpmanage .wmepgroups{max-height:220px;overflow-y:auto;overscroll-behavior:contain;padding-right:2px}
+#warpmanage .wmepgroups .wmregtitle{margin:8px 0 5px}
+#warpmanage .wmepgroups .wmregtitle:first-child{margin-top:0}
+#warpmanage .wmepupd{font-size:11px;padding:2px 9px;min-height:24px;margin-left:8px;border-radius:6px}
+#warpmanage .wmepmeta{margin-left:8px;font-size:11px;color:var(--dim)}
+#warpmanage .wpres button:disabled{opacity:.45;cursor:not-allowed}
 #warpmanage .wprobe{margin-top:10px;border-top:1px dashed var(--line);padding-top:9px}
 #warpmanage .wprobe .wphead{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;min-width:0}
 #warpmanage .wprobe .hint{flex:1;min-width:0;margin:0;line-height:1.5}
