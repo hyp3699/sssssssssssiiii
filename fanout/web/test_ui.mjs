@@ -5270,27 +5270,31 @@ async function run(name, want, fn){
   assert(el('#warpztbox').classList.contains('open') &&
     el('#warpZTTeam').value === 'my-team' &&
     el('#warpZTSteps').innerHTML.includes('不能静默生成'),
-    'ZT 重新生成打开粘贴 token 流程');
+    'ZT 重新生成打开粘贴令牌流程');
   // 注册弹窗元素与步骤文案（web.go 静态 HTML）
   for(const t of ['id="warpZTNew"', 'id="warpztbox"', 'id="warpZTTeam"', 'id="warpZTLogin"',
-      'id="warpZTToken"', 'id="warpZTGo"', '查看源代码', '60 秒过期',
-      'token 是登录凭证，只用自己的团队', 'token 本身不保存',
+      'id="warpZTToken"', 'id="warpZTGo"', '查看源代码', '60 秒过期', '粘贴令牌',
+      '团队名（填域名前缀，如 团队名.cloudflareaccess.com 中的「团队名」）',
+      '令牌是登录凭证，只用自己的团队', '令牌本身不保存',
       'id="warpZTModePaste"', 'id="warpZTModeSvc"', '服务令牌',
+      '客户端 ID（以 .access 结尾）', '客户端密钥',
       'id="warpZTClientID"', 'id="warpZTClientSecret"', 'type="password"'])
     assert(webGoWarp.includes(t), 'ZeroTrust 注册弹窗含：' + t);
-  // 服务令牌方式切换：表单显隐、步骤文案、Secret 说明
+  // 服务令牌方式切换：表单显隐、步骤文案、密钥说明（全中文）
   ctx.setWarpZTMode('service');
   assert(el('#warpZTSvcWrap').hidden === false && el('#warpZTPasteWrap').hidden === true &&
     el('#warpZTModeSvc').classList.contains('on') &&
-    el('#warpZTSteps').innerHTML.includes('Service Auth') &&
-    el('#warpZTSteps').innerHTML.includes('Allow 不行') &&
-    el('#warpZTSteps').innerHTML.includes('non_identity') &&
-    el('#warpZTRisk').textContent.includes('Secret 不保存'),
+    el('#warpZTSteps').innerHTML.includes('访问控制 &gt; 服务凭据 &gt; 服务令牌') &&
+    el('#warpZTSteps').innerHTML.includes('设备配置文件 &gt; 管理') &&
+    el('#warpZTSteps').innerHTML.includes('操作选「服务身份验证」、规则类型选「包括」、选择器选「服务令牌」') &&
+    el('#warpZTSteps').innerHTML.includes('选「允许」不行') &&
+    el('#warpZTSteps').innerHTML.includes('无用户身份') &&
+    el('#warpZTRisk').textContent.includes('客户端密钥不保存'),
     'ZT 服务令牌方式切换与步骤文案');
   ctx.setWarpZTMode('paste');
   assert(el('#warpZTPasteWrap').hidden === false && el('#warpZTSvcWrap').hidden === true &&
     el('#warpZTSteps').innerHTML.includes('60 秒过期'),
-    'ZT 切回粘贴 token 方式');
+    'ZT 切回粘贴令牌方式');
   ctx.renderWarp(mkNodes());
 
   // 删除 / 重新生成：直接执行不弹确认窗，toast 逻辑不变，成功/作废后关闭弹窗并刷新列表

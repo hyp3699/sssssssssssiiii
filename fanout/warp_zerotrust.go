@@ -51,7 +51,7 @@ func validWarpZTTeam(team string) bool {
 func extractWarpZTToken(input string) (string, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
-		return "", fmt.Errorf("先粘贴登录成功页源码或 token")
+		return "", fmt.Errorf("先粘贴登录成功页源码或令牌")
 	}
 	if i := strings.Index(input, "token="); i >= 0 {
 		rest := input[i+len("token="):]
@@ -62,14 +62,14 @@ func extractWarpZTToken(input string) (string, error) {
 	if tok := warpZTJWTRe.FindString(input); tok != "" {
 		return tok, nil
 	}
-	return "", fmt.Errorf("没找到 token：请粘贴登录成功页的完整源码（右键查看源代码全选复制），或 com.cloudflare.warp:// 链接")
+	return "", fmt.Errorf("没找到令牌：请粘贴登录成功页的完整源码（右键查看源代码全选复制），或 com.cloudflare.warp:// 链接")
 }
 
 func validWarpZTClientID(id string) bool {
 	return len(id) <= 128 && warpZTClientIDRe.MatchString(id)
 }
 
-const warpZTSvcDiag = "请检查：令牌是否建对、Device enrollment permissions 是否加了 Action=Service Auth 且 Include 这个令牌的策略（Allow 不行）、团队名是否正确"
+const warpZTSvcDiag = "请检查：服务令牌是否建对、团队和资源 > 设备 > 设备配置文件 > 管理 的「设备注册权限」里是否添加了「操作：服务身份验证」「规则类型：包括」「选择器：服务令牌」的策略（选「允许」不行）、团队名是否正确"
 
 // warpZTFetchJWT 用服务令牌换 enrollment JWT：带 CF-Access-Client-Id/
 // Secret 头 GET https://<team>.cloudflareaccess.com/warp，成功时
@@ -106,7 +106,7 @@ func warpZTFetchJWT(ctx context.Context, team, clientID, secret string) (string,
 				if tok, err := extractWarpZTToken(loc); err == nil {
 					return tok, nil
 				}
-				return "", fmt.Errorf("Cloudflare 跳回的链接里没找到 token")
+				return "", fmt.Errorf("Cloudflare 跳回的链接里没找到令牌")
 			}
 			u, err := url.Parse(loc)
 			if err != nil || (warpZTAccessBase == "" &&
@@ -131,12 +131,12 @@ func warpZTFetchJWT(ctx context.Context, team, clientID, secret string) (string,
 			return "", fmt.Errorf("服务令牌被拒绝（HTTP %d）。%s", resp.StatusCode, warpZTSvcDiag)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return "", fmt.Errorf("换 token 失败（HTTP %d）。%s", resp.StatusCode, warpZTSvcDiag)
+			return "", fmt.Errorf("换令牌失败（HTTP %d）。%s", resp.StatusCode, warpZTSvcDiag)
 		}
 		if tok, err := extractWarpZTToken(string(blob)); err == nil {
 			return tok, nil
 		}
-		return "", fmt.Errorf("回答里没找到 token（可能被送去登录页了）。%s", warpZTSvcDiag)
+		return "", fmt.Errorf("回答里没找到令牌（可能被送去登录页了）。%s", warpZTSvcDiag)
 	}
 	return "", fmt.Errorf("重定向次数过多。%s", warpZTSvcDiag)
 }
@@ -185,7 +185,7 @@ func warpZTRegister(ctx context.Context, team, jwt string) (*warpIdentity, error
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// 错误回答里不含 JWT 本身；仍只回状态码与截断正文。
-		return nil, fmt.Errorf("ZeroTrust 注册失败（HTTP %d），token 可能已过期（60 秒）或团队不对，请重新登录再粘贴一次：%s",
+		return nil, fmt.Errorf("ZeroTrust 注册失败（HTTP %d），令牌可能已过期（60 秒）或团队不对，请重新登录再粘贴一次：%s",
 			resp.StatusCode, trimOut(string(blob)))
 	}
 	// 回答有 result 包裹（wgcf-teams-go 形态）与裸设备对象两种，都认。

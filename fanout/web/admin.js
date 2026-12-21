@@ -4711,15 +4711,15 @@ function setWarpZTMode(mode){
   const pre = warpZTReplaceId
     ? '重新生成 ZeroTrust 身份需要重新验证，不能静默生成；旧身份会先注销作废。<br>' : '';
   if($('#warpZTSteps')) $('#warpZTSteps').innerHTML = pre + (svc
-    ? '1. Zero Trust 后台 Access controls &gt; Service credentials &gt; Service Tokens 建一个令牌（Secret 只显示一次）。<br>'
-      + '2. Team &amp; Resources &gt; Devices &gt; Management 的 Device enrollment permissions 里加策略：Action=Service Auth、Include 刚建的令牌（Allow 不行）。<br>'
-      + '3. 把团队名、Client ID、Client Secret 填下面点「注册」，不用登录抢 60 秒。设备身份是 non_identity，基于用户身份的 Gateway 策略/日志用不了，当出口节点没影响。'
+    ? '1. Zero Trust 后台 &gt; 访问控制 &gt; 服务凭据 &gt; 服务令牌，新建一个服务令牌（客户端密钥只显示一次）。<br>'
+      + '2. 团队和资源 &gt; 设备 &gt; 设备配置文件 &gt; 管理 页面的「设备注册权限」点「管理」，添加策略：操作选「服务身份验证」、规则类型选「包括」、选择器选「服务令牌」（选「允许」不行），保存后将该策略添加到设备注册权限。<br>'
+      + '3. 把团队名、客户端 ID、客户端密钥填到下面点「注册」，不用抢 60 秒登录。设备身份为无用户身份，按用户身份生效的网关策略/日志用不了，只当出口节点没影响。'
     : '1. 填团队名，点「打开登录页」在新标签登录团队（邮箱验证码）。<br>'
-      + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。token 60 秒过期，动作要快。手机上拿不到源码就用「服务令牌」方式。<br>'
+      + '2. 登录成功后在成功页右键 → 查看源代码，全选复制，粘贴到下面。令牌 60 秒过期，动作要快。手机上拿不到源码就用「服务令牌」方式。<br>'
       + '3. 点「注册」，面板用它向 Cloudflare 注册一台 MASQUE 设备。');
   if($('#warpZTRisk')) $('#warpZTRisk').textContent = svc
-    ? '风险提示：Client Secret 是团队凭证，只用自己的团队；面板服务器只用它换一次注册 token，Secret 不保存、不进日志。'
-    : '风险提示：token 是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，token 本身不保存、不进日志。';
+    ? '风险提示：客户端密钥是团队凭证，只用自己的团队；面板服务器只用它换一次注册令牌，客户端密钥不保存、不进日志。'
+    : '风险提示：令牌是登录凭证，只用自己的团队；面板服务器会用它注册一台设备，令牌本身不保存、不进日志。';
 }
 function openWarpZT(replaceNode){
   warpZTReplaceId = replaceNode ? replaceNode.id : '';
@@ -5118,11 +5118,11 @@ function initAdmin(){
       body.client_id = $('#warpZTClientID').value.trim();
       body.client_secret = $('#warpZTClientSecret').value;
       if(!body.client_id.endsWith('.access'))
-        return toast('Client ID 格式不对：应以 .access 结尾', true);
-      if(!body.client_secret) return toast('先填 Client Secret', true);
+        return toast('客户端 ID 格式不对：应以 .access 结尾', true);
+      if(!body.client_secret) return toast('先填客户端密钥', true);
     }else{
       body.token = $('#warpZTToken').value;
-      if(!body.token.trim()) return toast('先粘贴登录成功页源码或 token', true);
+      if(!body.token.trim()) return toast('先粘贴登录成功页源码或令牌', true);
     }
     const d = await withBusy((e && e.currentTarget), () => postJSON('/api/warp/zerotrust', body));
     if($('#warpZTClientSecret')) $('#warpZTClientSecret').value = '';

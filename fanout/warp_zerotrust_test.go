@@ -246,7 +246,7 @@ func TestWarpZTFetchJWT(t *testing.T) {
 	}{
 		{"跳登录页", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/cdn-cgi/access/login/my-team", http.StatusFound)
-		}, "Service Auth"},
+		}, "服务身份验证"},
 		{"403", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 		}, "HTTP 403"},
@@ -255,7 +255,7 @@ func TestWarpZTFetchJWT(t *testing.T) {
 		}, "过大"},
 		{"无 token", func(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte("<html>login</html>"))
-		}, "没找到 token"},
+		}, "没找到令牌"},
 	} {
 		s := httptest.NewServer(tc.handler)
 		warpZTAccessBase = s.URL
