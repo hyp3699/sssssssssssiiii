@@ -70,17 +70,6 @@ main{padding:14px 16px 40px;max-width:1180px;margin:0 auto}
 .empty{border:1px dashed var(--line);border-radius:6px;padding:40px 20px;
   text-align:center;color:var(--dim)}
 .empty button{margin-top:14px}
-.jobs{margin-bottom:12px}
-.job{border:1px solid var(--line);border-radius:6px;background:var(--panel);
-  padding:10px 12px;margin-bottom:8px}
-.job .top{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-.job .top strong{font-weight:600;font-size:12px}
-.steps{display:flex;flex-wrap:wrap;gap:6px}
-.step{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--dim);
-  border:1px solid var(--line);border-radius:3px;padding:2px 7px;background:#0e1116}
-.step.ok{color:var(--ok);border-color:rgba(63,166,107,.35)}
-.step.failed{color:var(--bad);border-color:rgba(194,84,80,.35)}
-.step.running{color:var(--warn);border-color:rgba(201,144,58,.35)}
 .spin{animation:rot 1s linear infinite;transform-origin:center}
 @keyframes rot{to{transform:rotate(360deg)}}
 .links{display:flex;gap:14px;margin-right:4px}

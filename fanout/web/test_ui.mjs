@@ -5919,3 +5919,93 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     'Snell 提交体不含流量上限但含到期天数');
   ctx.fetch = realFetchQuota;
 }
+
+// ---- 删掉出口任务进度卡片 #jobs + 出口删除按连接状态区分是否确认 ----
+{
+  const webGoJobs = fs.readFileSync('web.go', 'utf8');
+  const appSrcJobs = fs.readFileSync('web/app.js', 'utf8');
+  const appCssJobs = fs.readFileSync('web/app.css', 'utf8');
+  const adminCssJobs = fs.readFileSync('web/admin.css', 'utf8');
+  assert(!webGoJobs.includes('id="jobs"') && !webGoJobs.includes('class="jobs"'), '页面不再包含 #jobs 出口任务进度卡片');
+  assert(!appSrcJobs.includes('renderJobs') && !appSrcJobs.includes('/api/jobs') && !appSrcJobs.includes('data-job'),
+    'app.js 不再渲染/轮询/点击处理 #jobs 任务卡片');
+  assert(!/\.jobs\{/.test(appCssJobs) && !/\.job\{/.test(appCssJobs) && !/\.steps\{/.test(appCssJobs) && !/\.step\{/.test(appCssJobs) &&
+    !/\.jobs\{/.test(adminCssJobs) && !/\.job\{/.test(adminCssJobs), 'app.css / admin.css 无 #jobs 专用冗余样式');
+  assert(appSrcJobs.includes('/api/provision'), '新建出口仍调用 /api/provision');
+
+  const realFetchStop = ctx.fetch;
+  const realConfirmStop = ctx.confirmBox;
+  const stopReqs = [];
+  const emptyExitsView = {exits: [], rules: [], inbounds: [], panel: '', backend: '', public_ip: ''};
+  ctx.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('api/stop')) {
+      stopReqs.push(u);
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }
+    if (u === 'api/exits') return {ok: true, status: 200, json: async () => emptyExitsView};
+    if (u === 'api/users') return {ok: true, status: 200, json: async () => ({users: [], traffic_ready: true, speed_ready: true})};
+    return {ok: true, status: 200, json: async () => ({})};
+  };
+  const setExitsView = exits => vm.runInContext('view = ' + JSON.stringify(Object.assign({}, emptyExitsView, {exits})) + '; viewStale = false;', ctx);
+  const stopBtn = slot => {
+    const b = {dataset: {stop: String(slot)}, disabled: false};
+    b.closest = sel => sel === '[data-stop]' ? b : sel === '#list' ? {} : null;
+    return b;
+  };
+  let confirmCalls = [];
+
+  // 已连通出口：先弹 compact 确认框；取消不发 /api/stop、不禁用按钮
+  setExitsView([{slot: 1, status: 'up', label: '🇯🇵 日本', host: 'jp.example.com'}]);
+  confirmCalls = [];
+  stopReqs.length = 0;
+  ctx.confirmBox = async (text, compact) => { confirmCalls.push({text, compact}); return false; };
+  const bUpCancel = stopBtn(1);
+  await fireClick(bUpCancel);
+  await flush(10);
+  assert(confirmCalls.length === 1 && confirmCalls[0].compact === true,
+    '已连通（up）出口点停止先弹 compact 确认框');
+  assert(confirmCalls[0].text.includes('确定删除已连通的出口') && confirmCalls[0].text.includes('🇯🇵 日本'),
+    '已连通出口确认框文案带出口标识');
+  assert(stopReqs.length === 0 && bUpCancel.disabled === false, '确认框点取消不发 /api/stop，按钮不禁用');
+
+  // 已连通出口：点确定后禁用按钮并发 /api/stop
+  setExitsView([{slot: 3, status: 'up', ip: '5.6.7.8', label: '🇺🇸 美国', host: 'us.example.com'}]);
+  confirmCalls = [];
+  stopReqs.length = 0;
+  ctx.confirmBox = async (text, compact) => { confirmCalls.push({text, compact}); return true; };
+  const bUpOk = stopBtn(3);
+  await fireClick(bUpOk);
+  await flush(10);
+  assert(confirmCalls.length === 1 && confirmCalls[0].text.includes('5.6.7.8'), '已连通出口确认框优先显示出口 IP');
+  assert(stopReqs.length === 1 && stopReqs[0] === 'api/stop?slot=3' && bUpOk.disabled === true,
+    '已连通出口确认后禁用按钮并发 /api/stop');
+
+  // 未连通（starting / failed / stopped）：不弹确认框，直接发 /api/stop
+  for (const st of ['starting', 'failed', 'stopped']) {
+    setExitsView([{slot: 2, status: st, label: '🇺🇸 美国', host: 'us.example.com'}]);
+    confirmCalls = [];
+    stopReqs.length = 0;
+    ctx.confirmBox = async (text, compact) => { confirmCalls.push({text, compact}); return false; };
+    const b = stopBtn(2);
+    await fireClick(b);
+    await flush(10);
+    assert(confirmCalls.length === 0, st + ' 状态的出口点停止不弹确认框');
+    assert(stopReqs.length === 1 && stopReqs[0] === 'api/stop?slot=2' && b.disabled === true,
+      st + ' 状态的出口直接禁用按钮并发 /api/stop');
+  }
+
+  // 找不到对应出口（view.exits 里已没有该 slot）：同样不弹确认框，直接发 /api/stop
+  setExitsView([]);
+  confirmCalls = [];
+  stopReqs.length = 0;
+  ctx.confirmBox = async (text, compact) => { confirmCalls.push({text, compact}); return false; };
+  const bGone = stopBtn(9);
+  await fireClick(bGone);
+  await flush(10);
+  assert(confirmCalls.length === 0 && stopReqs.length === 1 && stopReqs[0] === 'api/stop?slot=9',
+    '找不到出口记录时点停止不弹确认框，直接发 /api/stop');
+
+  ctx.fetch = realFetchStop;
+  ctx.confirmBox = realConfirmStop;
+}

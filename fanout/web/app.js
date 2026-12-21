@@ -414,24 +414,6 @@ $('#uexpdel').onclick = async e => {
 };
 
 // ---- 入站（只读） ----
-function renderJobs(jobs){
-  const box = $('#jobs');
-  box.innerHTML = jobs.map(j => {
-    const steps = j.steps.map(s => {
-      const ic = {ok:ICON.ok, failed:ICON.bad, running:ICON.run}[s.status] || ICON.wait;
-      const t = s.detail ? s.label + ' — ' + s.detail : s.label;
-      return '<span class="step ' + s.status + '" title="' + esc(t) + '">' + ic
-        + esc(s.status === 'ok' && s.detail ? s.detail : s.label) + '</span>';
-    }).join('');
-    const close = j.status === 'running' ? ''
-      : '<button class="icon" data-job="' + esc(j.id) + '" title="关闭">' + ICON.x + '</button>';
-    return '<div class="job"><div class="top"><strong>' + esc(j.summary) + '</strong>'
-      + '<span class="count">' + j.done + '/' + j.total + '</span>'
-      + '<span class="spacer"></span>' + close + '</div>'
-      + '<div class="steps">' + steps + '</div></div>';
-  }).join('');
-}
-
 async function poll(){
   const gen = srvGen;
   try{
@@ -455,7 +437,6 @@ async function poll(){
   }
   if(srvStale(gen)) return;
   try{ const u = await api('/api/users'); if(!srvStale(gen)){ users = u; renderUsers(); } }catch(e){}
-  try{ const j = await api('/api/jobs'); if(!srvStale(gen)) renderJobs(j || []); }catch(e){}
 }
 
 // ---- 新建向导 ----
@@ -606,12 +587,19 @@ $('#go').onclick = async e => {
 // 以前在节点弹窗、凭证框里也用了 data-cred，document 级的 closest('[data-cred]')
 // 会把那些按钮也当成出口凭据按钮，弹假的“这个出口不在了”。admin.js 那边
 // 已改名（data-uuid-rotate / data-cred-act），这里再收窄一层：即使以后
-// 哪个页面又冒出同名属性，不在 #list 里也不认。data-job 不收窄，它在 #jobs 里。
+// 哪个页面又冒出同名属性，不在 #list 里也不认。
 document.addEventListener('click', async e => {
   const stop = e.target.closest('[data-stop]');
   if(stop && stop.closest('#list')){
+    const slot = stop.dataset.stop;
+    const exitItem = (view.exits || []).find(x => String(x.slot) === String(slot));
+    // 已连通的出口删掉会断掉正在走它的流量：先确认；未连通（连接中/失败/已停止）直接删。
+    if(exitItem && exitItem.status === 'up'){
+      const name = exitItem.ip || exitItem.label || ('#' + slot);
+      if(!(await confirmBox('确定删除已连通的出口 ' + name + '？', true))) return;
+    }
     stop.disabled = true;
-    try{ await api('/api/stop?slot=' + stop.dataset.stop, {method:'POST'}); }
+    try{ await api('/api/stop?slot=' + slot, {method:'POST'}); }
     catch(err){ toast(err.message, true); }
     poll();
     return;
@@ -630,13 +618,6 @@ document.addEventListener('click', async e => {
   if(cred && cred.closest('#list')){ openCred(Number(cred.dataset.cred)); return; }
   const ovpn = e.target.closest('[data-ovpn]');
   if(ovpn && ovpn.closest('#list')){ openExitExport(Number(ovpn.dataset.ovpn), ovpn); return; }
-  const job = e.target.closest('[data-job]');
-  if(job){
-    try{ await api('/api/jobs/dismiss?id=' + job.dataset.job, {method:'POST'}); }
-    catch(err){ toast('关闭失败：' + err.message, true); }
-    poll();
-    return;
-  }
 });
 
 $('#stopall').onclick = async e => {

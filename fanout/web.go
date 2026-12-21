@@ -118,8 +118,6 @@ const indexTemplate = `<!DOCTYPE html>
 </nav>
 
 <main>
-  <div class="jobs" id="jobs"></div>
-
   <section class="pane on" id="pane-tunnels">
   <div class="bar">
     <h2>出口</h2>
