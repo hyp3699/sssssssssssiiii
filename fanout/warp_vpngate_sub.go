@@ -368,9 +368,9 @@ func ovpnToThroneProfile(raw, name string) (map[string]any, error) {
 	if network != "" {
 		doc["network"] = network
 	}
-	if cipher != "" {
-		doc["cipher"] = cipher
-	}
+	// 不写 doc["cipher"]：上面要求必须有 <ca>，生成的都是 TLS 模式；
+	// Throne 的校验只允许静态密钥模式用 Cipher，TLS 模式必须列在
+	// data_ciphers（否则导入报「只有静态密钥模式使用 Cipher」）。
 	if len(dataCiphers) > 0 {
 		doc["data_ciphers"] = dataCiphers
 	}
@@ -803,6 +803,35 @@ func handleVPNGateSubResetToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.ok(vpngateSubPayload(r))
+}
+
+// handleVPNGateSubDelete 删除订阅（v1.7.86）：先清理我们加的 Nginx 配置
+// （失败回滚并返回错误，不动状态），再删 warp-vpngate-sub.json（旧令牌立即
+// 失效、域名与勾选清空），最后返回一份全新的默认状态（新令牌 + 开关关闭）。
+func handleVPNGateSubDelete(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	nginxMessage := ""
+	if changed, msg, err := cleanupWarpSubNginx(); err != nil {
+		c.fail(http.StatusOK, "%s", err.Error())
+		return
+	} else if changed {
+		nginxMessage = msg
+	}
+	vpngateSubMu.Lock()
+	if p := vpngateSubPath(); p != "" {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			vpngateSubMu.Unlock()
+			c.fail(http.StatusOK, "删除订阅状态失败：%s", err.Error())
+			return
+		}
+	}
+	vpngateSubMu.Unlock()
+	payload := vpngateSubPayload(r)
+	payload["nginx_message"] = nginxMessage
+	c.ok(payload)
 }
 
 // sortVPNGateSubNodes 按速度降序（缓存写入前已是，留作测试/兜底）。

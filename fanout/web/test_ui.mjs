@@ -5093,21 +5093,25 @@ async function run(name, want, fn){
     subBlock.includes('class="subcheck subenable"'), '订阅开关默认关闭并放在顶部醒目位置');
   assert(subBlock.includes('<textarea id="warpSubURL" readonly rows="2"'), '订阅链接用可换行只读 textarea，手机上不被横向截断');
   assert(subBlock.includes('id="warpSubReset"') && !subBlock.includes('id="warpSubReset" hidden') &&
+    subBlock.includes('<button class="danger" id="warpSubDelete">删除订阅</button>') &&
     subBlock.includes('id="warpSubRefresh"') && subBlock.includes('id="warpSubSave"') &&
     subBlock.includes('data-close="warpsubbox">关闭<') && subBlock.includes('id="warpSubCopy"'),
-    '底栏有 重置令牌 / 刷新出口 / 保存 / 关闭 / 复制订阅链接');
-  assert(subBlock.indexOf('id="warpSubReset"') < subBlock.indexOf('id="warpSubRefresh"') &&
+    '底栏有 重置令牌 / 删除订阅 / 刷新出口 / 保存 / 关闭 / 复制订阅链接');
+  assert(subBlock.indexOf('id="warpSubReset"') < subBlock.indexOf('id="warpSubDelete"') &&
+    subBlock.indexOf('id="warpSubDelete"') < subBlock.indexOf('id="warpSubRefresh"') &&
     subBlock.indexOf('id="warpSubRefresh"') < subBlock.indexOf('id="warpSubSave"') &&
     subBlock.indexOf('id="warpSubSave"') < subBlock.indexOf('data-close="warpsubbox">关闭<') &&
     subBlock.indexOf('data-close="warpsubbox">关闭<') < subBlock.indexOf('id="warpSubCopy"'),
-    '底栏按钮顺序：重置令牌 → 刷新出口 → 保存 → 关闭 → 复制订阅链接');
+    '底栏按钮顺序：重置令牌 → 删除订阅 → 刷新出口 → 保存 → 关闭 → 复制订阅链接');
   assert(subBlock.includes('前置代理') && subBlock.includes('不设前置代理，出口是直连的'),
     '订阅小窗写明前置代理链式一步');
   assert(warpCss.includes('#warpsubbox #warpSubURL{') && warpCss.includes('word-break:break-all;overflow-wrap:anywhere') &&
     warpCss.includes('#warpsubbox .subenable{') && warpCss.includes('#warpsubbox .subenable input{width:24px;height:24px}'),
     '单页订阅样式：链接完整换行、顶部开关加大好点');
   assert(warpCss.includes('#warpsubbox .sheet .foot>button{flex:1 1 calc(50% - 4px)'),
-    '订阅小窗底栏 5 个按钮手机窄屏两列换行不溢出');
+    '订阅小窗底栏多按钮手机窄屏两列换行不溢出');
+  assert(warpCss.includes('#warpsubbox .sheet .foot>#warpSubDelete{color:#e58e8a;border-color:rgba(194,84,80,.35)}'),
+    '删除订阅按钮为警示色（danger）');
   assert(warpCss.includes('#warpsubbox #warpSubDomainHint{') && warpCss.includes('#warpsubbox #warpSubDomainHint.bad{color:var(--bad)}'),
     '域名状态提示单行紧凑，无证书时用警示色');
 
@@ -5214,6 +5218,148 @@ async function run(name, want, fn){
     toggleSent['api/warp/vpngate-sub/config'].enabled === false &&
     el('#warpSubEnabled').checked === false && el('#toast').textContent === '订阅已关闭',
     '顶部开关单独切换只提交 enabled，关闭后仍保留链接');
+
+  // v1.7.86：勾选回弹——取消一个单项同步取消「全部」，partial 存 custom，全不选存 none
+  const panelItems = [
+    {key: 'a.json', label: '节点A', protocol: 'vless', links: 1},
+    {key: 'b.json', label: '节点B', protocol: 'vless', links: 1},
+  ];
+  const exitCountries = [{code: 'JP', count: 2}, {code: 'US', count: 1}];
+  responses['api/warp/vpngate-sub'] = subUrlPayload({
+    enabled: true, panel_mode: 'all', panel_items: panelItems,
+    exit_mode: 'all', exit_countries: exitCountries,
+  });
+  await ctx.openWarpSub();
+  assert(el('#warpSubPanelAll').checked === true && el('#warpSubExitAll').checked === true,
+    'all 模式默认勾选「全部端点」/「全部出口」');
+  assert(el('#warpSubPanelList').innerHTML.includes('value="a.json" checked') &&
+    el('#warpSubPanelList').innerHTML.includes('value="b.json" checked') &&
+    el('#warpSubExitList').innerHTML.includes('value="JP" checked') &&
+    el('#warpSubExitList').innerHTML.includes('value="US" checked'), 'all 模式所有单项都勾上');
+
+  const mkCheck = (cls, value, checked) => {
+    const c = ctx.document.createElement();
+    c.classList.add(cls); c.value = value; c.checked = checked;
+    return c;
+  };
+  let panelChecks = [mkCheck('warpSubPanelItem', 'a.json', true), mkCheck('warpSubPanelItem', 'b.json', true)];
+  let exitChecks = [mkCheck('warpSubExitItem', 'JP', true), mkCheck('warpSubExitItem', 'US', true)];
+  const realQSA2 = ctx.document.querySelectorAll;
+  ctx.document.querySelectorAll = (sel) => {
+    if(sel === '.warpSubPanelItem:not(:disabled)') return panelChecks;
+    if(sel === '.warpSubExitItem') return exitChecks;
+    return [];
+  };
+  const fireChange = (target) => {
+    for(const [t, fn] of docListeners) if(t === 'change') fn({target});
+  };
+  panelChecks[1].checked = false;
+  fireChange(panelChecks[1]);
+  exitChecks[1].checked = false;
+  fireChange(exitChecks[1]);
+  assert(el('#warpSubPanelAll').checked === false && el('#warpSubExitAll').checked === false,
+    '取消一个端点/出口单项会同步取消「全部端点」/「全部出口」');
+
+  // 部分勾选保存：提交 custom，重渲染后未勾选的保持未勾选
+  const sentPartial = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ sentPartial[url] = JSON.parse(opts.body); }catch(e){} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: true, panel_mode: 'custom', panel_keys: ['a.json'], panel_items: panelItems,
+    exit_mode: 'custom', exit_countries_sel: ['JP'], exit_countries: exitCountries,
+  });
+  await el('#warpSubSave').onclick();
+  ctx.fetch = realFetchSub;
+  assert(sentPartial['api/warp/vpngate-sub/config'].panel_mode === 'custom' &&
+    sentPartial['api/warp/vpngate-sub/config'].panel_keys.length === 1 &&
+    sentPartial['api/warp/vpngate-sub/config'].panel_keys[0] === 'a.json' &&
+    sentPartial['api/warp/vpngate-sub/config'].exit_mode === 'custom' &&
+    sentPartial['api/warp/vpngate-sub/config'].exit_countries.join(',') === 'JP',
+    '取消部分单项后保存发送 custom 与只选中的项（不再发 all）');
+  assert(el('#warpSubPanelAll').checked === false && el('#warpSubExitAll').checked === false &&
+    el('#warpSubPanelList').innerHTML.includes('value="a.json" checked') &&
+    !el('#warpSubPanelList').innerHTML.includes('value="b.json" checked') &&
+    el('#warpSubExitList').innerHTML.includes('value="JP" checked') &&
+    !el('#warpSubExitList').innerHTML.includes('value="US" checked'),
+    '保存后重渲染：选中项保持勾选，取消的项保持未勾选（不回弹）');
+
+  // 全部取消：保存发送 none，重渲染后全部保持未勾选
+  panelChecks = [mkCheck('warpSubPanelItem', 'a.json', false), mkCheck('warpSubPanelItem', 'b.json', false)];
+  exitChecks = [mkCheck('warpSubExitItem', 'JP', false), mkCheck('warpSubExitItem', 'US', false)];
+  fireChange(panelChecks[0]);
+  fireChange(exitChecks[0]);
+  const sentNone = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ sentNone[url] = JSON.parse(opts.body); }catch(e){} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: true, panel_mode: 'none', panel_keys: [], panel_items: panelItems,
+    exit_mode: 'none', exit_countries_sel: [], exit_countries: exitCountries,
+  });
+  await el('#warpSubSave').onclick();
+  ctx.fetch = realFetchSub;
+  assert(sentNone['api/warp/vpngate-sub/config'].panel_mode === 'none' &&
+    sentNone['api/warp/vpngate-sub/config'].exit_mode === 'none' &&
+    sentNone['api/warp/vpngate-sub/config'].panel_keys.length === 0 &&
+    sentNone['api/warp/vpngate-sub/config'].exit_countries.length === 0,
+    '全部取消保存发送 none 与空列表');
+  assert(el('#warpSubPanelAll').checked === false && el('#warpSubExitAll').checked === false &&
+    !el('#warpSubPanelList').innerHTML.includes(' checked') &&
+    !el('#warpSubExitList').innerHTML.includes(' checked'),
+    'none 模式重渲染后所有单项保持未勾选（不会被回弹勾上）');
+
+  // 再勾回一个时「全部」仍保持未勾选；全勾上才重新勾回「全部」
+  panelChecks[0].checked = true;
+  fireChange(panelChecks[0]);
+  assert(el('#warpSubPanelAll').checked === false, '只勾一个时「全部端点」保持未勾选');
+  panelChecks[1].checked = true;
+  fireChange(panelChecks[1]);
+  assert(el('#warpSubPanelAll').checked === true, '全部勾上时「全部端点」勾回');
+  ctx.document.querySelectorAll = realQSA2;
+
+  // 删除订阅：先弹 confirmBox；取消不发请求；确认后调 delete 并清理界面
+  responses['api/warp/vpngate-sub'] = subUrlPayload({enabled: true,
+    domain_info: subDomainInfo({attachStatus: 'nginx_ready', attachLabel: '已有 Nginx · 已挂接 /sub-warp/'}),
+    panel_items: panelItems, exit_countries: exitCountries});
+  await ctx.openWarpSub();
+  const sentDelete = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ sentDelete[url] = JSON.parse(opts.body); }catch(e){} }
+    return realFetchSub(url, opts);
+  };
+  const prevConfirm = ctx.confirmBox;
+  const delAsks = [];
+  let delAnswer = false;
+  ctx.confirmBox = async (text, compact) => { delAsks.push({text, compact}); return delAnswer; };
+  const delP1 = el('#warpSubDelete').onclick();
+  await delP1;
+  assert(delAsks.length === 1 && delAsks[0].text.includes('删除订阅') &&
+    delAsks[0].text.includes('/sub-warp/') &&
+    !sentDelete['api/warp/vpngate-sub/delete'] && el('#warpsubbox').classList.contains('open'),
+    '删除订阅先弹 confirmBox（说明会清理 /sub-warp/ 配置），点取消不调接口、弹窗不关');
+  responses['api/warp/vpngate-sub/delete'] = subUrlPayload({
+    enabled: false, domain: 'fanout.example.com', panel_items: panelItems, exit_countries: exitCountries,
+    panel_mode: 'all', panel_keys: [], exit_mode: 'all', exit_countries_sel: [],
+    url: 'https://fanout.example.com/sub-warp/newtoken1234567890abcdef',
+    nginx_message: '已清理 Nginx 中的 /sub-warp/ 配置（站点 1 个、挂接 1 处）',
+  });
+  delAnswer = true;
+  await el('#warpSubDelete').onclick();
+  ctx.confirmBox = prevConfirm;
+  ctx.fetch = realFetchSub;
+  assert(delAsks.length === 2 && sentDelete['api/warp/vpngate-sub/delete'] &&
+    typeof sentDelete['api/warp/vpngate-sub/delete'] === 'object',
+    '确认后 POST /api/warp/vpngate-sub/delete');
+  assert(el('#warpSubEnabled').checked === false &&
+    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/newtoken1234567890abcdef' &&
+    el('#warpSubPanelAll').checked === true && el('#warpSubExitAll').checked === true,
+    '删除后界面重渲染为干净默认状态');
+  assert(!el('#warpsubbox').classList.contains('open') &&
+    el('#toast').textContent === '已删除订阅 · 已清理 Nginx 中的 /sub-warp/ 配置（站点 1 个、挂接 1 处）',
+    '删除成功关闭弹窗并带 nginx_message 提示已删除订阅');
   ctx.closeModal('warpsubbox');
 
   const clickWact = async (wid, act) => {

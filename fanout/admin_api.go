@@ -217,6 +217,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/vpngate-sub/select", handleVPNGateSubSelect)
 	mux.HandleFunc("/api/warp/vpngate-sub/reset-token", handleVPNGateSubResetToken)
 	mux.HandleFunc("/api/warp/vpngate-sub/config", handleVPNGateSubConfig)
+	mux.HandleFunc("/api/warp/vpngate-sub/delete", handleVPNGateSubDelete)
 	// Reality 偷自己伪装站（测速/File Browser/Cloudreve 三选一）
 	mux.HandleFunc("/api/selfsteal", handleSelfSteal)
 	mux.HandleFunc("/api/selfsteal/enable", handleSelfStealEnable)

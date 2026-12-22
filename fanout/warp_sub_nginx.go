@@ -665,3 +665,165 @@ func applyWarpSubNginx(domain string, r *http.Request) (action, message string, 
 		return "", "", fmt.Errorf("域名 %s 既没有 Nginx 站点也没有可用证书，请先申请证书或换一个域名", d)
 	}
 }
+
+// isWarpSubManagedInclude 判断 include 目标是否是我们托管的 /subwarp/ 片段。
+func isWarpSubManagedInclude(arg string) bool {
+	a := filepath.Clean(strings.Trim(strings.TrimSpace(arg), "\"'"))
+	if a == "" {
+		return false
+	}
+	dir := filepath.Clean(warpSubSnippetDir())
+	if a == dir || strings.HasPrefix(a, dir+string(os.PathSeparator)) {
+		return true
+	}
+	return strings.Contains(a, "/subwarp/")
+}
+
+// removeWarpSubIncludesFromText 去掉文本里我们注入的 /subwarp/ include 行，
+// 返回新文本与去掉的条数。指令独占一行时连整行（含换行）一起删，其它内容原样保留。
+func removeWarpSubIncludesFromText(text string) (string, int) {
+	parsed, err := parseNginxConf(text)
+	if err != nil {
+		return text, 0
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for _, d := range parsed.Directives {
+		if d.Name != "include" || len(d.Args) == 0 || !isWarpSubManagedInclude(d.Args[0]) {
+			continue
+		}
+		start, end := d.Start, d.End
+		ls := strings.LastIndexByte(text[:start], '\n') + 1
+		if strings.TrimSpace(text[ls:start]) == "" {
+			start = ls
+		}
+		if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+			if strings.TrimSpace(text[end:end+nl]) == "" {
+				end = end + nl + 1
+			}
+		} else if strings.TrimSpace(text[end:]) == "" {
+			end = len(text)
+		}
+		spans = append(spans, span{start, end})
+	}
+	if len(spans) == 0 {
+		return text, 0
+	}
+	var b strings.Builder
+	last := 0
+	for _, sp := range spans {
+		if sp.start < last {
+			continue
+		}
+		b.WriteString(text[last:sp.start])
+		last = sp.end
+	}
+	b.WriteString(text[last:])
+	return b.String(), len(spans)
+}
+
+// isWarpSubSiteConf 确认是 createWarpSubNginxSite 生成的专属站点（只认我们的
+// 标记 + /sub-warp/ 片段引用），同名但内容不是我们写的文件绝不动。
+func isWarpSubSiteConf(text string) bool {
+	return strings.Contains(text, "fanout WARP + VPN Gate 出口订阅站点") &&
+		strings.Contains(text, "/subwarp/")
+}
+
+// writeWarpSubNginxCleanup 改动 Nginx 配置：装了 nginx 就走 nginx -t + reload
+// 并在失败时回滚原文件；没装 nginx 时没有可验证/重载的服务，直接改文件。
+func writeWarpSubNginxCleanup(path string, data []byte, remove bool) error {
+	if !nginxInstalled() {
+		if remove {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		return writeFileAtomic(path, data, 0644)
+	}
+	return writeNginxVerified(path, data, remove)
+}
+
+// cleanupWarpSubNginx 移除为 /sub-warp/ 建/改的所有 Nginx 配置：
+//  1. conf.d 里我们生成的 warp-sub-*.conf 专属站点；
+//  2. 已有站点里我们注入的 include .../subwarp/...; 行；
+//  3. subwarp/ 下已不再被任何站点引用的托管片段（含空目录）。
+//
+// 只碰带我们标记或 /subwarp/ 路径的配置，不动其它站点；每一步失败都回滚，
+// 片段留到最后删（前面失败时 include 还在引用它）。返回（是否改动、提示、错误）。
+func cleanupWarpSubNginx() (bool, string, error) {
+	lp := panelPaths()
+	changed := false
+	sites, hooks := 0, 0
+	if entries, err := os.ReadDir(lp.NginxConfDir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasPrefix(name, "warp-sub-") || !strings.HasSuffix(name, ".conf") {
+				continue
+			}
+			path := filepath.Join(lp.NginxConfDir, name)
+			blob, ok, err := readFileIfExists(path)
+			if err != nil {
+				return changed, "", err
+			}
+			if !ok || !isWarpSubSiteConf(string(blob)) {
+				continue
+			}
+			if err := writeWarpSubNginxCleanup(path, nil, true); err != nil {
+				return changed, "", fmt.Errorf("移除站点 %s 失败：%v", name, err)
+			}
+			changed = true
+			sites++
+		}
+	}
+	for _, path := range warpSubNginxScanFiles() {
+		blob, ok, err := readFileIfExists(path)
+		if err != nil || !ok {
+			continue
+		}
+		newText, n := removeWarpSubIncludesFromText(string(blob))
+		if n == 0 || newText == string(blob) {
+			continue
+		}
+		if err := writeWarpSubNginxCleanup(path, []byte(newText), false); err != nil {
+			return changed, "", fmt.Errorf("清理 %s 的 /sub-warp/ 挂接失败：%v", filepath.Base(path), err)
+		}
+		changed = true
+		hooks += n
+	}
+	// 片段：仍被任何扫描到的站点引用就留着，不再引用才删。
+	var remain []string
+	for _, path := range warpSubNginxScanFiles() {
+		if blob, ok, err := readFileIfExists(path); err == nil && ok {
+			remain = append(remain, string(blob))
+		}
+	}
+	snippetDir := warpSubSnippetDir()
+	if entries, err := os.ReadDir(snippetDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "warp-sub-") || !strings.HasSuffix(e.Name(), ".conf") {
+				continue
+			}
+			path := filepath.Join(snippetDir, e.Name())
+			referenced := false
+			for _, text := range remain {
+				if strings.Contains(text, filepath.Clean(path)) {
+					referenced = true
+					break
+				}
+			}
+			if referenced {
+				continue
+			}
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return changed, "", fmt.Errorf("删除托管片段 %s 失败：%v", e.Name(), err)
+			}
+			changed = true
+		}
+		_ = os.Remove(snippetDir) // 空了就顺手删掉目录
+	}
+	if !changed {
+		return false, "", nil
+	}
+	return true, fmt.Sprintf("已清理 Nginx 中的 /sub-warp/ 配置（站点 %d 个、挂接 %d 处）", sites, hooks), nil
+}

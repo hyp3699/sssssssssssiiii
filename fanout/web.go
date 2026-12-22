@@ -1349,6 +1349,7 @@ const indexTemplate = `<!DOCTYPE html>
     </div>
     <div class="foot">
       <button class="danger" id="warpSubReset">重置令牌</button>
+      <button class="danger" id="warpSubDelete">删除订阅</button>
       <button id="warpSubRefresh">刷新出口</button>
       <span class="spacer"></span>
       <button id="warpSubSave">保存</button>

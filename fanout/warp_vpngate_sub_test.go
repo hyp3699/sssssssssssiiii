@@ -52,8 +52,13 @@ func TestOvpnToThroneProfile(t *testing.T) {
 	if len(servers) != 1 || servers[0]["server"] != "203.0.113.7" || servers[0]["server_port"] != 1194 {
 		t.Fatalf("servers 不对: %+v", servers)
 	}
-	if doc["network"] != "udp" || doc["cipher"] != "AES-128-CBC" || doc["auth"] != "SHA1" {
-		t.Fatalf("network/cipher/auth 不对: %+v", doc)
+	if doc["network"] != "udp" || doc["auth"] != "SHA1" {
+		t.Fatalf("network/auth 不对: %+v", doc)
+	}
+	// v1.7.86：TLS 模式不能带顶层 cipher（Throne 导入会报「只有静态密钥模式使用 Cipher」），
+	// 老算法只能放进 data_ciphers。
+	if _, has := doc["cipher"]; has {
+		t.Fatalf("TLS 模式不应写顶层 cipher: %+v", doc)
 	}
 	dc := doc["data_ciphers"].([]string)
 	if len(dc) != 1 || dc[0] != "AES-128-CBC" {
@@ -335,5 +340,87 @@ func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 	out = cfg(`{"enabled":false}`)
 	if out["enabled"] != false || out["domain"] != "sub.example.com" {
 		t.Fatalf("关开关后设置应保留: %+v", out)
+	}
+}
+
+// v1.7.86：panel_mode / exit_mode 为 none 时必须原样保存，生成订阅时
+// 确实产出 0 条面板节点 / 0 条出口（只剩 WARP 直连），不能回落到 all。
+func TestVPNGateSubNoneModesPersistAndEmitNothing(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-reality-1.json", vlessRealitySample)
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-reality-1.txt"),
+		[]byte("vless://u@node.example.com:23456?security=reality#节点A\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	warp := &warpIdentity{
+		ID: "w1", Name: "WARP", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{warp}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exits := []vpngateSubNode{
+		{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Residential: true, Config: testOVPN},
+		{HostName: "b", IP: "203.0.113.8", CountryCode: "US", Config: testOVPN},
+	}
+	// all：1 条 WARP 直连 + 1 条面板节点 + 2 条出口。
+	allLines, _ := buildVPNGateSubLines(warp, exits, &vpngateSubState{PanelMode: "all", ExitMode: "all"})
+	if len(allLines) != 4 {
+		t.Fatalf("all 模式应 4 行（1 直连 + 1 面板 + 2 出口），得到 %d: %v", len(allLines), allLines)
+	}
+
+	post := func(body string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/config", strings.NewReader(body))
+		r.Host = "panel.example.com"
+		handleVPNGateSubConfig(rec, r)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if out["error"] != nil {
+			t.Fatalf("保存失败: %v", out["error"])
+		}
+		return out
+	}
+	out := post(`{"panel_mode":"custom","panel_keys":["vless-reality-1.json"],"exit_mode":"custom","exit_countries":["JP"]}`)
+	if out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
+		t.Fatalf("custom 模式回显不对: %+v", out)
+	}
+	customLines, _ := buildVPNGateSubLines(warp, exits, loadVPNGateSubLocked())
+	if len(customLines) != 3 { // 1 直连 + 1 面板 + 1 出口（JP）
+		t.Fatalf("custom 模式应 3 行，得到 %d: %v", len(customLines), customLines)
+	}
+
+	out = post(`{"panel_mode":"none","panel_keys":[],"exit_mode":"none","exit_countries":[]}`)
+	if out["panel_mode"] != "none" || out["exit_mode"] != "none" {
+		t.Fatalf("none 模式回显不对: %+v", out)
+	}
+	st := loadVPNGateSubLocked()
+	if st.PanelMode != "none" || st.ExitMode != "none" {
+		t.Fatalf("none 模式没有持久化: %+v", st)
+	}
+	noneLines, _ := buildVPNGateSubLines(warp, exits, st)
+	if len(noneLines) != 1 || !strings.HasPrefix(noneLines[0], "throne://add/") {
+		t.Fatalf("none 模式应只剩 WARP 直连 1 行，得到 %d: %v", len(noneLines), noneLines)
+	}
+	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(noneLines[0], "throne://add/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(blob, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if tag, _ := doc["tag"].(string); !strings.HasPrefix(tag, "WARP直连-") {
+		t.Fatalf("剩下的一行应是 WARP 直连，得到 tag=%q", tag)
+	}
+	if _, has := doc["cipher"]; has {
+		t.Fatalf("订阅里的 OpenVPN 配置不应带顶层 cipher: %+v", doc)
 	}
 }

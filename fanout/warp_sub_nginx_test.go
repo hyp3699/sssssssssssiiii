@@ -448,3 +448,145 @@ func TestWarpSubNginxRollbackOnTestFailure(t *testing.T) {
 		t.Fatal("建站失败应清掉新写的片段")
 	}
 }
+
+// v1.7.86：删除订阅接口——清理挂接 include、删掉新建的专属站点与片段，
+// 删 warp-vpngate-sub.json 让旧令牌 403、旧勾选清空，其它 Nginx 配置不动。
+func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
+	lp, fake := setupPanel(t)
+	attachPath := writeWarpSubTestSite(t, lp, "attach.conf", warpSubTestTwoBlocks)
+	keepBody := "server {\n    listen 443 ssl;\n    server_name keep.example.com;\n    location / { return 200; }\n}\n"
+	keepPath := writeWarpSubTestSite(t, lp, "keep.conf", keepBody)
+	writeSelfStealCert(t, lp, "certonly.test")
+	if _, _, err := applyWarpSubNginx("attach.example.com", nil); err != nil {
+		t.Fatalf("挂接失败: %v", err)
+	}
+	if _, _, err := applyWarpSubNginx("certonly.test", nil); err != nil {
+		t.Fatalf("建站失败: %v", err)
+	}
+	sitePath := warpSubSitePath("certonly.test")
+	if !pathExists(sitePath) || !pathExists(warpSubSnippetPath("attach.example.com")) || !pathExists(warpSubSnippetPath("certonly.test")) {
+		t.Fatal("删除前应已有站点与片段")
+	}
+	oldToken := "oldtoken1234567890abcdef"
+	vpngateSubMu.Lock()
+	st := loadVPNGateSubLocked()
+	st.Token = oldToken
+	st.Enabled = true
+	st.Domain = "attach.example.com"
+	st.PanelMode = "custom"
+	st.PanelKeys = []string{"a.json"}
+	st.ExitMode = "custom"
+	st.ExitCountries = []string{"JP"}
+	st.Nodes = []vpngateSubNode{{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Config: testOVPN}}
+	if err := saveVPNGateSubLocked(st); err != nil {
+		vpngateSubMu.Unlock()
+		t.Fatal(err)
+	}
+	vpngateSubMu.Unlock()
+
+	mark := fake.snapshot()
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/delete", strings.NewReader("{}"))
+	r.Host = "panel.example.com"
+	handleVPNGateSubDelete(rec, r)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+	}
+	if out["error"] != nil {
+		t.Fatalf("删除订阅失败: %v", out["error"])
+	}
+	if out["enabled"] != false || out["panel_mode"] != "all" || out["exit_mode"] != "all" {
+		t.Fatalf("返回应是干净的默认状态: %+v", out)
+	}
+	msg, _ := out["nginx_message"].(string)
+	if !strings.Contains(msg, "已清理") || !strings.Contains(msg, "站点 1 个") {
+		t.Fatalf("应带回 Nginx 清理提示: %q", msg)
+	}
+	url, _ := out["url"].(string)
+	if url == "" || strings.Contains(url, oldToken) {
+		t.Fatalf("应返回新令牌链接，不能再含旧令牌: %q", url)
+	}
+	if !fake.hasSince(mark, "nginx -t") {
+		t.Fatal("清理 Nginx 配置应跑 nginx -t 校验")
+	}
+
+	// 旧令牌立即失效（403）。
+	oldRec := httptest.NewRecorder()
+	handleVPNGateSub(oldRec, httptest.NewRequest(http.MethodGet, "/sub-warp/"+oldToken, nil))
+	if oldRec.Code != http.StatusForbidden {
+		t.Fatalf("旧令牌应 403，得到 %d: %s", oldRec.Code, oldRec.Body.String())
+	}
+	// 状态文件已重建为默认空状态（新令牌、关闭、无域名/勾选/缓存）。
+	st2 := loadVPNGateSubLocked()
+	if st2.Token == "" || st2.Token == oldToken || st2.Enabled || st2.Domain != "" ||
+		len(st2.PanelKeys) != 0 || len(st2.ExitCountries) != 0 || len(st2.Nodes) != 0 {
+		t.Fatalf("删除后状态应是全新的默认空状态: %+v", st2)
+	}
+	// 已有站点的 include 行摘干净，原文逐字恢复；新建站点与片段都没了。
+	if blob, _ := os.ReadFile(attachPath); string(blob) != warpSubTestTwoBlocks {
+		t.Fatalf("attach.conf 应恢复到挂接前原文:\n%s", blob)
+	}
+	if pathExists(sitePath) {
+		t.Fatal("新建的 warp-sub 专属站点应被删除")
+	}
+	if pathExists(warpSubSnippetPath("attach.example.com")) || pathExists(warpSubSnippetPath("certonly.test")) {
+		t.Fatal("托管片段应被删除")
+	}
+	if entries, err := os.ReadDir(warpSubSnippetDir()); err == nil && len(entries) != 0 {
+		t.Fatalf("subwarp 目录应清空: %v", entries)
+	}
+	if blob, _ := os.ReadFile(keepPath); string(blob) != keepBody {
+		t.Fatalf("无关 Nginx 配置不应被改动:\n%s", blob)
+	}
+}
+
+// v1.7.86：nginx -t 不过时删除订阅要整体回滚——Nginx 配置、片段、状态
+// 文件与旧令牌都原样保留，并返回错误。
+func TestVPNGateSubDeleteRollbackOnNginxFailure(t *testing.T) {
+	lp, fake := setupPanel(t)
+	attachPath := writeWarpSubTestSite(t, lp, "attach.conf", warpSubTestTwoBlocks)
+	writeSelfStealCert(t, lp, "certonly.test")
+	if _, _, err := applyWarpSubNginx("attach.example.com", nil); err != nil {
+		t.Fatalf("挂接失败: %v", err)
+	}
+	if _, _, err := applyWarpSubNginx("certonly.test", nil); err != nil {
+		t.Fatalf("建站失败: %v", err)
+	}
+	sitePath := warpSubSitePath("certonly.test")
+	oldToken := "oldtoken1234567890abcdef"
+	vpngateSubMu.Lock()
+	st := loadVPNGateSubLocked()
+	st.Token = oldToken
+	st.Enabled = true
+	st.Domain = "attach.example.com"
+	if err := saveVPNGateSubLocked(st); err != nil {
+		vpngateSubMu.Unlock()
+		t.Fatal(err)
+	}
+	vpngateSubMu.Unlock()
+	attachAfter, _ := os.ReadFile(attachPath)
+
+	fake.fail = []string{"nginx -t"}
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/delete", strings.NewReader("{}"))
+	r.Host = "panel.example.com"
+	handleVPNGateSubDelete(rec, r)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+	}
+	if out["error"] == nil {
+		t.Fatalf("nginx -t 不过时应返回错误: %+v", out)
+	}
+	if blob, _ := os.ReadFile(attachPath); string(blob) != string(attachAfter) {
+		t.Fatalf("attach.conf 应回滚回删除前内容:\n%s", blob)
+	}
+	if !pathExists(sitePath) || !pathExists(warpSubSnippetPath("attach.example.com")) || !pathExists(warpSubSnippetPath("certonly.test")) {
+		t.Fatal("失败时站点与片段应回滚保留")
+	}
+	st2 := loadVPNGateSubLocked()
+	if st2.Token != oldToken || !st2.Enabled || st2.Domain != "attach.example.com" {
+		t.Fatalf("失败时订阅状态应与删除前一致: %+v", st2)
+	}
+}
