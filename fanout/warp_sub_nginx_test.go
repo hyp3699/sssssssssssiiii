@@ -330,7 +330,7 @@ func TestVPNGateSubDomainInfoAndConfigHook(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/api/warp/vpngate-sub", nil)
 	req.Host = "panel.example.com"
-	payload := vpngateSubPayload(req)
+	payload := vpngateSubPayload(req, warpSubKindVPNGate)
 	raw, _ := json.Marshal(payload)
 	var decoded struct {
 		DomainInfo []warpSubDomainInfo `json:"domain_info"`
@@ -450,7 +450,7 @@ func TestWarpSubNginxRollbackOnTestFailure(t *testing.T) {
 }
 
 // v1.7.86：删除订阅接口——清理挂接 include、删掉新建的专属站点与片段，
-// 删 warp-vpngate-sub.json 让旧令牌 403、旧勾选清空，其它 Nginx 配置不动。
+// 删 warp-vpngate-sub.json 让旧令牌 403、旧设置清空，其它 Nginx 配置不动。
 func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	lp, fake := setupPanel(t)
 	attachPath := writeWarpSubTestSite(t, lp, "attach.conf", warpSubTestTwoBlocks)
@@ -473,10 +473,6 @@ func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	st.Token = oldToken
 	st.Enabled = true
 	st.Domain = "attach.example.com"
-	st.PanelMode = "custom"
-	st.PanelKeys = []string{"a.json"}
-	st.ExitMode = "custom"
-	st.ExitCountries = []string{"JP"}
 	st.Nodes = []vpngateSubNode{{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Config: testOVPN}}
 	if err := saveVPNGateSubLocked(st); err != nil {
 		vpngateSubMu.Unlock()
@@ -496,7 +492,7 @@ func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	if out["error"] != nil {
 		t.Fatalf("删除订阅失败: %v", out["error"])
 	}
-	if out["enabled"] != false || out["panel_mode"] != "all" || out["exit_mode"] != "all" {
+	if out["kind"] != "vpngate" || out["enabled"] != false {
 		t.Fatalf("返回应是干净的默认状态: %+v", out)
 	}
 	msg, _ := out["nginx_message"].(string)
@@ -517,10 +513,9 @@ func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	if oldRec.Code != http.StatusForbidden {
 		t.Fatalf("旧令牌应 403，得到 %d: %s", oldRec.Code, oldRec.Body.String())
 	}
-	// 状态文件已重建为默认空状态（新令牌、关闭、无域名/勾选/缓存）。
+	// 状态文件已重建为默认空状态（新令牌、关闭、无域名/缓存）。
 	st2 := loadVPNGateSubLocked()
-	if st2.Token == "" || st2.Token == oldToken || st2.Enabled || st2.Domain != "" ||
-		len(st2.PanelKeys) != 0 || len(st2.ExitCountries) != 0 || len(st2.Nodes) != 0 {
+	if st2.Token == "" || st2.Token == oldToken || st2.Enabled || st2.Domain != "" || len(st2.Nodes) != 0 {
 		t.Fatalf("删除后状态应是全新的默认空状态: %+v", st2)
 	}
 	// 已有站点的 include 行摘干净，原文逐字恢复；新建站点与片段都没了。
@@ -588,5 +583,162 @@ func TestVPNGateSubDeleteRollbackOnNginxFailure(t *testing.T) {
 	st2 := loadVPNGateSubLocked()
 	if st2.Token != oldToken || !st2.Enabled || st2.Domain != "attach.example.com" {
 		t.Fatalf("失败时订阅状态应与删除前一致: %+v", st2)
+	}
+}
+
+// v1.7.87：两组订阅的令牌/状态完全独立；共用 /sub-warp/ Nginx 挂接时，删一组
+// 时另一组仍用该域名则保留 Nginx，删最后一组才清理。
+func TestWarpSubTwoKindsIndependentAndSharedNginx(t *testing.T) {
+	lp, fake := setupPanel(t)
+	attachPath := writeWarpSubTestSite(t, lp, "attach.conf", warpSubTestTwoBlocks)
+	writeSelfStealCert(t, lp, "attach.example.com")
+	mark := fake.snapshot()
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
+		ID: "w1", Name: "WARP", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldFetch := vpngateSubFetch
+	t.Cleanup(func() { vpngateSubFetch = oldFetch })
+	vpngateSubFetch = func() ([]Node, error) {
+		return []Node{{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Residential: true, Config: testOVPN}}, nil
+	}
+	postConfig := func(body string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/config", strings.NewReader(body))
+		r.Host = "panel.example.com"
+		handleVPNGateSubConfig(rec, r)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if out["error"] != nil {
+			t.Fatalf("配置保存失败: %v", out["error"])
+		}
+		return out
+	}
+	vout := postConfig(`{"kind":"vpngate","domain":"attach.example.com","enabled":true}`)
+	if vout["nginx_action"] != "attached" {
+		t.Fatalf("vpngate 应挂接 Nginx: %+v", vout)
+	}
+	eout := postConfig(`{"kind":"endpoints","domain":"attach.example.com","enabled":true}`)
+	if eout["nginx_action"] != "" {
+		t.Fatalf("endpoints 复用同一域名不应重复改 Nginx: %+v", eout)
+	}
+	vtoken := strings.TrimPrefix(vout["url"].(string), "https://attach.example.com/sub-warp/")
+	etoken := strings.TrimPrefix(eout["url"].(string), "https://attach.example.com/sub-warp/")
+	if vtoken == "" || etoken == "" || vtoken == etoken {
+		t.Fatalf("两组应有各自独立令牌: vpngate=%q endpoints=%q", vtoken, etoken)
+	}
+	get := func(tok string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handleVPNGateSub(rec, httptest.NewRequest(http.MethodGet, "/sub-warp/"+tok, nil))
+		return rec
+	}
+	if rec := get(vtoken); rec.Code != http.StatusOK {
+		t.Fatalf("vpngate 订阅应 200，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := get(etoken); rec.Code != http.StatusOK {
+		t.Fatalf("endpoints 订阅应 200，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 重置 endpoints 令牌：只影响 endpoints。
+	rr := httptest.NewRecorder()
+	handleVPNGateSubResetToken(rr, httptest.NewRequest(http.MethodPost,
+		"/api/warp/vpngate-sub/reset-token", strings.NewReader(`{"kind":"endpoints"}`)))
+	var rout map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &rout); err != nil {
+		t.Fatalf("重置返回不是 JSON: %s", rr.Body.String())
+	}
+	if rout["error"] != nil || rout["kind"] != "endpoints" {
+		t.Fatalf("重置 endpoints 令牌失败: %+v", rout)
+	}
+	newEToken := strings.TrimPrefix(rout["url"].(string), "https://attach.example.com/sub-warp/")
+	if newEToken == "" || newEToken == etoken {
+		t.Fatalf("重置后应换新令牌: old=%q new=%q", etoken, newEToken)
+	}
+	if rec := get(etoken); rec.Code != http.StatusForbidden {
+		t.Fatalf("旧 endpoints 令牌应 403，得到 %d", rec.Code)
+	}
+	if rec := get(newEToken); rec.Code != http.StatusOK {
+		t.Fatalf("新 endpoints 令牌应 200，得到 %d", rec.Code)
+	}
+	if rec := get(vtoken); rec.Code != http.StatusOK {
+		t.Fatalf("重置 endpoints 不应影响 vpngate: %d", rec.Code)
+	}
+
+	// 关闭 vpngate：只拒 vpngate，endpoints 照常。
+	postConfig(`{"kind":"vpngate","enabled":false}`)
+	if rec := get(vtoken); rec.Code != http.StatusForbidden {
+		t.Fatalf("关闭后 vpngate 应 403，得到 %d", rec.Code)
+	}
+	if rec := get(newEToken); rec.Code != http.StatusOK {
+		t.Fatalf("关闭 vpngate 不应影响 endpoints: %d", rec.Code)
+	}
+	postConfig(`{"kind":"vpngate","enabled":true}`)
+	if rec := get(vtoken); rec.Code != http.StatusOK {
+		t.Fatalf("重新开启后 vpngate 应 200，得到 %d", rec.Code)
+	}
+
+	del := func(kind string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/delete",
+			strings.NewReader(`{"kind":"`+kind+`"}`))
+		r.Host = "panel.example.com"
+		handleVPNGateSubDelete(rec, r)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("删除返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if out["error"] != nil {
+			t.Fatalf("删除 %s 失败: %v", kind, out["error"])
+		}
+		return out
+	}
+	before, _ := os.ReadFile(attachPath)
+	// 删除 vpngate：endpoints 仍配置 attach.example.com → 保留共享 Nginx。
+	dv := del("vpngate")
+	if dv["nginx_kept"] != true {
+		t.Fatalf("endpoints 仍用同域名时应保留 Nginx: %+v", dv)
+	}
+	if msg, _ := dv["nginx_message"].(string); !strings.Contains(msg, "保留") {
+		t.Fatalf("应提示保留 Nginx: %q", msg)
+	}
+	if blob, _ := os.ReadFile(attachPath); string(blob) != string(before) {
+		t.Fatalf("保留时 Nginx 挂接不应被改动:\n%s", blob)
+	}
+	if !pathExists(warpSubSnippetPath("attach.example.com")) {
+		t.Fatal("保留时托管片段不应被删")
+	}
+	if rec := get(vtoken); rec.Code != http.StatusForbidden {
+		t.Fatalf("删除后旧 vpngate 令牌应 403，得到 %d", rec.Code)
+	}
+	if rec := get(newEToken); rec.Code != http.StatusOK {
+		t.Fatalf("删除 vpngate 不应影响 endpoints: %d", rec.Code)
+	}
+
+	// 删除最后一组 endpoints：另一组（vpngate）已无域名 → 清理 Nginx。
+	de := del("endpoints")
+	if de["nginx_kept"] != false || !strings.Contains(de["nginx_message"].(string), "已清理") {
+		t.Fatalf("删最后一组应清理 Nginx: %+v", de)
+	}
+	if blob, _ := os.ReadFile(attachPath); string(blob) != warpSubTestTwoBlocks {
+		t.Fatalf("attach.conf 应恢复到挂接前原文:\n%s", blob)
+	}
+	if pathExists(warpSubSnippetPath("attach.example.com")) {
+		t.Fatal("删最后一组后托管片段应被删除")
+	}
+	if rec := get(newEToken); rec.Code != http.StatusForbidden {
+		t.Fatalf("删除后旧 endpoints 令牌应 403，得到 %d", rec.Code)
+	}
+	if !fake.hasSince(mark, "nginx -t") {
+		t.Fatal("挂接/清理 Nginx 应跑 nginx -t 校验")
 	}
 }

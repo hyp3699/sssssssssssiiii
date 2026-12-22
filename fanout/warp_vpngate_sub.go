@@ -1,6 +1,11 @@
 package main
 
-// WARP + VPN Gate 全部出口链式订阅（v1.7.84）。
+// WARP 订阅（v1.7.84 起，v1.7.87 拆成两组独立订阅）。
+//
+// 同一路径前缀 /sub-warp/<token> 由两组独立令牌/状态区分：
+//   - vpngate：WARP 直连 + 全部 VPN Gate 出口（OpenVPN 配置档 JSON）；
+//   - endpoints：WARP 直连 + 全部第三方 WARP 端点（四组地址去重后全加）。
+// 两组都不包含任何面板节点，也不按国家/地区过滤（固定全部）。
 //
 // 形态（查 Throne 源码定的，不是猜的）：
 //   - sing-box JSON 订阅里的 detour、Clash 的 dialer-proxy，Throne 导入时
@@ -15,22 +20,22 @@ package main
 //     影响这个设置（前置档在订阅里、身份不变时对账保留）。
 //   - 没设前置代理时出口是直连的，UI 必须把这一步写清楚，不能装链式。
 //
-// 订阅是逐行链接：WARP 直连（wg:// / throne://add/）+ 面板节点现有
-// 分享链接 + 每个 VPN Gate 出口一条 throne://add/（OpenVPN 配置档 JSON，
-// 字段照 Throne openvpn::ParseFromJson）。服务器不开任何出口隧道，面板
-// 只在订阅被请求时拉 VPN Gate 列表生成链接，流量手机→WARP→出口→网站。
+// 订阅是逐行链接：WARP 直连（wg:// / throne://add/）+ 各出口/端点链接。
+// 服务器不开任何出口隧道，面板只在订阅被请求时拉 VPN Gate 列表生成链接，
+// 流量手机→WARP→出口→网站。
 //
-// 安全：订阅含 WARP 私钥和面板节点凭据，路径带随机令牌
-// /sub-warp/<token>，令牌存 warp-vpngate-sub.json（0600），可重置，
-// 无令牌/错令牌 403，私钥不进日志。
+// 安全：订阅含 WARP 私钥，路径带随机令牌
+// /sub-warp/<token>，令牌存 warp-vpngate-sub.json / warp-endpoints-sub.json
+// （0600），可分别重置，无令牌/错令牌/关闭状态 403，私钥不进日志。
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +44,22 @@ import (
 	"sync"
 	"time"
 )
+
+// 两组独立订阅的种类标识。
+const (
+	warpSubKindVPNGate   = "vpngate"
+	warpSubKindEndpoints = "endpoints"
+)
+
+// normalizeWarpSubKind 把外部传入的 kind 归一化；省略或未知一律按 vpngate
+// （兼容旧接口调用）。
+func normalizeWarpSubKind(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case warpSubKindEndpoints:
+		return warpSubKindEndpoints
+	}
+	return warpSubKindVPNGate
+}
 
 // vpngateSubMinInterval 是订阅触发拉取的最小间隔：距上次成功拉取不足
 // 这么久就用缓存，避免客户端频繁更新把 VPN Gate 镜像打到 429。
@@ -61,38 +82,40 @@ type vpngateSubNode struct {
 }
 
 type vpngateSubState struct {
-	Token         string           `json:"token"`
-	Enabled       bool             `json:"enabled"` // 订阅开关，默认关闭；关闭时请求一律 403 且不拉取
-	WarpID        string           `json:"warp_id,omitempty"`
-	Domain        string           `json:"domain,omitempty"`         // 订阅链接与面板节点端点用的域名
-	PanelMode     string           `json:"panel_mode,omitempty"`     // all（默认）/ custom / none
-	PanelKeys     []string         `json:"panel_keys,omitempty"`     // custom 时选中的节点文件
-	ExitMode      string           `json:"exit_mode,omitempty"`      // all（默认）/ custom / none
-	ExitCountries []string         `json:"exit_countries,omitempty"` // custom 时选中的国家码
-	Nodes         []vpngateSubNode `json:"nodes,omitempty"`
-	Skipped       int              `json:"skipped,omitempty"`
-	FetchedAt     string           `json:"fetched_at,omitempty"`   // 上次成功拉取
-	LastTryAt     string           `json:"last_try_at,omitempty"`  // 上次尝试（含失败）
-	LastError     string           `json:"last_error,omitempty"`   // 上次拉取失败原因
-	SubBytes      int              `json:"sub_bytes,omitempty"`    // 上次生成订阅大小
-	PanelNodes    int              `json:"panel_nodes,omitempty"`  // 上次生成时面板节点条数
-	PanelSkip     []string         `json:"panel_skip,omitempty"`   // 上次生成时跳过的面板节点
-	GeneratedAt   string           `json:"generated_at,omitempty"` // 上次生成订阅时间
+	Token       string           `json:"token"`
+	Enabled     bool             `json:"enabled"` // 订阅开关，默认关闭；关闭时请求一律 403 且不拉取
+	WarpID      string           `json:"warp_id,omitempty"`
+	Domain      string           `json:"domain,omitempty"` // 订阅链接用的域名
+	Nodes       []vpngateSubNode `json:"nodes,omitempty"`  // vpngate 缓存出口（endpoints 文件不存）
+	Skipped     int              `json:"skipped,omitempty"`
+	FetchedAt   string           `json:"fetched_at,omitempty"`   // vpngate 上次成功拉取
+	LastTryAt   string           `json:"last_try_at,omitempty"`  // 上次尝试（含失败）
+	LastError   string           `json:"last_error,omitempty"`   // 上次拉取/刷新失败原因
+	SubBytes    int              `json:"sub_bytes,omitempty"`    // 上次生成订阅大小
+	GeneratedAt string           `json:"generated_at,omitempty"` // 上次生成订阅时间
 }
 
 var vpngateSubMu sync.Mutex
 
-func vpngateSubPath() string {
+// warpSubPathForKind 按种类返回状态文件路径：vpngate 沿用旧文件名（兼容
+// 已保存的令牌/开关/域名/WARP 身份），endpoints 存独立文件。
+func warpSubPathForKind(kind string) string {
 	p := warpFilePath()
 	if p == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(p), "warp-vpngate-sub.json")
+	name := "warp-vpngate-sub.json"
+	if normalizeWarpSubKind(kind) == warpSubKindEndpoints {
+		name = "warp-endpoints-sub.json"
+	}
+	return filepath.Join(filepath.Dir(p), name)
 }
 
-func loadVPNGateSubLocked() *vpngateSubState {
+func vpngateSubPath() string { return warpSubPathForKind(warpSubKindVPNGate) }
+
+func loadWarpSubLocked(kind string) *vpngateSubState {
 	st := &vpngateSubState{}
-	if p := vpngateSubPath(); p != "" {
+	if p := warpSubPathForKind(kind); p != "" {
 		if blob, err := os.ReadFile(p); err == nil {
 			_ = json.Unmarshal(blob, st)
 		}
@@ -100,8 +123,8 @@ func loadVPNGateSubLocked() *vpngateSubState {
 	return st
 }
 
-func saveVPNGateSubLocked(st *vpngateSubState) error {
-	p := vpngateSubPath()
+func saveWarpSubLocked(kind string, st *vpngateSubState) error {
+	p := warpSubPathForKind(kind)
 	if p == "" {
 		return fmt.Errorf("找不到订阅存储路径")
 	}
@@ -110,6 +133,12 @@ func saveVPNGateSubLocked(st *vpngateSubState) error {
 		return err
 	}
 	return writeFileAtomic(p, append(blob, '\n'), 0600)
+}
+
+func loadVPNGateSubLocked() *vpngateSubState { return loadWarpSubLocked(warpSubKindVPNGate) }
+
+func saveVPNGateSubLocked(st *vpngateSubState) error {
+	return saveWarpSubLocked(warpSubKindVPNGate, st)
 }
 
 // ensureVPNGateSubTokenLocked 没有令牌就生成一个（32 字符随机）。
@@ -410,69 +439,10 @@ func exitProfileName(n vpngateSubNode) string {
 	return fmt.Sprintf("出口-%s-%s-%s", cc, n.IP, kind)
 }
 
-// renameLinkFragment 把分享链接的 #备注 换成新名字（面板节点组前缀）。
-func renameLinkFragment(link, name string) string {
-	base := link
-	if i := strings.LastIndex(link, "#"); i >= 0 {
-		base = link[:i]
-	}
-	return base + "#" + url.PathEscape(name)
-}
-
-// linkFragmentName 取分享链接现有备注名，没有就空。
-func linkFragmentName(link string) string {
-	i := strings.LastIndex(link, "#")
-	if i < 0 || i == len(link)-1 {
-		return ""
-	}
-	name, err := url.PathUnescape(link[i+1:])
-	if err != nil {
-		return link[i+1:]
-	}
-	return name
-}
-
-// panelNodeSubLines 面板节点组：复用现有分享链接（对外地址、偷自己
-// 域名:443 都已在链接里）。ShadowTLS 单链接表达不了内层 SS，跳过并
-// 列明；没有链接的节点同样列明，不静默丢。
-func panelNodeSubLines(nodes []*node, unique func(string) string) ([]string, []string) {
-	var lines, skipped []string
-	seenLink := map[string]bool{}
-	for _, n := range nodes {
-		label := n.Remark
-		if label == "" {
-			label = n.Kind
-		}
-		if n.Protocol == "shadowtls" {
-			skipped = append(skipped, label+"（ShadowTLS 单链接表达不了内层 SS，走原 JSON 订阅）")
-			continue
-		}
-		if len(n.Links) == 0 {
-			skipped = append(skipped, label+"（没有分享链接）")
-			continue
-		}
-		for _, link := range n.Links {
-			if seenLink[link] {
-				continue
-			}
-			seenLink[link] = true
-			name := linkFragmentName(link)
-			if name == "" {
-				name = label
-			}
-			lines = append(lines, renameLinkFragment(link, unique("面板节点-"+name)))
-		}
-	}
-
-	return lines, skipped
-}
-
-// buildVPNGateSubLines 生成订阅全部行：WARP 直连 + 面板节点 + 出口。
-// 返回行、跳过的面板节点说明。warp 为选中的身份（不能为 nil）。
-func buildVPNGateSubLines(warp *warpIdentity, exits []vpngateSubNode, sel *vpngateSubState) ([]string, []string) {
-	var lines []string
+// newSubUniqueNamer 生成订阅内唯一的显示名（重名追加 -2、-3…）。
+func newSubUniqueNamer() func(string) string {
 	used := map[string]bool{}
-	unique := func(name string) string {
+	return func(name string) string {
 		if !used[name] {
 			used[name] = true
 			return name
@@ -485,6 +455,13 @@ func buildVPNGateSubLines(warp *warpIdentity, exits []vpngateSubNode, sel *vpnga
 			}
 		}
 	}
+}
+
+// buildVPNGateSubLines 生成 VPN Gate 订阅全部行：WARP 直连 + 全部 VPN Gate
+// 出口。只放这两类，不含任何面板节点，也不按国家/地区过滤（固定全部出口）。
+func buildVPNGateSubLines(warp *warpIdentity, exits []vpngateSubNode) []string {
+	var lines []string
+	unique := newSubUniqueNamer()
 
 	// 1) WARP 直连：同一身份单独成节点，也是分组前置代理要选的那档。
 	direct := *warp
@@ -495,50 +472,8 @@ func buildVPNGateSubLines(warp *warpIdentity, exits []vpngateSubNode, sel *vpnga
 		lines = append(lines, direct.link())
 	}
 
-	// 2) 面板全部节点。
-	nodes, _ := listNodes()
-	if sel != nil && sel.PanelMode == "custom" {
-		keep := map[string]bool{}
-		for _, k := range sel.PanelKeys {
-			keep[k] = true
-		}
-		var filtered []*node
-		for _, n := range nodes {
-			if keep[n.File] {
-				filtered = append(filtered, n)
-			}
-		}
-		nodes = filtered
-	}
-	if sel != nil && sel.PanelMode == "none" {
-		nodes = nil
-	}
-	panelLines, skipped := panelNodeSubLines(nodes, unique)
-	if sel != nil && sel.Domain != "" {
-		for i, l := range panelLines {
-			panelLines[i] = subReplaceLinkHost(l, sel.Domain)
-		}
-	}
-	lines = append(lines, panelLines...)
-
-	// 3) VPN Gate 全部出口：每条一个 OpenVPN 配置档，靠分组前置代理
+	// 2) VPN Gate 全部出口：每条一个 OpenVPN 配置档，靠分组前置代理
 	// （选上面的 WARP 直连档）链式出去。
-	if sel != nil && sel.ExitMode == "none" {
-		exits = nil
-	}
-	if sel != nil && sel.ExitMode == "custom" {
-		keep := map[string]bool{}
-		for _, c := range sel.ExitCountries {
-			keep[strings.ToUpper(c)] = true
-		}
-		var filtered []vpngateSubNode
-		for _, ex := range exits {
-			if keep[strings.ToUpper(ex.CountryCode)] {
-				filtered = append(filtered, ex)
-			}
-		}
-		exits = filtered
-	}
 	for _, ex := range exits {
 		name := unique(exitProfileName(ex))
 		doc, err := ovpnToThroneProfile(ex.Config, name)
@@ -551,7 +486,76 @@ func buildVPNGateSubLines(warp *warpIdentity, exits []vpngateSubNode, sel *vpnga
 		}
 		lines = append(lines, "throne://add/"+base64.RawURLEncoding.EncodeToString(blob))
 	}
-	return lines, skipped
+	return lines
+}
+
+// warpEndpointSubLabels 与 warpEndpointGroups.lists() 的四组一一对应。
+var warpEndpointSubLabels = []string{"WARP-IPv6", "WARP-IPv4", "ZeroTrust-IPv6", "ZeroTrust-IPv4"}
+
+var warpEndpointSubGroupKeys = []string{"warp_ipv6", "warp_ipv4", "zt_ipv6", "zt_ipv4"}
+
+type warpEndpointSubItem struct {
+	Endpoint string
+	Country  string
+	Group    string
+	GroupKey string
+}
+
+// warpEndpointSubItems 把四组端点按组顺序摊平，按 endpoint 字符串跨组去重，
+// 保证每个地址只出现一次（四组全部加入，不按地区过滤）。
+func warpEndpointSubItems(g *warpEndpointGroups) []warpEndpointSubItem {
+	if g == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []warpEndpointSubItem
+	for i, list := range g.lists() {
+		if list == nil {
+			continue
+		}
+		label, key := "WARP-IPv6", "warp_ipv6"
+		if i < len(warpEndpointSubLabels) {
+			label, key = warpEndpointSubLabels[i], warpEndpointSubGroupKeys[i]
+		}
+		for _, it := range *list {
+			ep := strings.TrimSpace(it.Endpoint)
+			if ep == "" || seen[ep] {
+				continue
+			}
+			seen[ep] = true
+			country := strings.TrimSpace(it.Country)
+			if country == "" {
+				country = "其他"
+			}
+			out = append(out, warpEndpointSubItem{Endpoint: ep, Country: country, Group: label, GroupKey: key})
+		}
+	}
+	return out
+}
+
+// buildWarpEndpointsSubLines 生成 WARP端点 订阅全部行：WARP 直连 + 全部
+// 第三方端点（四组全部地址，按 endpoint 去重），不含面板节点。
+func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) []string {
+	var lines []string
+	unique := newSubUniqueNamer()
+	direct := *warp
+	direct.Name = unique("WARP直连-" + warp.Name)
+	if direct.Type == "masque" {
+		lines = append(lines, direct.throneMasqueLink())
+	} else {
+		lines = append(lines, direct.link())
+	}
+	for _, item := range warpEndpointSubItems(groups) {
+		ep := *warp
+		ep.Endpoint = item.Endpoint
+		ep.Name = unique(fmt.Sprintf("端点-%s-%s-%s", item.Country, item.Group, item.Endpoint))
+		if ep.Type == "masque" {
+			lines = append(lines, ep.throneMasqueLink())
+		} else {
+			lines = append(lines, ep.link())
+		}
+	}
+	return lines
 }
 
 // selectedWarpIdentity 取订阅选中的 WARP 身份：存了 ID 用存的，
@@ -573,20 +577,39 @@ func selectedWarpIdentity(st *vpngateSubState) *warpIdentity {
 	return &cp
 }
 
-// handleVPNGateSub 订阅入口 GET /sub-warp/<token>。请求即触发拉取
-// （最小间隔内用缓存），失败降级旧缓存；无缓存且拉取失败才 502。
+// matchWarpSubToken 按令牌找对应的订阅种类；未开启/错令牌返回空。
+func matchWarpSubToken(token string) string {
+	if token == "" {
+		return ""
+	}
+	vpngateSubMu.Lock()
+	defer vpngateSubMu.Unlock()
+	if st := loadWarpSubLocked(warpSubKindVPNGate); st.Enabled && st.Token != "" && eqConst(token, st.Token) {
+		return warpSubKindVPNGate
+	}
+	if st := loadWarpSubLocked(warpSubKindEndpoints); st.Enabled && st.Token != "" && eqConst(token, st.Token) {
+		return warpSubKindEndpoints
+	}
+	return ""
+}
+
+// handleVPNGateSub 订阅入口 GET /sub-warp/<token>。同一路径按令牌区分两组独立
+// 订阅：vpngate 请求即触发拉取 VPN Gate（最小间隔内用缓存，失败降级旧缓存，
+// 无缓存且拉取失败才 502）；endpoints 直接用端点缓存（缺失/损坏自动用内置
+// 快照），不阻塞上游。令牌错或对应订阅关闭一律 403。
 func handleVPNGateSub(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 GET"})
 		return
 	}
 	token := strings.Trim(strings.TrimPrefix(r.URL.Path, "/sub-warp/"), "/")
-	vpngateSubMu.Lock()
-	st := loadVPNGateSubLocked()
-	ok := st.Enabled && st.Token != "" && eqConst(token, st.Token)
-	vpngateSubMu.Unlock()
-	if !ok {
+	kind := matchWarpSubToken(token)
+	if kind == "" {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "订阅未开启或令牌不对"})
+		return
+	}
+	if kind == warpSubKindEndpoints {
+		handleWarpEndpointsSub(w)
 		return
 	}
 	st, err := refreshVPNGateSub(false)
@@ -599,29 +622,58 @@ func handleVPNGateSub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "面板还没有 WARP 节点，先生成一个再订阅"})
 		return
 	}
-	lines, skipped := buildVPNGateSubLines(warp, st.Nodes, st)
+	lines := buildVPNGateSubLines(warp, st.Nodes)
 	body := strings.Join(lines, "\n") + "\n"
 
 	vpngateSubMu.Lock()
 	cur := loadVPNGateSubLocked()
 	cur.SubBytes = len(body)
-	cur.PanelSkip = skipped
 	cur.GeneratedAt = time.Now().Format(time.RFC3339)
 	_ = saveVPNGateSubLocked(cur)
 	vpngateSubMu.Unlock()
 
+	writeWarpSubBody(w, body, "WARP+VPN Gate 出口")
+}
+
+// handleWarpEndpointsSub 生成 endpoints 订阅：WARP 直连 + 全部去重后的 WARP 端点。
+func handleWarpEndpointsSub(w http.ResponseWriter) {
+	vpngateSubMu.Lock()
+	st := loadWarpSubLocked(warpSubKindEndpoints)
+	vpngateSubMu.Unlock()
+	warp := selectedWarpIdentity(st)
+	if warp == nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "面板还没有 WARP 节点，先生成一个再订阅"})
+		return
+	}
+	cache := loadWarpEndpoints()
+	lines := buildWarpEndpointsSubLines(warp, &cache.Groups)
+	body := strings.Join(lines, "\n") + "\n"
+
+	vpngateSubMu.Lock()
+	cur := loadWarpSubLocked(warpSubKindEndpoints)
+	cur.SubBytes = len(body)
+	cur.GeneratedAt = time.Now().Format(time.RFC3339)
+	_ = saveWarpSubLocked(warpSubKindEndpoints, cur)
+	vpngateSubMu.Unlock()
+
+	writeWarpSubBody(w, body, "WARP 端点")
+}
+
+func writeWarpSubBody(w http.ResponseWriter, body, title string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Profile-Title", "WARP+VPN Gate 出口")
+	w.Header().Set("Profile-Title", title)
 	_, _ = w.Write([]byte(body))
 }
 
-// vpngateSubPayload 是 UI 弹窗要的状态（不含出口配置原文）。
-func vpngateSubPayload(r *http.Request) map[string]any {
+// vpngateSubPayload 是 UI 弹窗要的状态（不含出口配置原文）；kind 区分两组
+// 独立订阅（vpngate / endpoints）。
+func vpngateSubPayload(r *http.Request, kind string) map[string]any {
+	kind = normalizeWarpSubKind(kind)
 	vpngateSubMu.Lock()
-	st := loadVPNGateSubLocked()
+	st := loadWarpSubLocked(kind)
 	ensureVPNGateSubTokenLocked(st)
-	_ = saveVPNGateSubLocked(st)
+	_ = saveWarpSubLocked(kind, st)
 	vpngateSubMu.Unlock()
 
 	warp := selectedWarpIdentity(st)
@@ -631,46 +683,6 @@ func vpngateSubPayload(r *http.Request) map[string]any {
 		if strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost") {
 			scheme = "http"
 		}
-	}
-	countries := map[string]int{}
-	for _, n := range st.Nodes {
-		countries[strings.ToUpper(n.CountryCode)]++
-	}
-	type ccCount struct {
-		Code  string `json:"code"`
-		Count int    `json:"count"`
-	}
-	var exitCountries []ccCount
-	for code, cnt := range countries {
-		exitCountries = append(exitCountries, ccCount{code, cnt})
-	}
-	sort.Slice(exitCountries, func(i, j int) bool {
-		if exitCountries[i].Count != exitCountries[j].Count {
-			return exitCountries[i].Count > exitCountries[j].Count
-		}
-		return exitCountries[i].Code < exitCountries[j].Code
-	})
-	type panelItem struct {
-		Key      string `json:"key"`
-		Label    string `json:"label"`
-		Protocol string `json:"protocol"`
-		Links    int    `json:"links"`
-		Skip     string `json:"skip,omitempty"`
-	}
-	var panelItems []panelItem
-	nodes, _ := listNodes()
-	for _, n := range nodes {
-		label := n.Remark
-		if label == "" {
-			label = n.Kind
-		}
-		item := panelItem{Key: n.File, Label: label, Protocol: n.Protocol, Links: len(n.Links)}
-		if n.Protocol == "shadowtls" {
-			item.Skip = "ShadowTLS 单链接表达不了内层 SS"
-		} else if len(n.Links) == 0 {
-			item.Skip = "没有分享链接"
-		}
-		panelItems = append(panelItems, item)
 	}
 	certs := listCerts()
 	domains := vpngateSubDomainsWithCerts(r, certs)
@@ -699,38 +711,48 @@ func vpngateSubPayload(r *http.Request) map[string]any {
 	if domain != "" {
 		subHost = domain
 	}
-	modeOrAll := func(m string) string {
-		if m == "custom" || m == "none" {
-			return m
+	payload := map[string]any{
+		"kind":          kind,
+		"enabled":       st.Enabled,
+		"domains":       domains,
+		"domain_info":   domainInfo,
+		"nginx_action":  "",
+		"nginx_message": "",
+		"domain":        domain,
+		"url":           scheme + "://" + subHost + "/sub-warp/" + st.Token,
+		"warp_id":       st.WarpID,
+		"warp_name":     warpNameOf(warp),
+		"has_warp":      warp != nil,
+		"sub_bytes":     st.SubBytes,
+		"last_error":    st.LastError,
+		"generated_at":  st.GeneratedAt,
+	}
+	if kind == warpSubKindEndpoints {
+		cache := loadWarpEndpoints()
+		items := warpEndpointSubItems(&cache.Groups)
+		counts := map[string]int{"warp_ipv6": 0, "warp_ipv4": 0, "zt_ipv6": 0, "zt_ipv4": 0}
+		for _, it := range items {
+			counts[it.GroupKey]++
 		}
-		return "all"
+		fetchedAt := ""
+		if cache.UpdatedAt > 0 {
+			fetchedAt = time.Unix(cache.UpdatedAt, 0).Format(time.RFC3339)
+		}
+		payload["endpoints"] = len(items)
+		payload["endpoint_groups"] = counts
+		payload["fetched_at"] = fetchedAt
+		payload["builtin"] = cache.UpdatedAt == 0
+	} else {
+		countries := map[string]int{}
+		for _, n := range st.Nodes {
+			countries[strings.ToUpper(n.CountryCode)]++
+		}
+		payload["exits"] = len(st.Nodes)
+		payload["countries"] = len(countries)
+		payload["skipped"] = st.Skipped
+		payload["fetched_at"] = st.FetchedAt
 	}
-	return map[string]any{
-		"enabled":            st.Enabled,
-		"domains":            domains,
-		"domain_info":        domainInfo,
-		"nginx_action":       "",
-		"nginx_message":      "",
-		"domain":             domain,
-		"panel_mode":         modeOrAll(st.PanelMode),
-		"panel_keys":         st.PanelKeys,
-		"panel_items":        panelItems,
-		"exit_mode":          modeOrAll(st.ExitMode),
-		"exit_countries_sel": st.ExitCountries,
-		"exit_countries":     exitCountries,
-		"url":                scheme + "://" + subHost + "/sub-warp/" + st.Token,
-		"warp_id":            st.WarpID,
-		"warp_name":          warpNameOf(warp),
-		"has_warp":           warp != nil,
-		"exits":              len(st.Nodes),
-		"countries":          len(countries),
-		"skipped":            st.Skipped,
-		"fetched_at":         st.FetchedAt,
-		"last_error":         st.LastError,
-		"sub_bytes":          st.SubBytes,
-		"panel_skip":         st.PanelSkip,
-		"generated_at":       st.GeneratedAt,
-	}
+	return payload
 }
 
 func warpNameOf(w *warpIdentity) string {
@@ -745,27 +767,81 @@ func handleVPNGateSubStatus(w http.ResponseWriter, r *http.Request) {
 	if !c.needMethod(http.MethodGet) {
 		return
 	}
-	c.ok(vpngateSubPayload(r))
+	c.ok(vpngateSubPayload(r, normalizeWarpSubKind(r.URL.Query().Get("kind"))))
+}
+
+// readWarpSubKindBody 读可选 JSON 体里的 kind（空体允许，默认 vpngate；也认
+// 查询参数 ?kind=）。
+func readWarpSubKindBody(c *apiCtx) (string, bool) {
+	kind := normalizeWarpSubKind(c.r.URL.Query().Get("kind"))
+	if c.r.Body == nil {
+		return kind, true
+	}
+	blob, err := io.ReadAll(io.LimitReader(c.r.Body, 4096))
+	if err != nil {
+		c.fail(http.StatusBadRequest, "读取请求失败：%v", err)
+		return "", false
+	}
+	if len(strings.TrimSpace(string(blob))) == 0 {
+		return kind, true
+	}
+	var req struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(blob, &req); err != nil {
+		c.fail(http.StatusBadRequest, "请求格式不对：%v", err)
+		return "", false
+	}
+	if strings.TrimSpace(req.Kind) != "" {
+		kind = normalizeWarpSubKind(req.Kind)
+	}
+	return kind, true
 }
 
 type vpngateSubReq struct {
+	Kind   string `json:"kind"`
 	WarpID string `json:"warp_id"`
 }
 
-// handleVPNGateSubRefresh 手动刷新：强制拉 VPN Gate（仍合并并发）。
+// handleVPNGateSubRefresh 手动刷新：vpngate 强制拉 VPN Gate（仍合并并发）；
+// endpoints 走双源更新（失败保留旧端点并记 LastError）。
 func handleVPNGateSubRefresh(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	kind, ok := readWarpSubKindBody(c)
+	if !ok {
+		return
+	}
+	if kind == warpSubKindEndpoints {
+		ctx, cancel := context.WithTimeout(r.Context(), warpEndpointTimeout)
+		defer cancel()
+		_, err := updateWarpEndpoints(ctx)
+		vpngateSubMu.Lock()
+		st := loadWarpSubLocked(warpSubKindEndpoints)
+		if err != nil {
+			st.LastError = err.Error()
+		} else {
+			st.LastError = ""
+		}
+		_ = saveWarpSubLocked(warpSubKindEndpoints, st)
+		vpngateSubMu.Unlock()
+		if err != nil {
+			c.fail(http.StatusOK, "%s（已保留旧端点）", err.Error())
+			return
+		}
+		c.ok(vpngateSubPayload(r, warpSubKindEndpoints))
 		return
 	}
 	if _, err := refreshVPNGateSub(true); err != nil {
 		c.fail(http.StatusOK, "%s", err.Error())
 		return
 	}
-	c.ok(vpngateSubPayload(r))
+	c.ok(vpngateSubPayload(r, warpSubKindVPNGate))
 }
 
-// handleVPNGateSubSelect 选做前置/直连的 WARP 身份。
+// handleVPNGateSubSelect 选做前置/直连的 WARP 身份（只改当前 kind）。
 func handleVPNGateSubSelect(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
@@ -775,53 +851,80 @@ func handleVPNGateSubSelect(w http.ResponseWriter, r *http.Request) {
 	if !c.decode(&req) {
 		return
 	}
+	kind := normalizeWarpSubKind(req.Kind)
+	if strings.TrimSpace(req.Kind) == "" {
+		kind = normalizeWarpSubKind(r.URL.Query().Get("kind"))
+	}
 	vpngateSubMu.Lock()
-	st := loadVPNGateSubLocked()
+	st := loadWarpSubLocked(kind)
 	st.WarpID = strings.TrimSpace(req.WarpID)
-	err := saveVPNGateSubLocked(st)
+	err := saveWarpSubLocked(kind, st)
 	vpngateSubMu.Unlock()
 	if err != nil {
 		c.fail(http.StatusOK, "保存失败: %s", err.Error())
 		return
 	}
-	c.ok(vpngateSubPayload(r))
+	c.ok(vpngateSubPayload(r, kind))
 }
 
-// handleVPNGateSubResetToken 重置订阅令牌，旧链接立即失效。
+// handleVPNGateSubResetToken 只重置当前 kind 的订阅令牌，旧链接立即失效。
 func handleVPNGateSubResetToken(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
 		return
 	}
+	kind, ok := readWarpSubKindBody(c)
+	if !ok {
+		return
+	}
 	vpngateSubMu.Lock()
-	st := loadVPNGateSubLocked()
+	st := loadWarpSubLocked(kind)
 	st.Token = randomAPIKey(32)
-	err := saveVPNGateSubLocked(st)
+	err := saveWarpSubLocked(kind, st)
 	vpngateSubMu.Unlock()
 	if err != nil {
 		c.fail(http.StatusOK, "保存失败: %s", err.Error())
 		return
 	}
-	c.ok(vpngateSubPayload(r))
+	c.ok(vpngateSubPayload(r, kind))
 }
 
-// handleVPNGateSubDelete 删除订阅（v1.7.86）：先清理我们加的 Nginx 配置
-// （失败回滚并返回错误，不动状态），再删 warp-vpngate-sub.json（旧令牌立即
-// 失效、域名与勾选清空），最后返回一份全新的默认状态（新令牌 + 开关关闭）。
+// otherWarpSubDomain 返回另一组订阅当前配置的域名（未配置为空）。
+func otherWarpSubDomain(kind string) string {
+	other := warpSubKindVPNGate
+	if normalizeWarpSubKind(kind) == warpSubKindVPNGate {
+		other = warpSubKindEndpoints
+	}
+	vpngateSubMu.Lock()
+	defer vpngateSubMu.Unlock()
+	return strings.TrimSpace(loadWarpSubLocked(other).Domain)
+}
+
+// handleVPNGateSubDelete 只删当前 kind 的状态（该组旧令牌立即失效、域名等
+// 清空）；另一组订阅仍配置了域名时保留共享的 /sub-warp/ Nginx 挂接，另一组
+// 也没用域名时才清理 Nginx。最后返回该 kind 全新的默认状态。
 func handleVPNGateSubDelete(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
 		return
 	}
+	kind, ok := readWarpSubKindBody(c)
+	if !ok {
+		return
+	}
 	nginxMessage := ""
-	if changed, msg, err := cleanupWarpSubNginx(); err != nil {
+	keepNginx := false
+	if otherDomain := otherWarpSubDomain(kind); otherDomain != "" {
+		keepNginx = true
+		nginxMessage = "另一组订阅仍在使用域名 " + otherDomain + "，已保留 Nginx /sub-warp/ 配置"
+	} else if changed, msg, err := cleanupWarpSubNginx(); err != nil {
 		c.fail(http.StatusOK, "%s", err.Error())
 		return
 	} else if changed {
 		nginxMessage = msg
 	}
 	vpngateSubMu.Lock()
-	if p := vpngateSubPath(); p != "" {
+	if p := warpSubPathForKind(kind); p != "" {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			vpngateSubMu.Unlock()
 			c.fail(http.StatusOK, "删除订阅状态失败：%s", err.Error())
@@ -829,29 +932,15 @@ func handleVPNGateSubDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	vpngateSubMu.Unlock()
-	payload := vpngateSubPayload(r)
+	payload := vpngateSubPayload(r, kind)
 	payload["nginx_message"] = nginxMessage
+	payload["nginx_kept"] = keepNginx
 	c.ok(payload)
 }
 
 // sortVPNGateSubNodes 按速度降序（缓存写入前已是，留作测试/兜底）。
 func sortVPNGateSubNodes(nodes []vpngateSubNode) {
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].SpeedMbps > nodes[j].SpeedMbps })
-}
-
-// subReplaceLinkHost 把分享链接的连接主机换成所选域名，端口与参数不动
-// （偷自己节点链接本来就是域名:443，换成同机域名仍可达）。
-func subReplaceLinkHost(link, domain string) string {
-	u, err := url.Parse(link)
-	if err != nil || u.Host == "" || domain == "" {
-		return link
-	}
-	if port := u.Port(); port != "" {
-		u.Host = domain + ":" + port
-	} else {
-		u.Host = domain
-	}
-	return u.String()
 }
 
 // vpngateSubDomains 面板已有域名：证书域名（非自签）+ 节点 SNI/Host +
@@ -899,18 +988,15 @@ func vpngateSubDomainsWithCerts(r *http.Request, certs []certItem) []string {
 }
 
 type vpngateSubConfigReq struct {
-	Enabled       *bool    `json:"enabled"`
-	WarpID        *string  `json:"warp_id"`
-	Domain        *string  `json:"domain"`
-	PanelMode     *string  `json:"panel_mode"`
-	PanelKeys     []string `json:"panel_keys"`
-	ExitMode      *string  `json:"exit_mode"`
-	ExitCountries []string `json:"exit_countries"`
+	Kind    string  `json:"kind"`
+	Enabled *bool   `json:"enabled"`
+	WarpID  *string `json:"warp_id"`
+	Domain  *string `json:"domain"`
 }
 
-// handleVPNGateSubConfig 保存页面上的设置（开关、域名、WARP 身份、内容范围），
-// 订阅更新时按此生成。只更新请求里带上的字段：开关单独切换时不能把已选的
-// 域名/内容重置掉。默认全选由前端预选、后端空值按 all 处理。
+// handleVPNGateSubConfig 保存当前 kind 的设置（开关、域名、WARP 身份），
+// 订阅更新时按此生成。只更新请求里带上的字段：开关单独切换或切标签时不能把
+// 已选的域名/WARP 身份重置掉。两组订阅互不影响。
 func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
@@ -920,12 +1006,9 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	if !c.decode(&req) {
 		return
 	}
-	mode := func(m string) string {
-		switch m {
-		case "custom", "none":
-			return m
-		}
-		return "all"
+	kind := normalizeWarpSubKind(req.Kind)
+	if strings.TrimSpace(req.Kind) == "" {
+		kind = normalizeWarpSubKind(r.URL.Query().Get("kind"))
 	}
 	domain := ""
 	if req.Domain != nil {
@@ -947,7 +1030,7 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 		nginxAction, nginxMessage = action, msg
 	}
 	vpngateSubMu.Lock()
-	st := loadVPNGateSubLocked()
+	st := loadWarpSubLocked(kind)
 	ensureVPNGateSubTokenLocked(st)
 	if req.Enabled != nil {
 		st.Enabled = *req.Enabled
@@ -958,21 +1041,13 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Domain != nil {
 		st.Domain = domain
 	}
-	if req.PanelMode != nil {
-		st.PanelMode = mode(*req.PanelMode)
-		st.PanelKeys = req.PanelKeys
-	}
-	if req.ExitMode != nil {
-		st.ExitMode = mode(*req.ExitMode)
-		st.ExitCountries = req.ExitCountries
-	}
-	err := saveVPNGateSubLocked(st)
+	err := saveWarpSubLocked(kind, st)
 	vpngateSubMu.Unlock()
 	if err != nil {
 		c.fail(http.StatusOK, "保存失败: %s", err.Error())
 		return
 	}
-	payload := vpngateSubPayload(r)
+	payload := vpngateSubPayload(r, kind)
 	payload["nginx_action"] = nginxAction
 	payload["nginx_message"] = nginxMessage
 	c.ok(payload)

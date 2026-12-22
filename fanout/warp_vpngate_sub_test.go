@@ -4,13 +4,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testOVPN = "client\r\ndev tun\r\nproto udp\r\nremote 203.0.113.7 1194\r\n" +
@@ -76,8 +79,51 @@ func TestOvpnToThroneProfile(t *testing.T) {
 	}
 }
 
-func TestBuildVPNGateSubLinesGroups(t *testing.T) {
-	testSubLayout(t)
+func decodeThroneLines(t *testing.T, lines []string) []map[string]any {
+	t.Helper()
+	var docs []map[string]any
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "throne://add/") {
+			t.Fatalf("不是 throne 链接: %q", line)
+		}
+		blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(line, "throne://add/"))
+		if err != nil {
+			t.Fatalf("链接解不开: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(blob, &doc); err != nil {
+			t.Fatalf("载荷不是 JSON: %v", err)
+		}
+		if _, has := doc["cipher"]; has {
+			t.Fatalf("订阅里的配置不应带顶层 cipher: %+v", doc)
+		}
+		docs = append(docs, doc)
+	}
+	return docs
+}
+
+// vpngate 订阅：WARP 直连 + 全部 VPN Gate 出口，0 条面板节点（即使面板里有节点
+// 带分享链接也不加入），也不按国家过滤。
+func TestBuildVPNGateSubLinesGroupsNoPanel(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-reality-1.json", vlessRealitySample)
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-reality-1.txt"),
+		[]byte("vless://u@node.example.com:23456?security=reality#节点A\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, _ := listNodes(); len(nodes) == 0 {
+		t.Fatal("测试环境应能列出面板节点（用于验证不会进订阅）")
+	}
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
+		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	warp := &warpIdentity{
 		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
 		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
@@ -86,24 +132,20 @@ func TestBuildVPNGateSubLinesGroups(t *testing.T) {
 	exits := []vpngateSubNode{
 		{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Residential: true, Config: testOVPN},
 		{HostName: "b", IP: "203.0.113.7", CountryCode: "JP", Residential: false, Config: testOVPN},
+		{HostName: "c", IP: "203.0.113.8", CountryCode: "US", Config: testOVPN},
 	}
-	lines, _ := buildVPNGateSubLines(warp, exits, nil)
-	if len(lines) != 3 {
-		t.Fatalf("应 1 直连 + 2 出口 = 3 行，得到 %d: %v", len(lines), lines)
+	lines := buildVPNGateSubLines(warp, exits)
+	if len(lines) != 4 {
+		t.Fatalf("应 1 直连 + 3 出口 = 4 行，得到 %d: %v", len(lines), lines)
 	}
-	if !strings.HasPrefix(lines[0], "throne://add/") {
-		t.Fatalf("WARP 直连应是 throne 链接: %s", lines[0])
-	}
-	names := map[string]bool{}
 	for _, line := range lines {
-		blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(line, "throne://add/"))
-		if err != nil {
-			t.Fatalf("链接解不开: %v", err)
+		if strings.Contains(line, "vless://") || strings.Contains(line, "面板节点-") {
+			t.Fatalf("不应含面板节点: %s", line)
 		}
-		var doc map[string]any
-		if err := json.Unmarshal(blob, &doc); err != nil {
-			t.Fatal(err)
-		}
+	}
+	docs := decodeThroneLines(t, lines)
+	names := map[string]bool{}
+	for _, doc := range docs {
 		tag, _ := doc["tag"].(string)
 		if tag == "" || names[tag] {
 			t.Fatalf("命名应非空且唯一: %q", tag)
@@ -113,40 +155,219 @@ func TestBuildVPNGateSubLinesGroups(t *testing.T) {
 	if !names["WARP直连-WARP-MASQUE"] {
 		t.Fatalf("缺 WARP 直连命名: %v", names)
 	}
-	found := 0
-	for n := range names {
-		if strings.HasPrefix(n, "出口-JP-203.0.113.7-") {
-			found++
+	if docs[0]["type"] != "masque" {
+		t.Fatalf("第一行应是 WARP 直连 masque 档: %+v", docs[0])
+	}
+	foundJP, foundUS := 0, 0
+	for _, doc := range docs {
+		if doc["type"] != "openvpn" {
+			continue
+		}
+		tag, _ := doc["tag"].(string)
+		if strings.HasPrefix(tag, "出口-JP-") {
+			foundJP++
+		}
+		if strings.HasPrefix(tag, "出口-US-") {
+			foundUS++
 		}
 	}
-	if found != 2 {
-		t.Fatalf("出口命名应 2 条且唯一: %v", names)
+	if foundJP != 2 || foundUS != 1 {
+		t.Fatalf("出口应全部加入（JP 2 + US 1），实际 JP=%d US=%d: %v", foundJP, foundUS, names)
 	}
 }
 
-func TestPanelNodeSubLines(t *testing.T) {
-	used := map[string]bool{}
-	unique := func(name string) string {
-		if !used[name] {
-			used[name] = true
-			return name
+// endpoints 订阅：WARP 直连 + 四组全部地址跨组去重，名字带国家/组/地址且唯一。
+func TestBuildWarpEndpointsSubLinesAllGroupsDedupe(t *testing.T) {
+	warp := &warpIdentity{
+		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}
+	groups := warpEndpointGroups{
+		WarpIPv6: []warpEndpointItem{
+			{Endpoint: "[2606:4700::1]:443", Country: "美国"},
+			{Endpoint: "[2606:4700::1]:443", Country: "美国"}, // 组内重复
+		},
+		WarpIPv4: []warpEndpointItem{
+			{Endpoint: "47.236.6.10:8883", Country: "新加坡"},
+			{Endpoint: "[2606:4700::1]:443", Country: "跨组重复"},
+		},
+		ZTIPv6: []warpEndpointItem{{Endpoint: "[2606:4700::2]:443", Country: "美国"}},
+		ZTIPv4: []warpEndpointItem{{Endpoint: "103.192.212.176:443", Country: "日本"}},
+	}
+	lines := buildWarpEndpointsSubLines(warp, &groups)
+	if len(lines) != 5 { // 1 直连 + 4 个去重端点
+		t.Fatalf("应 1 直连 + 4 去重端点 = 5 行，得到 %d: %v", len(lines), lines)
+	}
+	docs := decodeThroneLines(t, lines)
+	names := map[string]bool{}
+	for _, doc := range docs {
+		tag, _ := doc["tag"].(string)
+		if tag == "" || names[tag] {
+			t.Fatalf("命名应非空且唯一: %q", tag)
 		}
-		return name + "-2"
+		names[tag] = true
 	}
-	nodes := []*node{
-		{Kind: "vless-reality", Protocol: "vless", Remark: "美西",
-			Links: []string{"vless://u@example.com:443?security=reality#%E7%BE%8E%E8%A5%BF"}},
-		{Kind: "shadowtls", Protocol: "shadowtls", Remark: "影子",
-			Links: []string{"shadowtls://x@example.com:443#影子"}},
-		{Kind: "socks5", Protocol: "socks", Remark: "无链"},
+	for _, want := range []string{
+		"WARP直连-WARP-MASQUE",
+		"端点-美国-WARP-IPv6-[2606:4700::1]:443",
+		"端点-新加坡-WARP-IPv4-47.236.6.10:8883",
+		"端点-美国-ZeroTrust-IPv6-[2606:4700::2]:443",
+		"端点-日本-ZeroTrust-IPv4-103.192.212.176:443",
+	} {
+		if !names[want] {
+			t.Errorf("缺命名 %q，实际: %v", want, names)
+		}
 	}
-	lines, skipped := panelNodeSubLines(nodes, unique)
-	if len(lines) != 1 || !strings.Contains(lines[0], "#") ||
-		!strings.HasPrefix(linkFragmentName(lines[0]), "面板节点-") {
-		t.Fatalf("面板节点行不对: %v", lines)
+	// WARP 直连仍是原 endpoint；端点行换了地址/端口。
+	servers := map[string]int{}
+	for _, doc := range docs {
+		if doc["type"] != "masque" {
+			t.Fatalf("masque 身份应生成 masque 配置档: %+v", doc)
+		}
+		host, _ := doc["server"].(string)
+		port, _ := doc["server_port"].(float64)
+		servers[net.JoinHostPort(host, strconv.Itoa(int(port)))] = 1
 	}
-	if len(skipped) != 2 {
-		t.Fatalf("应跳过并列明 2 个: %v", skipped)
+	for _, ep := range []string{"162.159.198.2:443", "[2606:4700::1]:443", "47.236.6.10:8883", "[2606:4700::2]:443", "103.192.212.176:443"} {
+		if servers[ep] == 0 {
+			t.Errorf("订阅里缺 endpoint %s，实际: %v", ep, servers)
+		}
+	}
+}
+
+// 内置快照（loadWarpEndpoints 无缓存时回退）四组全部地址都要进 endpoints 订阅。
+func TestWarpEndpointsSubBuiltinCoversAllFourGroups(t *testing.T) {
+	_, _ = setupPanel(t)
+	cache := loadWarpEndpoints()
+	items := warpEndpointSubItems(&cache.Groups)
+	if len(items) != 41 {
+		t.Fatalf("内置快照应有 41 个去重端点（24+1+12+4），得到 %d", len(items))
+	}
+	perGroup := map[string]int{}
+	seen := map[string]bool{}
+	for _, it := range items {
+		perGroup[it.GroupKey]++
+		if seen[it.Endpoint] {
+			t.Fatalf("端点重复: %s", it.Endpoint)
+		}
+		seen[it.Endpoint] = true
+	}
+	for _, key := range []string{"warp_ipv6", "warp_ipv4", "zt_ipv6", "zt_ipv4"} {
+		if perGroup[key] == 0 {
+			t.Errorf("内置快照缺组 %s: %v", key, perGroup)
+		}
+	}
+	warp := &warpIdentity{
+		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}
+	lines := buildWarpEndpointsSubLines(warp, &cache.Groups)
+	if len(lines) != 1+len(items) {
+		t.Fatalf("应 1 直连 + %d 端点，得到 %d", len(items), len(lines))
+	}
+	docs := decodeThroneLines(t, lines)
+	names := map[string]bool{}
+	for _, doc := range docs {
+		if tag, _ := doc["tag"].(string); tag != "" {
+			if names[tag] {
+				t.Fatalf("命名重复: %q", tag)
+			}
+			names[tag] = true
+		}
+	}
+	// 四组都至少有一个具体地址出现在订阅里。
+	for _, needle := range []string{
+		"[2602:fc59:b0:64::a29f:c602]:443", // WARP IPv6
+		"47.236.6.10:8883",                 // WARP IPv4
+		"[2602:fc59:b0:64::a29f:c502]:443", // ZeroTrust IPv6
+		"103.192.212.176:443",              // ZeroTrust IPv4
+	} {
+		found := false
+		for tag := range names {
+			if strings.Contains(tag, needle) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("订阅缺组内地址 %s", needle)
+		}
+	}
+}
+
+// 公开订阅入口：两组令牌各自独立；面板节点绝不进订阅；Profile-Title 区分两组。
+func TestWarpSubHandlerEmitsBothKindsWithoutPanelNodes(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-reality-1.json", vlessRealitySample)
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-reality-1.txt"),
+		[]byte("vless://u@node.example.com:23456?security=reality#节点A\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if nodes, _ := listNodes(); len(nodes) == 0 {
+		t.Fatal("测试环境应能列出面板节点")
+	}
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
+		ID: "w1", Name: "WARP", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// vpngate 用缓存（FetchedAt 刚更新）避免联网拉取。
+	vpngateSubMu.Lock()
+	vst := loadWarpSubLocked(warpSubKindVPNGate)
+	vst.Token = "vpngatetok1234567890abcdef12345"
+	vst.Enabled = true
+	vst.Nodes = []vpngateSubNode{{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Residential: true, Config: testOVPN}}
+	vst.FetchedAt = time.Now().Format(time.RFC3339)
+	if err := saveWarpSubLocked(warpSubKindVPNGate, vst); err != nil {
+		vpngateSubMu.Unlock()
+		t.Fatal(err)
+	}
+	est := loadWarpSubLocked(warpSubKindEndpoints)
+	est.Token = "endpointtok1234567890abcdef123"
+	est.Enabled = true
+	if err := saveWarpSubLocked(warpSubKindEndpoints, est); err != nil {
+		vpngateSubMu.Unlock()
+		t.Fatal(err)
+	}
+	vpngateSubMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	handleVPNGateSub(rec, httptest.NewRequest(http.MethodGet, "/sub-warp/"+vst.Token, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("vpngate 订阅应 200，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Profile-Title") != "WARP+VPN Gate 出口" {
+		t.Fatalf("vpngate Profile-Title 不对: %q", rec.Header().Get("Profile-Title"))
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "vless://") || strings.Contains(body, "面板节点-") {
+		t.Fatalf("vpngate 订阅不应含面板节点:\n%s", body)
+	}
+	if n := strings.Count(strings.TrimSpace(body), "\n") + 1; n != 2 {
+		t.Fatalf("vpngate 订阅应 1 直连 + 1 出口 = 2 行，得到 %d:\n%s", n, body)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleVPNGateSub(rec2, httptest.NewRequest(http.MethodGet, "/sub-warp/"+est.Token, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("endpoints 订阅应 200，得到 %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Header().Get("Profile-Title") != "WARP 端点" {
+		t.Fatalf("endpoints Profile-Title 不对: %q", rec2.Header().Get("Profile-Title"))
+	}
+	body2 := rec2.Body.String()
+	if strings.Contains(body2, "vless://") || strings.Contains(body2, "面板节点-") {
+		t.Fatalf("endpoints 订阅不应含面板节点:\n%s", body2)
+	}
+	if n := strings.Count(strings.TrimSpace(body2), "\n") + 1; n != 42 {
+		t.Fatalf("endpoints 订阅应 1 直连 + 41 端点 = 42 行，得到 %d", n)
 	}
 }
 
@@ -245,10 +466,16 @@ func TestVPNGateSubHandlerAuthAndFetch(t *testing.T) {
 	if rec2.Code != http.StatusOK || calls.Load() != 1 {
 		t.Fatalf("间隔内第二次应 200 且不拉取: code=%d calls=%d", rec2.Code, calls.Load())
 	}
+	// endpoints 的状态文件/令牌不存在时，其错令牌同样 403。
+	rec3 := httptest.NewRecorder()
+	handleVPNGateSub(rec3, httptest.NewRequest(http.MethodGet, "/sub-warp/endpoints-not-enabled", nil))
+	if rec3.Code != http.StatusForbidden {
+		t.Fatalf("未开启的 endpoints 令牌应 403，得到 %d", rec3.Code)
+	}
 }
 
 // 有访问路径时 /sub-warp/<token> 不能被 StripBasePath 拦成 404（和 /sub-json/ 一样直通），
-// 且 GET 能穿过 auth.Wrap 到达内层 handler。
+// 且两组令牌的 GET 都能穿过 auth.Wrap 到达内层 handler。
 func TestVPNGateSubBypassesBasePath(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "basepath"), []byte("abc123\n"), 0600); err != nil {
@@ -274,21 +501,24 @@ func TestVPNGateSubBypassesBasePath(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	h := StripBasePath((&Auth{}).Wrap(reached))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub-warp/tok123", nil))
-	if rec.Code != http.StatusOK || hit != "/sub-warp/tok123" {
-		t.Fatalf("/sub-warp/ 应绕过访问路径并穿过鉴权到达内层: code=%d hit=%q", rec.Code, hit)
+	for _, tok := range []string{"vpngatetok1234567890", "endpointtok1234567890"} {
+		hit = ""
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub-warp/"+tok, nil))
+		if rec.Code != http.StatusOK || hit != "/sub-warp/"+tok {
+			t.Fatalf("/sub-warp/%s 应绕过访问路径并穿过鉴权到达内层: code=%d hit=%q", tok, rec.Code, hit)
+		}
 	}
 	hit = ""
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/servers", nil))
 	if hit != "" || rec.Code != http.StatusNotFound {
 		t.Fatalf("其它路径仍要访问路径: code=%d hit=%q", rec.Code, hit)
 	}
 }
 
-// 单页小窗里单独切开关（只发 enabled）不能冲掉已保存的域名/内容选项，
-// 保存后返回的订阅链接始终带非空令牌。
+// 单页小窗里单独切开关（只发 kind+enabled）不能冲掉已保存的域名/WARP 身份，
+// 保存后返回的订阅链接始终带非空令牌；两组订阅的状态/令牌互不影响。
 func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeSelfStealCert(t, lp, "sub.example.com")
@@ -315,112 +545,69 @@ func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 		}
 		return out
 	}
-	out := cfg(`{"warp_id":"w1","domain":"sub.example.com","panel_mode":"custom","panel_keys":["a.json"],"exit_mode":"custom","exit_countries":["JP"]}`)
+	out := cfg(`{"kind":"vpngate","warp_id":"w1","domain":"sub.example.com"}`)
+	if out["kind"] != "vpngate" {
+		t.Fatalf("kind 回显不对: %+v", out)
+	}
 	url, _ := out["url"].(string)
 	token := strings.TrimPrefix(url, "https://sub.example.com/sub-warp/")
 	if token == "" || token == url || strings.ContainsAny(token, "/") {
 		t.Fatalf("保存后应返回带非空令牌的完整订阅链接: %q", url)
 	}
-	if out["domain"] != "sub.example.com" || out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
+	if out["domain"] != "sub.example.com" || out["warp_id"] != "w1" {
 		t.Fatalf("保存后配置回显不对: %+v", out)
 	}
-	out = cfg(`{"enabled":true}`)
+	out = cfg(`{"kind":"vpngate","enabled":true}`)
 	if out["enabled"] != true {
 		t.Fatalf("开关应已打开: %+v", out)
 	}
-	if out["domain"] != "sub.example.com" || out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
-		t.Fatalf("只切开关不应冲掉域名/内容选项: %+v", out)
+	if out["domain"] != "sub.example.com" || out["warp_id"] != "w1" {
+		t.Fatalf("只切开关不应冲掉域名/WARP 身份: %+v", out)
 	}
-	if ks, _ := out["panel_keys"].([]any); len(ks) != 1 || ks[0] != "a.json" {
-		t.Fatalf("面板节点选择被冲掉: %v", out["panel_keys"])
+	if u, _ := out["url"].(string); u != url {
+		t.Fatalf("只切开关不应重置令牌/域名: %q vs %q", u, url)
 	}
-	if cs, _ := out["exit_countries_sel"].([]any); len(cs) != 1 || cs[0] != "JP" {
-		t.Fatalf("出口国家选择被冲掉: %v", out["exit_countries_sel"])
-	}
-	out = cfg(`{"enabled":false}`)
+	out = cfg(`{"kind":"vpngate","enabled":false}`)
 	if out["enabled"] != false || out["domain"] != "sub.example.com" {
 		t.Fatalf("关开关后设置应保留: %+v", out)
 	}
-}
 
-// v1.7.86：panel_mode / exit_mode 为 none 时必须原样保存，生成订阅时
-// 确实产出 0 条面板节点 / 0 条出口（只剩 WARP 直连），不能回落到 all。
-func TestVPNGateSubNoneModesPersistAndEmitNothing(t *testing.T) {
-	lp, _ := setupPanel(t)
-	writeTestNode(t, lp, "vless-reality-1.json", vlessRealitySample)
-	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-reality-1.txt"),
-		[]byte("vless://u@node.example.com:23456?security=reality#节点A\n"), 0644); err != nil {
+	// endpoints 独立保存：自己的 token / 域名 / 开关，不动 vpngate。
+	eout := cfg(`{"kind":"endpoints","domain":"sub.example.com","enabled":true}`)
+	if eout["kind"] != "endpoints" || eout["enabled"] != true || eout["domain"] != "sub.example.com" {
+		t.Fatalf("endpoints 配置回显不对: %+v", eout)
+	}
+	eurl, _ := eout["url"].(string)
+	etoken := strings.TrimPrefix(eurl, "https://sub.example.com/sub-warp/")
+	if etoken == "" || etoken == token {
+		t.Fatalf("endpoints 应有独立令牌: vpngate=%q endpoints=%q", token, etoken)
+	}
+	cfg(`{"kind":"vpngate","enabled":true}`)
+	st := loadWarpSubLocked(warpSubKindEndpoints)
+	if !st.Enabled || st.Token != etoken || st.Domain != "sub.example.com" {
+		t.Fatalf("改 vpngate 不应影响 endpoints: %+v", st)
+	}
+	// GET 状态按 kind 区分，缺省仍按 vpngate（兼容旧调用）。
+	req := httptest.NewRequest(http.MethodGet, "/api/warp/vpngate-sub?kind=endpoints", nil)
+	req.Host = "panel.example.com"
+	rec := httptest.NewRecorder()
+	handleVPNGateSubStatus(rec, req)
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	warp := &warpIdentity{
-		ID: "w1", Name: "WARP", Type: "masque",
-		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
-		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	if got["kind"] != "endpoints" || got["enabled"] != true {
+		t.Fatalf("?kind=endpoints 状态不对: %+v", got)
 	}
-	warpStoreMu.Lock()
-	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{warp}})
-	warpStoreMu.Unlock()
-	if err != nil {
+	req2 := httptest.NewRequest(http.MethodGet, "/api/warp/vpngate-sub", nil)
+	req2.Host = "panel.example.com"
+	rec2 := httptest.NewRecorder()
+	handleVPNGateSubStatus(rec2, req2)
+	var got2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &got2); err != nil {
 		t.Fatal(err)
 	}
-	exits := []vpngateSubNode{
-		{HostName: "a", IP: "203.0.113.7", CountryCode: "JP", Residential: true, Config: testOVPN},
-		{HostName: "b", IP: "203.0.113.8", CountryCode: "US", Config: testOVPN},
-	}
-	// all：1 条 WARP 直连 + 1 条面板节点 + 2 条出口。
-	allLines, _ := buildVPNGateSubLines(warp, exits, &vpngateSubState{PanelMode: "all", ExitMode: "all"})
-	if len(allLines) != 4 {
-		t.Fatalf("all 模式应 4 行（1 直连 + 1 面板 + 2 出口），得到 %d: %v", len(allLines), allLines)
-	}
-
-	post := func(body string) map[string]any {
-		t.Helper()
-		rec := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/config", strings.NewReader(body))
-		r.Host = "panel.example.com"
-		handleVPNGateSubConfig(rec, r)
-		var out map[string]any
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
-		}
-		if out["error"] != nil {
-			t.Fatalf("保存失败: %v", out["error"])
-		}
-		return out
-	}
-	out := post(`{"panel_mode":"custom","panel_keys":["vless-reality-1.json"],"exit_mode":"custom","exit_countries":["JP"]}`)
-	if out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
-		t.Fatalf("custom 模式回显不对: %+v", out)
-	}
-	customLines, _ := buildVPNGateSubLines(warp, exits, loadVPNGateSubLocked())
-	if len(customLines) != 3 { // 1 直连 + 1 面板 + 1 出口（JP）
-		t.Fatalf("custom 模式应 3 行，得到 %d: %v", len(customLines), customLines)
-	}
-
-	out = post(`{"panel_mode":"none","panel_keys":[],"exit_mode":"none","exit_countries":[]}`)
-	if out["panel_mode"] != "none" || out["exit_mode"] != "none" {
-		t.Fatalf("none 模式回显不对: %+v", out)
-	}
-	st := loadVPNGateSubLocked()
-	if st.PanelMode != "none" || st.ExitMode != "none" {
-		t.Fatalf("none 模式没有持久化: %+v", st)
-	}
-	noneLines, _ := buildVPNGateSubLines(warp, exits, st)
-	if len(noneLines) != 1 || !strings.HasPrefix(noneLines[0], "throne://add/") {
-		t.Fatalf("none 模式应只剩 WARP 直连 1 行，得到 %d: %v", len(noneLines), noneLines)
-	}
-	blob, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(noneLines[0], "throne://add/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(blob, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if tag, _ := doc["tag"].(string); !strings.HasPrefix(tag, "WARP直连-") {
-		t.Fatalf("剩下的一行应是 WARP 直连，得到 tag=%q", tag)
-	}
-	if _, has := doc["cipher"]; has {
-		t.Fatalf("订阅里的 OpenVPN 配置不应带顶层 cipher: %+v", doc)
+	if got2["kind"] != "vpngate" {
+		t.Fatalf("省略 kind 应默认 vpngate: %+v", got2)
 	}
 }

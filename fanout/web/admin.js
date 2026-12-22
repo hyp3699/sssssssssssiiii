@@ -4573,14 +4573,57 @@ function renderWarp(nodes){
   }
 }
 
-// 出口订阅小窗（v1.7.85）：一页完成——顶部开关、选域名/前置 WARP、选包含内容、底部链接与状态。
-// 链式靠 Throne 分组「前置代理」选 WARP 直连档，弹窗里写明这一步。
+// WARP 订阅小窗（v1.7.87）：顶部「VPN Gate / WARP端点」两组独立订阅切换，
+// 每组单页完成——开关、域名/前置 WARP、状态与链接、用法说明。不再勾选面板
+// 节点或地区，固定包含 WARP 直连 + 全部 VPN Gate 出口 / 全部 WARP 端点。
 var warpSubData = null;
+var warpSubTab = 'vpngate';
+var warpSubReqSeq = 0;
+
+function warpSubKind(){ return warpSubTab === 'endpoints' ? 'endpoints' : 'vpngate'; }
+function warpSubTabLabel(kind){ return kind === 'endpoints' ? 'WARP端点' : 'VPN Gate'; }
+function warpSubNoteText(kind){
+  if(kind === 'endpoints')
+    return '包含 WARP直连 节点和全部 WARP 端点（WARP IPv6 / WARP IPv4 / ZeroTrust IPv6 / ZeroTrust IPv4 四组地址全部自动加入）。一般无需设置「前置代理」，除非想让端点经 WARP直连 链式出去。';
+  return '手机 → WARP直连 → VPN Gate 出口 → 网站（服务器不开启出口隧道）。Throne 中把该订阅分组的「前置代理」设为订阅里的 WARP直连 节点；不设前置代理，出口是直连的。';
+}
+function applyWarpSubTabUI(){
+  const kind = warpSubKind();
+  const v = $('#warpSubTabVPNGate'), e = $('#warpSubTabEndpoints');
+  if(v) v.classList.toggle('on', kind === 'vpngate');
+  if(e) e.classList.toggle('on', kind === 'endpoints');
+  const ref = $('#warpSubRefresh');
+  if(ref) ref.textContent = kind === 'endpoints' ? '刷新端点' : '刷新出口';
+  const note = $('#warpSubNote');
+  if(note) note.textContent = warpSubNoteText(kind);
+}
+async function loadWarpSubKind(kind){
+  kind = kind === 'endpoints' ? 'endpoints' : 'vpngate';
+  const seq = ++warpSubReqSeq;
+  const d = await api('/api/warp/vpngate-sub?kind=' + encodeURIComponent(kind));
+  if(seq !== warpSubReqSeq) return null; // 快速切换时丢弃过期响应
+  if(d && d.error) return d;
+  if(!d.kind) d.kind = kind;
+  renderWarpSub(d);
+  return d;
+}
 async function openWarpSub(){
   openModal('warpsubbox');
-  const d = await api('/api/warp/vpngate-sub');
-  if(d.error) return toast(d.error, true);
-  renderWarpSub(d);
+  applyWarpSubTabUI();
+  const d = await loadWarpSubKind(warpSubTab);
+  if(d && d.error) return toast(d.error, true);
+  return d;
+}
+async function switchWarpSubTab(kind){
+  kind = kind === 'endpoints' ? 'endpoints' : 'vpngate';
+  if(kind === warpSubTab && warpSubData && warpSubData.kind === kind) return warpSubData;
+  warpSubTab = kind;
+  applyWarpSubTabUI();
+  const st = $('#warpSubStatus');
+  if(st) st.textContent = '读取中…';
+  const d = await loadWarpSubKind(kind);
+  if(d && d.error) toast(d.error, true);
+  return d;
 }
 function updateWarpSubDomainHint(){
   const sel = $('#warpSubDomain');
@@ -4605,7 +4648,10 @@ function updateWarpSubDomainHint(){
   hint.className = 'hintline' + (info.status === 'no_cert' ? ' bad' : '');
 }
 function renderWarpSub(d){
+  if(d && d.kind) warpSubTab = d.kind === 'endpoints' ? 'endpoints' : 'vpngate';
   warpSubData = d;
+  applyWarpSubTabUI();
+  const kind = warpSubKind();
   const sel = $('#warpSubWarp');
   if(sel){
     sel.innerHTML = warpState.length
@@ -4626,31 +4672,6 @@ function renderWarpSub(d){
     domSel.value = d.domain || domains[0] || '';
   }
   updateWarpSubDomainHint();
-  const panelAll = $('#warpSubPanelAll');
-  const pMode = d.panel_mode === 'custom' || d.panel_mode === 'none' ? d.panel_mode : 'all';
-  if(panelAll) panelAll.checked = pMode === 'all';
-  const panelList = $('#warpSubPanelList');
-  if(panelList){
-    const selKeys = d.panel_keys || [];
-    panelList.innerHTML = (d.panel_items || []).map(it =>
-      '<label class="subcheck"><input type="checkbox" class="warpSubPanelItem" value="' + esc(it.key) + '"'
-      + (pMode === 'all' || (pMode === 'custom' && selKeys.includes(it.key)) ? ' checked' : '')
-      + (it.skip ? ' disabled' : '') + '> ' + esc(it.label)
-      + (it.skip ? '（' + esc(it.skip) + '）' : '') + '</label>').join('')
-      || '<div class="hint">面板还没有节点</div>';
-  }
-  const exitAll = $('#warpSubExitAll');
-  const eMode = d.exit_mode === 'custom' || d.exit_mode === 'none' ? d.exit_mode : 'all';
-  if(exitAll) exitAll.checked = eMode === 'all';
-  const exitList = $('#warpSubExitList');
-  if(exitList){
-    const selCC = d.exit_countries_sel || [];
-    exitList.innerHTML = (d.exit_countries || []).map(it =>
-      '<label class="subcheck"><input type="checkbox" class="warpSubExitItem" value="' + esc(it.code) + '"'
-      + (eMode === 'all' || (eMode === 'custom' && selCC.includes(it.code)) ? ' checked' : '')
-      + '> ' + esc(it.code) + '（' + it.count + ' 条）</label>').join('')
-      || '<div class="hint">还没拉过出口，生成链接后 Throne 更新订阅时自动拉取全部国家</div>';
-  }
   const en = $('#warpSubEnabled');
   if(en) en.checked = !!d.enabled;
   const urlEl = $('#warpSubURL');
@@ -4663,6 +4684,13 @@ function renderWarpSub(d){
       st.textContent = '还没有 WARP 节点：先生成一个 WARP 节点，再回来复制订阅。';
     }else if(!d.enabled){
       st.textContent = '订阅当前关闭：链接请求会被拒绝。勾选「开启订阅」后生效。';
+    }else if(kind === 'endpoints'){
+      let s = '端点 ' + (d.endpoints || 0) + ' 条（WARP IPv6 / IPv4 / ZeroTrust IPv6 / IPv4 全部加入）';
+      s += d.fetched_at ? '；上次更新 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
+        : '；当前为内置快照（点「刷新端点」拉取最新）';
+      if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
+      if(d.last_error) s += '；上次刷新失败（用旧缓存）：' + d.last_error;
+      st.textContent = s;
     }else{
       let s = '出口 ' + (d.exits || 0) + ' 条（' + (d.countries || 0) + ' 个国家/地区）';
       if(d.skipped) s += '，跳过坏配置 ' + d.skipped + ' 条';
@@ -4673,49 +4701,18 @@ function renderWarpSub(d){
       st.textContent = s;
     }
   }
-  const skip = $('#warpSubSkip');
-  if(skip){
-    const list = d.panel_skip || [];
-    skip.hidden = !list.length;
-    if(list.length) skip.textContent = '未进订阅的面板节点：' + list.join('；');
-  }
 }
 async function warpSubSave(){
   const domainEl = $('#warpSubDomain');
-  const panelItems = [...document.querySelectorAll('.warpSubPanelItem:not(:disabled)')];
-  const panelChecked = panelItems.filter(x => x.checked).map(x => x.value);
-  const exitItems = [...document.querySelectorAll('.warpSubExitItem')];
-  const exitChecked = exitItems.filter(x => x.checked).map(x => x.value);
   const body = {
+    kind: warpSubKind(),
     warp_id: $('#warpSubWarp') ? $('#warpSubWarp').value : '',
     domain: domainEl ? domainEl.value : '',
-    panel_mode: $('#warpSubPanelAll').checked ? 'all'
-      : (panelChecked.length ? 'custom' : 'none'),
-    panel_keys: panelChecked,
-    exit_mode: $('#warpSubExitAll').checked ? 'all'
-      : (exitChecked.length ? 'custom' : 'none'),
-    exit_countries: exitChecked,
   };
   const d = await postJSON('/api/warp/vpngate-sub/config', body);
   if(d.error){ toast(d.error, true); return null; }
   return d;
 }
-// 勾选单个端点 / 出口时同步「全部端点」/「全部出口」勾选框：取消一个就把「全部」
-// 取消，全勾上才重新勾回「全部」，否则保存时仍按 all 提交导致取消的节点回弹。
-document.addEventListener('change', e => {
-  const t = e && e.target;
-  if(!t || !t.classList) return;
-  const sync = (itemCls, allSel) => {
-    const all = $(allSel);
-    if(!all) return;
-    if(t.checked === false){ all.checked = false; return; }
-    const items = [...document.querySelectorAll(itemCls)];
-    if(!items.length){ all.checked = false; return; }
-    all.checked = items.every(x => x.checked);
-  };
-  if(t.classList.contains('warpSubPanelItem')) sync('.warpSubPanelItem:not(:disabled)', '#warpSubPanelAll');
-  else if(t.classList.contains('warpSubExitItem')) sync('.warpSubExitItem', '#warpSubExitAll');
-});
 
 // 类型标签 + 套餐标签（列表卡片和管理弹窗共用）。
 function warpTagsHTML(n){
@@ -5011,8 +5008,9 @@ document.addEventListener('click', async e => {
     return;
   }
   if(act === 'sub'){
-    // 订阅以当前管理弹窗这个身份做前置/直连，先存选择再开小窗。
-    if(id) await postJSON('/api/warp/vpngate-sub/select', {warp_id: id});
+    // 订阅以当前管理弹窗这个身份做前置/直连：默认选 VPN Gate 组，不动另一组的身份。
+    if(id) await postJSON('/api/warp/vpngate-sub/select', {kind: 'vpngate', warp_id: id});
+    warpSubTab = 'vpngate';
     openWarpSub();
     return;
   }
@@ -5285,33 +5283,40 @@ function initAdmin(){
     renderWarp(d.nodes || []);
   };
   if($('#warpZTNew')) $('#warpZTNew').onclick = () => openWarpZT(null);
+  if($('#warpSubTabVPNGate')) $('#warpSubTabVPNGate').onclick = () => switchWarpSubTab('vpngate');
+  if($('#warpSubTabEndpoints')) $('#warpSubTabEndpoints').onclick = () => switchWarpSubTab('endpoints');
   if($('#warpSubCopy')) $('#warpSubCopy').onclick = () => {
     const v = $('#warpSubURL').value;
     if(v) copy(v, '订阅链接已复制');
   };
   if($('#warpSubRefresh')) $('#warpSubRefresh').onclick = async e => {
-    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/refresh', {}));
+    const kind = warpSubKind();
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/refresh', {kind}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
-    toast('出口已刷新：' + (d.exits || 0) + ' 条');
+    toast(kind === 'endpoints'
+      ? '端点已刷新：' + (d.endpoints || 0) + ' 条'
+      : '出口已刷新：' + (d.exits || 0) + ' 条');
   };
   if($('#warpSubReset')) $('#warpSubReset').onclick = async e => {
-    if(!(await confirmBox('重置后旧订阅链接立即失效，Throne 里要换新链接。继续？'))) return;
-    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {}));
+    const kind = warpSubKind();
+    if(!(await confirmBox('重置后「' + warpSubTabLabel(kind) + '」的旧订阅链接立即失效，Throne 里要换新链接；另一组订阅不受影响。继续？'))) return;
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {kind}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
     toast('令牌已重置');
   };
   if($('#warpSubDelete')) $('#warpSubDelete').onclick = async e => {
-    if(!(await confirmBox('删除订阅？\n会清理 Nginx 里为 /sub-warp/ 加的配置，并重置令牌；旧链接立即失效，已保存的域名与勾选全部清空。'))) return;
-    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/delete', {}));
+    const kind = warpSubKind();
+    if(!(await confirmBox('删除当前「' + warpSubTabLabel(kind) + '」订阅？\n只会重置这一组的令牌；另一组订阅不受影响。Nginx 里为 /sub-warp/ 加的配置仅在另一组也没在用该域名时才会清理。'))) return;
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/delete', {kind}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
     closeModal('warpsubbox');
     toast(d.nginx_message ? '已删除订阅 · ' + d.nginx_message : '已删除订阅');
   };
   if($('#warpSubWarp')) $('#warpSubWarp').onchange = async e => {
-    const d = await postJSON('/api/warp/vpngate-sub/select', {warp_id: e.target.value});
+    const d = await postJSON('/api/warp/vpngate-sub/select', {kind: warpSubKind(), warp_id: e.target.value});
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
   };
@@ -5323,18 +5328,11 @@ function initAdmin(){
     toast(d.nginx_message ? '订阅设置已保存 · ' + d.nginx_message : '订阅设置已保存');
   };
   if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
-    const d = await postJSON('/api/warp/vpngate-sub/config', {enabled: e.target.checked});
+    const kind = warpSubKind();
+    const d = await postJSON('/api/warp/vpngate-sub/config', {kind, enabled: e.target.checked});
     if(d.error){ e.target.checked = !e.target.checked; return toast(d.error, true); }
     renderWarpSub(d);
     toast(d.enabled ? '订阅已开启' : '订阅已关闭');
-  };
-  if($('#warpSubPanelAll')) $('#warpSubPanelAll').onchange = e => {
-    document.querySelectorAll('.warpSubPanelItem:not(:disabled)')
-      .forEach(x => { x.checked = e.target.checked; });
-  };
-  if($('#warpSubExitAll')) $('#warpSubExitAll').onchange = e => {
-    document.querySelectorAll('.warpSubExitItem')
-      .forEach(x => { x.checked = e.target.checked; });
   };
   if($('#warpZTDeleteSaved')) $('#warpZTDeleteSaved').onclick = async e => {
     const btn = e && e.currentTarget;

@@ -211,7 +211,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/zerotrust", handleWarpZeroTrust)
 	mux.HandleFunc("/api/warp/zerotrust/saved", handleWarpZTSaved)
 	mux.HandleFunc("/api/warp/zerotrust/saved/delete", handleWarpZTSaved)
-	// WARP + VPN Gate 全部出口链式订阅（状态/刷新/选身份/重置令牌）
+	// WARP 订阅（两组独立订阅：?kind=vpngate 为 WARP 直连+VPN Gate 全部出口；?kind=endpoints 为 WARP 直连+全部 WARP 端点）
 	mux.HandleFunc("/api/warp/vpngate-sub", handleVPNGateSubStatus)
 	mux.HandleFunc("/api/warp/vpngate-sub/refresh", handleVPNGateSubRefresh)
 	mux.HandleFunc("/api/warp/vpngate-sub/select", handleVPNGateSubSelect)

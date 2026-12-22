@@ -129,9 +129,10 @@ func StripBasePath(next http.Handler) http.Handler {
 			// handleSubJSON 还要验每用户令牌。以前这里直接 404，JSON 订阅在有访问路径时用不了。
 			next.ServeHTTP(w, r)
 		case strings.HasPrefix(r.URL.Path, "/sub-warp/"):
-			// WARP + VPN Gate 出口订阅链接由面板生成，直接挂根路径 /sub-warp/<token>，
-			// 不带访问路径；auth.Wrap 只放行 GET，handleVPNGateSub 还要验随机令牌。
-			// 以前这里直接 404，带访问路径时 Throne 更新订阅失败。
+			// WARP 订阅（VPN Gate 出口 / WARP 端点两组独立订阅）链接由面板生成，
+			// 直接挂根路径 /sub-warp/<token>，不带访问路径；auth.Wrap 只放行 GET，
+			// handleVPNGateSub 还要验随机令牌。
+			// 以前这里直接 404，带访问路径时客户端更新订阅失败。
 			next.ServeHTTP(w, r)
 		case r.URL.Path == base:
 			// 少了结尾斜杠时补上，否则页面里的相对路径会拼错

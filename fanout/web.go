@@ -1311,40 +1311,29 @@ const indexTemplate = `<!DOCTYPE html>
 <div class="modal" id="warpsubbox">
   <div class="sheet">
     <div class="head">
-      <h2>WARP + VPN Gate 出口订阅</h2>
+      <h2>WARP 订阅</h2>
       <span class="spacer"></span>
       <button class="icon" data-close="warpsubbox" title="关闭">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
     </div>
     <div class="body">
+      <div class="wseg" id="warpSubTabs">
+        <button type="button" class="on" id="warpSubTabVPNGate" data-wsubtab="vpngate">VPN Gate</button>
+        <button type="button" id="warpSubTabEndpoints" data-wsubtab="endpoints">WARP端点</button>
+      </div>
       <label class="subcheck subenable"><input type="checkbox" id="warpSubEnabled"> 开启订阅（关闭时链接请求一律拒绝）</label>
       <div class="fgrp">
         <h3>域名与前置 WARP</h3>
-        <label class="field"><span>域名（订阅链接和面板节点端点用这个域名）</span><select id="warpSubDomain"></select></label>
+        <label class="field"><span>域名（订阅链接用这个域名）</span><select id="warpSubDomain"></select></label>
         <div class="hintline" id="warpSubDomainHint" hidden></div>
         <label class="field"><span>前置 / 直连用的 WARP 身份</span><select id="warpSubWarp"></select></label>
-      </div>
-      <div class="fgrp">
-        <h3>包含内容</h3>
-        <label class="subcheck"><input type="checkbox" id="warpSubDirect" checked disabled> WARP 直连（前置代理选它）</label>
-        <div class="subgrp">
-          <h4>面板端点</h4>
-          <label class="subcheck"><input type="checkbox" id="warpSubPanelAll" checked> 全部端点</label>
-          <div id="warpSubPanelList"></div>
-        </div>
-        <div class="subgrp">
-          <h4>VPN Gate 出口</h4>
-          <label class="subcheck"><input type="checkbox" id="warpSubExitAll" checked> 全部出口</label>
-          <div id="warpSubExitList"></div>
-        </div>
       </div>
       <div class="fgrp">
         <h3>订阅链接（含 WARP 私钥，不要外发）</h3>
         <div class="hint" id="warpSubStatus">读取中…</div>
         <textarea id="warpSubURL" readonly rows="2" autocomplete="off" spellcheck="false"></textarea>
-        <div class="hint" id="warpSubSkip" hidden></div>
-        <div class="hint"><b>链式关键一步：</b>Throne 导入订阅后，编辑该订阅分组，把「前置代理」设为订阅里的 WARP 直连节点。设好后所有出口都经 WARP 出去；不设前置代理，出口是直连的。订阅更新不影响这个设置。</div>
+        <div class="hint" id="warpSubNote">手机 → WARP直连 → VPN Gate 出口 → 网站（服务器不开启出口隧道）。Throne 中把该订阅分组的「前置代理」设为订阅里的 WARP直连 节点；不设前置代理，出口是直连的。</div>
       </div>
     </div>
     <div class="foot">
