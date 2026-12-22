@@ -4,7 +4,9 @@ package main
 //
 // 同一路径前缀 /sub-warp/<token> 由两组独立令牌/状态区分：
 //   - vpngate：WARP 直连 + 全部 VPN Gate 出口（OpenVPN 配置档 JSON）；
-//   - endpoints：WARP 直连 + 全部第三方 WARP 端点（四组地址去重后全加）。
+//   - endpoints：WARP 直连 + 当前 WARP 身份对应的第三方端点池（普通 WARP
+//     身份只取 WarpIPv6+WarpIPv4 两组，ZeroTrust 身份只取 ZTIPv6+ZTIPv4
+//     两组，各自按 endpoint 去重，两种端点不混用）。
 // 两组都不包含任何面板节点，也不按国家/地区过滤（固定全部）。
 //
 // 形态（查 Throne 源码定的，不是猜的）：
@@ -156,7 +158,6 @@ func refreshVPNGateSub(force bool) (*vpngateSubState, error) {
 	vpngateSubMu.Lock()
 	defer vpngateSubMu.Unlock()
 	st := loadVPNGateSubLocked()
-	ensureVPNGateSubTokenLocked(st)
 	if !force && len(st.Nodes) > 0 && st.FetchedAt != "" {
 		if t, err := time.Parse(time.RFC3339, st.FetchedAt); err == nil &&
 			time.Since(t) < vpngateSubMinInterval {
@@ -501,23 +502,48 @@ type warpEndpointSubItem struct {
 	GroupKey string
 }
 
-// warpEndpointSubItems 把四组端点按组顺序摊平，按 endpoint 字符串跨组去重，
-// 保证每个地址只出现一次（四组全部加入，不按地区过滤）。
-func warpEndpointSubItems(g *warpEndpointGroups) []warpEndpointSubItem {
+// warpEndpointPoolGroupIndices 返回当前 WARP 身份对应端点池在
+// warpEndpointGroups.lists() 里的两组下标：ZeroTrust 只取 ZTIPv6+ZTIPv4
+// （2、3），普通 WARP 只取 WarpIPv6+WarpIPv4（0、1）。
+func warpEndpointPoolGroupIndices(zeroTrust bool) []int {
+	if zeroTrust {
+		return []int{2, 3}
+	}
+	return []int{0, 1}
+}
+
+// warpEndpointPoolKey / warpEndpointPoolLabel 标识端点池种类（payload 与 UI 用）。
+func warpEndpointPoolKey(zeroTrust bool) string {
+	if zeroTrust {
+		return "zerotrust"
+	}
+	return "warp"
+}
+
+func warpEndpointPoolLabel(zeroTrust bool) string {
+	if zeroTrust {
+		return "ZeroTrust 端点"
+	}
+	return "普通 WARP 端点"
+}
+
+// warpEndpointSubItems 按 WARP 身份取对应端点池：ZeroTrust 身份只取
+// ZTIPv6+ZTIPv4，普通 WARP 身份只取 WarpIPv6+WarpIPv4，池内按 endpoint
+// 字符串去重，两种身份的端点绝不混在一起。
+func warpEndpointSubItems(warp *warpIdentity, g *warpEndpointGroups) []warpEndpointSubItem {
 	if g == nil {
 		return nil
 	}
+	zeroTrust := warp != nil && warp.ZeroTrust
+	lists := g.lists()
 	seen := map[string]bool{}
 	var out []warpEndpointSubItem
-	for i, list := range g.lists() {
-		if list == nil {
+	for _, i := range warpEndpointPoolGroupIndices(zeroTrust) {
+		if i < 0 || i >= len(lists) || lists[i] == nil {
 			continue
 		}
-		label, key := "WARP-IPv6", "warp_ipv6"
-		if i < len(warpEndpointSubLabels) {
-			label, key = warpEndpointSubLabels[i], warpEndpointSubGroupKeys[i]
-		}
-		for _, it := range *list {
+		label, key := warpEndpointSubLabels[i], warpEndpointSubGroupKeys[i]
+		for _, it := range *lists[i] {
 			ep := strings.TrimSpace(it.Endpoint)
 			if ep == "" || seen[ep] {
 				continue
@@ -533,8 +559,9 @@ func warpEndpointSubItems(g *warpEndpointGroups) []warpEndpointSubItem {
 	return out
 }
 
-// buildWarpEndpointsSubLines 生成 WARP端点 订阅全部行：WARP 直连 + 全部
-// 第三方端点（四组全部地址，按 endpoint 去重），不含面板节点。
+// buildWarpEndpointsSubLines 生成 WARP端点 订阅全部行：WARP 直连 + 当前
+// WARP 身份对应端点池（普通 WARP 或 ZeroTrust 两组，按 endpoint 去重），
+// 不含面板节点、不混用两种端点。
 func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) []string {
 	var lines []string
 	unique := newSubUniqueNamer()
@@ -545,7 +572,7 @@ func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) 
 	} else {
 		lines = append(lines, direct.link())
 	}
-	for _, item := range warpEndpointSubItems(groups) {
+	for _, item := range warpEndpointSubItems(warp, groups) {
 		ep := *warp
 		ep.Endpoint = item.Endpoint
 		ep.Name = unique(fmt.Sprintf("端点-%s-%s-%s", item.Country, item.Group, item.Endpoint))
@@ -669,14 +696,24 @@ func writeWarpSubBody(w http.ResponseWriter, body, title string) {
 // vpngateSubPayload 是 UI 弹窗要的状态（不含出口配置原文）；kind 区分两组
 // 独立订阅（vpngate / endpoints）。
 func vpngateSubPayload(r *http.Request, kind string) map[string]any {
+	return vpngateSubPayloadWithWarpID(r, kind, "")
+}
+
+// vpngateSubPayloadWithWarpID 同 vpngateSubPayload，但可用 warpID 作为只读
+// 预览身份（GET ?warp_id= 按用户进入的节点立刻算端点池/身份，不写回状态文件）。
+func vpngateSubPayloadWithWarpID(r *http.Request, kind, warpID string) map[string]any {
 	kind = normalizeWarpSubKind(kind)
 	vpngateSubMu.Lock()
-	st := loadWarpSubLocked(kind)
-	ensureVPNGateSubTokenLocked(st)
-	_ = saveWarpSubLocked(kind, st)
+	stored := loadWarpSubLocked(kind)
 	vpngateSubMu.Unlock()
-
-	warp := selectedWarpIdentity(st)
+	hasToken := stored.Token != ""
+	canDelete := hasToken || stored.Enabled || stored.Domain != "" || stored.WarpID != ""
+	st := *stored
+	if wid := strings.TrimSpace(warpID); wid != "" {
+		st.WarpID = wid
+	}
+	warp := selectedWarpIdentity(&st)
+	warpZT := warp != nil && warp.ZeroTrust
 	scheme := "https"
 	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
 		// 面板在 nginx 后面时 Host 是面板域名；本地直连调试才走 http。
@@ -711,25 +748,33 @@ func vpngateSubPayload(r *http.Request, kind string) map[string]any {
 	if domain != "" {
 		subHost = domain
 	}
+	// 未生成过令牌（从未开启 / 刚删除）时只读返回空链接，不新建令牌。
+	url := ""
+	if hasToken {
+		url = scheme + "://" + subHost + "/sub-warp/" + st.Token
+	}
 	payload := map[string]any{
-		"kind":          kind,
-		"enabled":       st.Enabled,
-		"domains":       domains,
-		"domain_info":   domainInfo,
-		"nginx_action":  "",
-		"nginx_message": "",
-		"domain":        domain,
-		"url":           scheme + "://" + subHost + "/sub-warp/" + st.Token,
-		"warp_id":       st.WarpID,
-		"warp_name":     warpNameOf(warp),
-		"has_warp":      warp != nil,
-		"sub_bytes":     st.SubBytes,
-		"last_error":    st.LastError,
-		"generated_at":  st.GeneratedAt,
+		"kind":           kind,
+		"enabled":        st.Enabled,
+		"has_token":      hasToken,
+		"can_delete":     canDelete,
+		"domains":        domains,
+		"domain_info":    domainInfo,
+		"nginx_action":   "",
+		"nginx_message":  "",
+		"domain":         domain,
+		"url":            url,
+		"warp_id":        st.WarpID,
+		"warp_name":      warpNameOf(warp),
+		"warp_zerotrust": warpZT,
+		"has_warp":       warp != nil,
+		"sub_bytes":      st.SubBytes,
+		"last_error":     st.LastError,
+		"generated_at":   st.GeneratedAt,
 	}
 	if kind == warpSubKindEndpoints {
 		cache := loadWarpEndpoints()
-		items := warpEndpointSubItems(&cache.Groups)
+		items := warpEndpointSubItems(warp, &cache.Groups)
 		counts := map[string]int{"warp_ipv6": 0, "warp_ipv4": 0, "zt_ipv6": 0, "zt_ipv4": 0}
 		for _, it := range items {
 			counts[it.GroupKey]++
@@ -740,6 +785,9 @@ func vpngateSubPayload(r *http.Request, kind string) map[string]any {
 		}
 		payload["endpoints"] = len(items)
 		payload["endpoint_groups"] = counts
+		payload["endpoint_pool"] = warpEndpointPoolKey(warpZT)
+		payload["endpoint_pool_label"] = warpEndpointPoolLabel(warpZT)
+		payload["endpoint_zt"] = warpZT
 		payload["fetched_at"] = fetchedAt
 		payload["builtin"] = cache.UpdatedAt == 0
 	} else {
@@ -767,35 +815,37 @@ func handleVPNGateSubStatus(w http.ResponseWriter, r *http.Request) {
 	if !c.needMethod(http.MethodGet) {
 		return
 	}
-	c.ok(vpngateSubPayload(r, normalizeWarpSubKind(r.URL.Query().Get("kind"))))
+	q := r.URL.Query()
+	c.ok(vpngateSubPayloadWithWarpID(r, normalizeWarpSubKind(q.Get("kind")), q.Get("warp_id")))
 }
 
-// readWarpSubKindBody 读可选 JSON 体里的 kind（空体允许，默认 vpngate；也认
-// 查询参数 ?kind=）。
-func readWarpSubKindBody(c *apiCtx) (string, bool) {
+// readWarpSubKindBody 读可选 JSON 体里的 kind 与 warp_id（空体允许，默认
+// vpngate；也认查询参数 ?kind=）。warp_id 请求里带上了才返回非 nil。
+func readWarpSubKindBody(c *apiCtx) (string, *string, bool) {
 	kind := normalizeWarpSubKind(c.r.URL.Query().Get("kind"))
 	if c.r.Body == nil {
-		return kind, true
+		return kind, nil, true
 	}
 	blob, err := io.ReadAll(io.LimitReader(c.r.Body, 4096))
 	if err != nil {
 		c.fail(http.StatusBadRequest, "读取请求失败：%v", err)
-		return "", false
+		return "", nil, false
 	}
 	if len(strings.TrimSpace(string(blob))) == 0 {
-		return kind, true
+		return kind, nil, true
 	}
 	var req struct {
-		Kind string `json:"kind"`
+		Kind   string  `json:"kind"`
+		WarpID *string `json:"warp_id"`
 	}
 	if err := json.Unmarshal(blob, &req); err != nil {
 		c.fail(http.StatusBadRequest, "请求格式不对：%v", err)
-		return "", false
+		return "", nil, false
 	}
 	if strings.TrimSpace(req.Kind) != "" {
 		kind = normalizeWarpSubKind(req.Kind)
 	}
-	return kind, true
+	return kind, req.WarpID, true
 }
 
 type vpngateSubReq struct {
@@ -810,7 +860,7 @@ func handleVPNGateSubRefresh(w http.ResponseWriter, r *http.Request) {
 	if !c.needMethod(http.MethodPost) {
 		return
 	}
-	kind, ok := readWarpSubKindBody(c)
+	kind, warpID, ok := readWarpSubKindBody(c)
 	if !ok {
 		return
 	}
@@ -820,6 +870,9 @@ func handleVPNGateSubRefresh(w http.ResponseWriter, r *http.Request) {
 		_, err := updateWarpEndpoints(ctx)
 		vpngateSubMu.Lock()
 		st := loadWarpSubLocked(warpSubKindEndpoints)
+		if warpID != nil {
+			st.WarpID = strings.TrimSpace(*warpID)
+		}
 		if err != nil {
 			st.LastError = err.Error()
 		} else {
@@ -834,7 +887,15 @@ func handleVPNGateSubRefresh(w http.ResponseWriter, r *http.Request) {
 		c.ok(vpngateSubPayload(r, warpSubKindEndpoints))
 		return
 	}
-	if _, err := refreshVPNGateSub(true); err != nil {
+	_, err := refreshVPNGateSub(true)
+	if warpID != nil {
+		vpngateSubMu.Lock()
+		st := loadVPNGateSubLocked()
+		st.WarpID = strings.TrimSpace(*warpID)
+		_ = saveVPNGateSubLocked(st)
+		vpngateSubMu.Unlock()
+	}
+	if err != nil {
 		c.fail(http.StatusOK, "%s", err.Error())
 		return
 	}
@@ -873,14 +934,26 @@ func handleVPNGateSubResetToken(w http.ResponseWriter, r *http.Request) {
 	if !c.needMethod(http.MethodPost) {
 		return
 	}
-	kind, ok := readWarpSubKindBody(c)
+	kind, warpID, ok := readWarpSubKindBody(c)
 	if !ok {
 		return
 	}
 	vpngateSubMu.Lock()
 	st := loadWarpSubLocked(kind)
-	st.Token = randomAPIKey(32)
-	err := saveWarpSubLocked(kind, st)
+	var err error
+	changed := false
+	if warpID != nil {
+		st.WarpID = strings.TrimSpace(*warpID)
+		changed = true
+	}
+	// 从未开启/已删除（无令牌且关闭）时没有可重置的令牌，不凭空生成新令牌。
+	if st.Token != "" || st.Enabled {
+		st.Token = randomAPIKey(32)
+		changed = true
+	}
+	if changed {
+		err = saveWarpSubLocked(kind, st)
+	}
 	vpngateSubMu.Unlock()
 	if err != nil {
 		c.fail(http.StatusOK, "保存失败: %s", err.Error())
@@ -908,7 +981,7 @@ func handleVPNGateSubDelete(w http.ResponseWriter, r *http.Request) {
 	if !c.needMethod(http.MethodPost) {
 		return
 	}
-	kind, ok := readWarpSubKindBody(c)
+	kind, _, ok := readWarpSubKindBody(c)
 	if !ok {
 		return
 	}
@@ -1031,9 +1104,12 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	vpngateSubMu.Lock()
 	st := loadWarpSubLocked(kind)
-	ensureVPNGateSubTokenLocked(st)
 	if req.Enabled != nil {
 		st.Enabled = *req.Enabled
+	}
+	// 只有开启订阅时才生成令牌；关闭状态下保存域名/身份不会静默创建令牌。
+	if req.Enabled != nil && *req.Enabled {
+		ensureVPNGateSubTokenLocked(st)
 	}
 	if req.WarpID != nil {
 		st.WarpID = strings.TrimSpace(*req.WarpID)

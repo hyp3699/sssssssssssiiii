@@ -499,9 +499,11 @@ func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	if !strings.Contains(msg, "已清理") || !strings.Contains(msg, "站点 1 个") {
 		t.Fatalf("应带回 Nginx 清理提示: %q", msg)
 	}
-	url, _ := out["url"].(string)
-	if url == "" || strings.Contains(url, oldToken) {
-		t.Fatalf("应返回新令牌链接，不能再含旧令牌: %q", url)
+	if url, _ := out["url"].(string); url != "" {
+		t.Fatalf("删除后不应自动生成新令牌链接: %q", url)
+	}
+	if out["has_token"] != false {
+		t.Fatalf("删除后应 has_token=false: %+v", out)
 	}
 	if !fake.hasSince(mark, "nginx -t") {
 		t.Fatal("清理 Nginx 配置应跑 nginx -t 校验")
@@ -513,10 +515,13 @@ func TestVPNGateSubDeleteCleansNginxAndInvalidatesToken(t *testing.T) {
 	if oldRec.Code != http.StatusForbidden {
 		t.Fatalf("旧令牌应 403，得到 %d: %s", oldRec.Code, oldRec.Body.String())
 	}
-	// 状态文件已重建为默认空状态（新令牌、关闭、无域名/缓存）。
+	// 状态文件已删除，重新读取为默认空状态（无令牌、关闭、无域名/缓存）。
 	st2 := loadVPNGateSubLocked()
-	if st2.Token == "" || st2.Token == oldToken || st2.Enabled || st2.Domain != "" || len(st2.Nodes) != 0 {
+	if st2.Token != "" || st2.Enabled || st2.Domain != "" || len(st2.Nodes) != 0 {
 		t.Fatalf("删除后状态应是全新的默认空状态: %+v", st2)
+	}
+	if _, err := os.Stat(warpSubPathForKind(warpSubKindVPNGate)); !os.IsNotExist(err) {
+		t.Fatalf("删除后状态文件应不存在: %v", err)
 	}
 	// 已有站点的 include 行摘干净，原文逐字恢复；新建站点与片段都没了。
 	if blob, _ := os.ReadFile(attachPath); string(blob) != warpSubTestTwoBlocks {
@@ -699,6 +704,9 @@ func TestWarpSubTwoKindsIndependentAndSharedNginx(t *testing.T) {
 		}
 		if out["error"] != nil {
 			t.Fatalf("删除 %s 失败: %v", kind, out["error"])
+		}
+		if out["enabled"] != false || out["has_token"] != false || out["url"] != "" {
+			t.Fatalf("删除 %s 后应返回空链接默认状态（不自动生成令牌）: %+v", kind, out)
 		}
 		return out
 	}

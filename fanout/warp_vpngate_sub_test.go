@@ -176,8 +176,9 @@ func TestBuildVPNGateSubLinesGroupsNoPanel(t *testing.T) {
 	}
 }
 
-// endpoints 订阅：WARP 直连 + 四组全部地址跨组去重，名字带国家/组/地址且唯一。
-func TestBuildWarpEndpointsSubLinesAllGroupsDedupe(t *testing.T) {
+// endpoints 订阅（普通 WARP 身份）：WARP 直连 + 只取 WarpIPv6+WarpIPv4
+// 两组并按 endpoint 去重，绝不能混入 ZeroTrust 端点；名字带国家/组/地址且唯一。
+func TestBuildWarpEndpointsSubLinesNormalPoolOnly(t *testing.T) {
 	warp := &warpIdentity{
 		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
 		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
@@ -196,8 +197,8 @@ func TestBuildWarpEndpointsSubLinesAllGroupsDedupe(t *testing.T) {
 		ZTIPv4: []warpEndpointItem{{Endpoint: "103.192.212.176:443", Country: "日本"}},
 	}
 	lines := buildWarpEndpointsSubLines(warp, &groups)
-	if len(lines) != 5 { // 1 直连 + 4 个去重端点
-		t.Fatalf("应 1 直连 + 4 去重端点 = 5 行，得到 %d: %v", len(lines), lines)
+	if len(lines) != 3 { // 1 直连 + 2 个普通 WARP 去重端点
+		t.Fatalf("应 1 直连 + 2 普通 WARP 端点 = 3 行，得到 %d: %v", len(lines), lines)
 	}
 	docs := decodeThroneLines(t, lines)
 	names := map[string]bool{}
@@ -207,13 +208,14 @@ func TestBuildWarpEndpointsSubLinesAllGroupsDedupe(t *testing.T) {
 			t.Fatalf("命名应非空且唯一: %q", tag)
 		}
 		names[tag] = true
+		if strings.Contains(tag, "ZeroTrust") {
+			t.Fatalf("普通 WARP 身份订阅不应含 ZeroTrust 端点: %q", tag)
+		}
 	}
 	for _, want := range []string{
 		"WARP直连-WARP-MASQUE",
 		"端点-美国-WARP-IPv6-[2606:4700::1]:443",
 		"端点-新加坡-WARP-IPv4-47.236.6.10:8883",
-		"端点-美国-ZeroTrust-IPv6-[2606:4700::2]:443",
-		"端点-日本-ZeroTrust-IPv4-103.192.212.176:443",
 	} {
 		if !names[want] {
 			t.Errorf("缺命名 %q，实际: %v", want, names)
@@ -229,70 +231,183 @@ func TestBuildWarpEndpointsSubLinesAllGroupsDedupe(t *testing.T) {
 		port, _ := doc["server_port"].(float64)
 		servers[net.JoinHostPort(host, strconv.Itoa(int(port)))] = 1
 	}
-	for _, ep := range []string{"162.159.198.2:443", "[2606:4700::1]:443", "47.236.6.10:8883", "[2606:4700::2]:443", "103.192.212.176:443"} {
+	for _, ep := range []string{"162.159.198.2:443", "[2606:4700::1]:443", "47.236.6.10:8883"} {
 		if servers[ep] == 0 {
 			t.Errorf("订阅里缺 endpoint %s，实际: %v", ep, servers)
 		}
 	}
+	for _, ep := range []string{"[2606:4700::2]:443", "103.192.212.176:443"} {
+		if servers[ep] != 0 {
+			t.Errorf("普通 WARP 订阅不应含 ZeroTrust endpoint %s: %v", ep, servers)
+		}
+	}
 }
 
-// 内置快照（loadWarpEndpoints 无缓存时回退）四组全部地址都要进 endpoints 订阅。
-func TestWarpEndpointsSubBuiltinCoversAllFourGroups(t *testing.T) {
-	_, _ = setupPanel(t)
-	cache := loadWarpEndpoints()
-	items := warpEndpointSubItems(&cache.Groups)
-	if len(items) != 41 {
-		t.Fatalf("内置快照应有 41 个去重端点（24+1+12+4），得到 %d", len(items))
-	}
-	perGroup := map[string]int{}
-	seen := map[string]bool{}
-	for _, it := range items {
-		perGroup[it.GroupKey]++
-		if seen[it.Endpoint] {
-			t.Fatalf("端点重复: %s", it.Endpoint)
-		}
-		seen[it.Endpoint] = true
-	}
-	for _, key := range []string{"warp_ipv6", "warp_ipv4", "zt_ipv6", "zt_ipv4"} {
-		if perGroup[key] == 0 {
-			t.Errorf("内置快照缺组 %s: %v", key, perGroup)
-		}
-	}
+// endpoints 订阅（ZeroTrust 身份）：WARP 直连 + 只取 ZTIPv6+ZTIPv4 两组
+// 并按 endpoint 去重，绝不能混入普通 WARP 端点。
+func TestBuildWarpEndpointsSubLinesZeroTrustPoolOnly(t *testing.T) {
 	warp := &warpIdentity{
-		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
+		ID: "w2", Name: "ZT-TEAM", Type: "masque", ZeroTrust: true,
 		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
-		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+		IPv4: "172.16.0.3", Endpoint: "162.159.197.2:443",
 	}
-	lines := buildWarpEndpointsSubLines(warp, &cache.Groups)
-	if len(lines) != 1+len(items) {
-		t.Fatalf("应 1 直连 + %d 端点，得到 %d", len(items), len(lines))
+	groups := warpEndpointGroups{
+		WarpIPv6: []warpEndpointItem{{Endpoint: "[2606:4700::1]:443", Country: "美国"}},
+		WarpIPv4: []warpEndpointItem{{Endpoint: "47.236.6.10:8883", Country: "新加坡"}},
+		ZTIPv6: []warpEndpointItem{
+			{Endpoint: "[2606:4700::2]:443", Country: "美国"},
+			{Endpoint: "[2606:4700::2]:443", Country: "美国"}, // 组内重复
+		},
+		ZTIPv4: []warpEndpointItem{
+			{Endpoint: "103.192.212.176:443", Country: "日本"},
+			{Endpoint: "[2606:4700::2]:443", Country: "跨组重复"},
+		},
+	}
+	lines := buildWarpEndpointsSubLines(warp, &groups)
+	if len(lines) != 3 { // 1 直连 + 2 个 ZeroTrust 去重端点
+		t.Fatalf("应 1 直连 + 2 ZeroTrust 端点 = 3 行，得到 %d: %v", len(lines), lines)
 	}
 	docs := decodeThroneLines(t, lines)
 	names := map[string]bool{}
 	for _, doc := range docs {
-		if tag, _ := doc["tag"].(string); tag != "" {
-			if names[tag] {
-				t.Fatalf("命名重复: %q", tag)
-			}
-			names[tag] = true
+		tag, _ := doc["tag"].(string)
+		if tag == "" || names[tag] {
+			t.Fatalf("命名应非空且唯一: %q", tag)
+		}
+		names[tag] = true
+	}
+	firstTag, _ := docs[0]["tag"].(string)
+	if firstTag != "WARP直连-ZT-TEAM" {
+		t.Fatalf("第一行应是 WARP 直连: %q", firstTag)
+	}
+	for _, want := range []string{
+		"WARP直连-ZT-TEAM",
+		"端点-美国-ZeroTrust-IPv6-[2606:4700::2]:443",
+		"端点-日本-ZeroTrust-IPv4-103.192.212.176:443",
+	} {
+		if !names[want] {
+			t.Errorf("缺命名 %q，实际: %v", want, names)
 		}
 	}
-	// 四组都至少有一个具体地址出现在订阅里。
+	servers := map[string]int{}
+	for _, doc := range docs {
+		if doc["type"] != "masque" {
+			t.Fatalf("masque 身份应生成 masque 配置档: %+v", doc)
+		}
+		host, _ := doc["server"].(string)
+		port, _ := doc["server_port"].(float64)
+		servers[net.JoinHostPort(host, strconv.Itoa(int(port)))] = 1
+	}
+	for _, ep := range []string{"162.159.197.2:443", "[2606:4700::2]:443", "103.192.212.176:443"} {
+		if servers[ep] == 0 {
+			t.Errorf("ZeroTrust 订阅里缺 endpoint %s，实际: %v", ep, servers)
+		}
+	}
+	for _, ep := range []string{"[2606:4700::1]:443", "47.236.6.10:8883"} {
+		if servers[ep] != 0 {
+			t.Errorf("ZeroTrust 订阅不应含普通 WARP endpoint %s: %v", ep, servers)
+		}
+	}
+}
+
+// 内置快照（loadWarpEndpoints 无缓存时回退）按 WARP 身份分池：普通 WARP 只含
+// WarpIPv6+WarpIPv4 去重 25 条，ZeroTrust 只含 ZTIPv6+ZTIPv4 去重 16 条。
+func TestWarpEndpointsSubBuiltinPoolsSeparated(t *testing.T) {
+	_, _ = setupPanel(t)
+	cache := loadWarpEndpoints()
+	normal := &warpIdentity{
+		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}
+	zt := &warpIdentity{
+		ID: "w2", Name: "WARP-ZT", Type: "masque", ZeroTrust: true,
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.3", Endpoint: "162.159.197.2:443",
+	}
+	normalItems := warpEndpointSubItems(normal, &cache.Groups)
+	if len(normalItems) != 25 {
+		t.Fatalf("普通 WARP 端点池应有 25 个去重端点（24+1），得到 %d", len(normalItems))
+	}
+	ztItems := warpEndpointSubItems(zt, &cache.Groups)
+	if len(ztItems) != 16 {
+		t.Fatalf("ZeroTrust 端点池应有 16 个去重端点（12+4），得到 %d", len(ztItems))
+	}
+	for _, tc := range []struct {
+		name  string
+		items []warpEndpointSubItem
+		want  []string
+		ban   []string
+	}{
+		{"普通 WARP", normalItems, []string{"warp_ipv6", "warp_ipv4"}, []string{"zt_ipv6", "zt_ipv4"}},
+		{"ZeroTrust", ztItems, []string{"zt_ipv6", "zt_ipv4"}, []string{"warp_ipv6", "warp_ipv4"}},
+	} {
+		perGroup := map[string]int{}
+		seen := map[string]bool{}
+		for _, it := range tc.items {
+			perGroup[it.GroupKey]++
+			if seen[it.Endpoint] {
+				t.Fatalf("%s 端点重复: %s", tc.name, it.Endpoint)
+			}
+			seen[it.Endpoint] = true
+		}
+		for _, key := range tc.want {
+			if perGroup[key] == 0 {
+				t.Errorf("%s 池缺组 %s: %v", tc.name, key, perGroup)
+			}
+		}
+		for _, key := range tc.ban {
+			if perGroup[key] != 0 {
+				t.Errorf("%s 池不应含组 %s: %v", tc.name, key, perGroup)
+			}
+		}
+	}
+	normalLines := buildWarpEndpointsSubLines(normal, &cache.Groups)
+	if len(normalLines) != 1+len(normalItems) {
+		t.Fatalf("普通 WARP 应 1 直连 + %d 端点，得到 %d", len(normalItems), len(normalLines))
+	}
+	ztLines := buildWarpEndpointsSubLines(zt, &cache.Groups)
+	if len(ztLines) != 1+len(ztItems) {
+		t.Fatalf("ZeroTrust 应 1 直连 + %d 端点，得到 %d", len(ztItems), len(ztLines))
+	}
+	// 订阅正文是 throne://add/<base64>，要解码后看配置档名/服务器。
+	tagsOf := func(lines []string) string {
+		var b strings.Builder
+		for _, doc := range decodeThroneLines(t, lines) {
+			if tag, _ := doc["tag"].(string); tag != "" {
+				b.WriteString(tag)
+				b.WriteByte('\n')
+			}
+		}
+		return b.String()
+	}
+	normalTags := tagsOf(normalLines)
+	ztTags := tagsOf(ztLines)
 	for _, needle := range []string{
 		"[2602:fc59:b0:64::a29f:c602]:443", // WARP IPv6
 		"47.236.6.10:8883",                 // WARP IPv4
+	} {
+		if !strings.Contains(normalTags, needle) {
+			t.Errorf("普通 WARP 订阅缺地址 %s", needle)
+		}
+	}
+	for _, needle := range []string{
 		"[2602:fc59:b0:64::a29f:c502]:443", // ZeroTrust IPv6
 		"103.192.212.176:443",              // ZeroTrust IPv4
 	} {
-		found := false
-		for tag := range names {
-			if strings.Contains(tag, needle) {
-				found = true
-				break
-			}
+		if !strings.Contains(ztTags, needle) {
+			t.Errorf("ZeroTrust 订阅缺地址 %s", needle)
 		}
-		if !found {
-			t.Errorf("订阅缺组内地址 %s", needle)
+	}
+	// 两种订阅互不包含对方端点。
+	for _, bad := range []string{"[2602:fc59:b0:64::a29f:c502]:443", "103.192.212.176:443", "ZeroTrust"} {
+		if strings.Contains(normalTags, bad) {
+			t.Errorf("普通 WARP 订阅不应含 ZeroTrust 地址 %s", bad)
+		}
+	}
+	for _, bad := range []string{"[2602:fc59:b0:64::a29f:c602]:443", "47.236.6.10:8883", "WARP-IPv6", "WARP-IPv4"} {
+		if strings.Contains(ztTags, bad) {
+			t.Errorf("ZeroTrust 订阅不应含普通 WARP 地址 %s", bad)
 		}
 	}
 }
@@ -366,8 +481,11 @@ func TestWarpSubHandlerEmitsBothKindsWithoutPanelNodes(t *testing.T) {
 	if strings.Contains(body2, "vless://") || strings.Contains(body2, "面板节点-") {
 		t.Fatalf("endpoints 订阅不应含面板节点:\n%s", body2)
 	}
-	if n := strings.Count(strings.TrimSpace(body2), "\n") + 1; n != 42 {
-		t.Fatalf("endpoints 订阅应 1 直连 + 41 端点 = 42 行，得到 %d", n)
+	if n := strings.Count(strings.TrimSpace(body2), "\n") + 1; n != 26 {
+		t.Fatalf("普通 WARP 身份 endpoints 订阅应 1 直连 + 25 端点 = 26 行，得到 %d", n)
+	}
+	if strings.Contains(body2, "ZeroTrust") || strings.Contains(body2, "103.192.212.176:443") {
+		t.Fatalf("普通 WARP 身份 endpoints 订阅不应含 ZeroTrust 端点:\n%s", body2)
 	}
 }
 
@@ -517,8 +635,9 @@ func TestVPNGateSubBypassesBasePath(t *testing.T) {
 	}
 }
 
-// 单页小窗里单独切开关（只发 kind+enabled）不能冲掉已保存的域名/WARP 身份，
-// 保存后返回的订阅链接始终带非空令牌；两组订阅的状态/令牌互不影响。
+// 单页小窗里单独切开关（只发 kind+enabled）不能冲掉已保存的域名/WARP 身份；
+// 未开启时保存域名/身份不生成令牌也不返回链接；开启才生成令牌并返回链接；
+// 关闭后保留令牌，重新开启恢复同一链接；两组订阅的状态/令牌互不影响。
 func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeSelfStealCert(t, lp, "sub.example.com")
@@ -545,31 +664,48 @@ func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 		}
 		return out
 	}
+	// 未开启：保存域名/WARP 身份不应静默生成令牌或返回链接。
 	out := cfg(`{"kind":"vpngate","warp_id":"w1","domain":"sub.example.com"}`)
 	if out["kind"] != "vpngate" {
 		t.Fatalf("kind 回显不对: %+v", out)
 	}
-	url, _ := out["url"].(string)
-	token := strings.TrimPrefix(url, "https://sub.example.com/sub-warp/")
-	if token == "" || token == url || strings.ContainsAny(token, "/") {
-		t.Fatalf("保存后应返回带非空令牌的完整订阅链接: %q", url)
+	if out["has_token"] != false || out["url"] != "" {
+		t.Fatalf("未开启时保存域名不应生成令牌/链接: %+v", out)
+	}
+	if st := loadVPNGateSubLocked(); st.Token != "" || st.Enabled {
+		t.Fatalf("未开启时不应落盘令牌: %+v", st)
 	}
 	if out["domain"] != "sub.example.com" || out["warp_id"] != "w1" {
 		t.Fatalf("保存后配置回显不对: %+v", out)
 	}
+	// 开启才生成令牌并返回链接。
 	out = cfg(`{"kind":"vpngate","enabled":true}`)
-	if out["enabled"] != true {
-		t.Fatalf("开关应已打开: %+v", out)
+	if out["enabled"] != true || out["has_token"] != true {
+		t.Fatalf("开关应已打开并生成令牌: %+v", out)
 	}
 	if out["domain"] != "sub.example.com" || out["warp_id"] != "w1" {
 		t.Fatalf("只切开关不应冲掉域名/WARP 身份: %+v", out)
 	}
-	if u, _ := out["url"].(string); u != url {
-		t.Fatalf("只切开关不应重置令牌/域名: %q vs %q", u, url)
+	url, _ := out["url"].(string)
+	token := strings.TrimPrefix(url, "https://sub.example.com/sub-warp/")
+	if token == "" || token == url || strings.ContainsAny(token, "/") {
+		t.Fatalf("开启后应返回带非空令牌的完整订阅链接: %q", url)
 	}
+	// 关闭保留令牌与原链接（不逼 Throne 重新导入）。
 	out = cfg(`{"kind":"vpngate","enabled":false}`)
-	if out["enabled"] != false || out["domain"] != "sub.example.com" {
-		t.Fatalf("关开关后设置应保留: %+v", out)
+	if out["enabled"] != false || out["has_token"] != true || out["domain"] != "sub.example.com" {
+		t.Fatalf("关开关后设置与令牌应保留: %+v", out)
+	}
+	if u, _ := out["url"].(string); u != url {
+		t.Fatalf("关闭后应保留原链接: %q vs %q", u, url)
+	}
+	// 重新开启恢复同一链接。
+	out = cfg(`{"kind":"vpngate","enabled":true}`)
+	if out["enabled"] != true {
+		t.Fatalf("重新开启失败: %+v", out)
+	}
+	if u, _ := out["url"].(string); u != url {
+		t.Fatalf("重新开启应恢复原链接: %q vs %q", u, url)
 	}
 
 	// endpoints 独立保存：自己的 token / 域名 / 开关，不动 vpngate。
@@ -609,5 +745,213 @@ func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
 	}
 	if got2["kind"] != "vpngate" {
 		t.Fatalf("省略 kind 应默认 vpngate: %+v", got2)
+	}
+}
+
+// 全新状态（从未开启）GET /api/warp/vpngate-sub 是只读的：不生成令牌、
+// url 为空、has_token=false，也不落盘状态文件；reset-token 在空状态同样
+// 不凭空造令牌。
+func TestVPNGateSubStatusFreshDoesNotGenerateToken(t *testing.T) {
+	setupPanel(t)
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
+		ID: "w1", Name: "WARP", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{warpSubKindVPNGate, warpSubKindEndpoints} {
+		req := httptest.NewRequest(http.MethodGet, "/api/warp/vpngate-sub?kind="+kind, nil)
+		req.Host = "panel.example.com"
+		rec := httptest.NewRecorder()
+		handleVPNGateSubStatus(rec, req)
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if got["kind"] != kind || got["enabled"] != false || got["has_token"] != false || got["url"] != "" {
+			t.Fatalf("全新 %s 状态应无令牌且 url 为空: %+v", kind, got)
+		}
+		if st := loadWarpSubLocked(kind); st.Token != "" {
+			t.Fatalf("GET 状态不应为 %s 生成令牌: %+v", kind, st)
+		}
+		if _, err := os.Stat(warpSubPathForKind(kind)); !os.IsNotExist(err) {
+			t.Fatalf("GET 状态不应为 %s 创建状态文件: %v", kind, err)
+		}
+	}
+	rr := httptest.NewRecorder()
+	handleVPNGateSubResetToken(rr, httptest.NewRequest(http.MethodPost,
+		"/api/warp/vpngate-sub/reset-token", strings.NewReader(`{"kind":"vpngate"}`)))
+	var rout map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &rout); err != nil {
+		t.Fatalf("重置返回不是 JSON: %s", rr.Body.String())
+	}
+	if rout["error"] != nil || rout["has_token"] != false || rout["url"] != "" {
+		t.Fatalf("空状态重置令牌不应凭空生成令牌: %+v", rout)
+	}
+	if st := loadVPNGateSubLocked(); st.Token != "" {
+		t.Fatalf("空状态重置令牌不应落盘令牌: %+v", st)
+	}
+}
+
+// WARP端点 状态按所选 WARP 身份给对应池的条数与文案：普通 WARP 25 条、
+// ZeroTrust 16 条；切换进入节点后接口返回的统计立即跟着换。
+func TestWarpEndpointsSubPayloadFollowsSelectedWarpIdentity(t *testing.T) {
+	setupPanel(t)
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{
+		{ID: "w1", Name: "WARP", Type: "masque", PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+			IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443"},
+		{ID: "w2", Name: "ZT", Type: "masque", ZeroTrust: true, Team: "team", PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+			IPv4: "172.16.0.3", Endpoint: "162.159.197.2:443"},
+	}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectWarp := func(id string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/select",
+			strings.NewReader(`{"kind":"endpoints","warp_id":"`+id+`"}`))
+		r.Host = "panel.example.com"
+		handleVPNGateSubSelect(rec, r)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if out["error"] != nil {
+			t.Fatalf("切换 WARP 身份失败: %v", out["error"])
+		}
+		return out
+	}
+	check := func(out map[string]any, pool, label string, count int, groups map[string]int) {
+		t.Helper()
+		if out["endpoint_pool"] != pool || out["endpoint_pool_label"] != label {
+			t.Fatalf("端点池标识不对，期望 %s/%s: %+v", pool, label, out)
+		}
+		if n, ok := out["endpoints"].(float64); !ok || int(n) != count {
+			t.Fatalf("端点数应为 %d: %+v", count, out["endpoints"])
+		}
+		rawGroups, _ := out["endpoint_groups"].(map[string]any)
+		for k, want := range groups {
+			if n, _ := rawGroups[k].(float64); int(n) != want {
+				t.Errorf("endpoint_groups[%s] 应为 %d，实际 %v: %+v", k, want, rawGroups[k], rawGroups)
+			}
+		}
+	}
+	check(selectWarp("w1"), "warp", "普通 WARP 端点", 25,
+		map[string]int{"warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
+	check(selectWarp("w2"), "zerotrust", "ZeroTrust 端点", 16,
+		map[string]int{"warp_ipv6": 0, "warp_ipv4": 0, "zt_ipv6": 12, "zt_ipv4": 4})
+	check(selectWarp("w1"), "warp", "普通 WARP 端点", 25,
+		map[string]int{"warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
+}
+
+// 从节点进入订阅：GET ?warp_id= 只读预览对应端点池（不写状态文件、不生成
+// 令牌）；开启时带 warp_id 才写入绑定，后续状态按该节点生成对应端点池；
+// 无 warp_id 的 GET 用已绑定节点；带 warp_id 的 GET 仍只预览不覆盖状态。
+func TestVPNGateSubWarpIDPreviewReadOnlyAndBindOnEnable(t *testing.T) {
+	setupPanel(t)
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{
+		{ID: "w1", Name: "WARP", Type: "masque", PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+			IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443"},
+		{ID: "w3", Name: "ZT", Type: "masque", ZeroTrust: true, Team: "team", PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+			IPv4: "172.16.0.3", Endpoint: "162.159.197.2:443"},
+	}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := func(kind, warpID string) map[string]any {
+		t.Helper()
+		url := "/api/warp/vpngate-sub?kind=" + kind
+		if warpID != "" {
+			url += "&warp_id=" + warpID
+		}
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.Host = "panel.example.com"
+		rec := httptest.NewRecorder()
+		handleVPNGateSubStatus(rec, req)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		return out
+	}
+	assertPool := func(out map[string]any, pool, label, name string, zt bool, count int) {
+		t.Helper()
+		if out["endpoint_pool"] != pool || out["endpoint_pool_label"] != label || out["endpoint_zt"] != zt {
+			t.Fatalf("端点池不对，期望 %s/%s/%v: %+v", pool, label, zt, out)
+		}
+		if n, _ := out["endpoints"].(float64); int(n) != count {
+			t.Fatalf("端点数应为 %d: %+v", count, out["endpoints"])
+		}
+		if out["warp_name"] != name || out["warp_zerotrust"] != zt {
+			t.Fatalf("节点信息不对，期望 %s/%v: %+v", name, zt, out)
+		}
+	}
+	// GET 带 warp_id 只读预览：普通节点 25 条 / ZeroTrust 节点 16 条，均不落盘。
+	out := preview(warpSubKindEndpoints, "w1")
+	assertPool(out, "warp", "普通 WARP 端点", "WARP", false, 25)
+	if out["has_token"] != false || out["url"] != "" {
+		t.Fatalf("只读预览不应生成令牌/链接: %+v", out)
+	}
+	if _, err := os.Stat(warpSubPathForKind(warpSubKindEndpoints)); !os.IsNotExist(err) {
+		t.Fatalf("GET 预览不应创建状态文件: %v", err)
+	}
+	out = preview(warpSubKindEndpoints, "w3")
+	assertPool(out, "zerotrust", "ZeroTrust 端点", "ZT", true, 16)
+	if _, err := os.Stat(warpSubPathForKind(warpSubKindEndpoints)); !os.IsNotExist(err) {
+		t.Fatalf("GET 预览 ZeroTrust 也不应创建状态文件: %v", err)
+	}
+	// 开启时带 warp_id=w3 才真正绑定并生成令牌。
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/config",
+		strings.NewReader(`{"kind":"endpoints","enabled":true,"warp_id":"w3"}`))
+	r.Host = "panel.example.com"
+	handleVPNGateSubConfig(rec, r)
+	var enabled map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &enabled); err != nil {
+		t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+	}
+	if enabled["error"] != nil {
+		t.Fatalf("开启失败: %v", enabled["error"])
+	}
+	assertPool(enabled, "zerotrust", "ZeroTrust 端点", "ZT", true, 16)
+	if enabled["enabled"] != true || enabled["has_token"] != true || enabled["warp_id"] != "w3" {
+		t.Fatalf("开启后应绑定 w3 并生成令牌: %+v", enabled)
+	}
+	if u, _ := enabled["url"].(string); !strings.HasPrefix(u, "https://panel.example.com/sub-warp/") {
+		t.Fatalf("开启后应返回订阅链接: %q", u)
+	}
+	st := loadWarpSubLocked(warpSubKindEndpoints)
+	if !st.Enabled || st.WarpID != "w3" || st.Token == "" {
+		t.Fatalf("开启后状态应绑定 w3 并有令牌: %+v", st)
+	}
+	// 不带 warp_id 的 GET 用已绑定节点（w3）；带 w1 的 GET 只预览不覆盖状态。
+	assertPool(preview(warpSubKindEndpoints, ""), "zerotrust", "ZeroTrust 端点", "ZT", true, 16)
+	assertPool(preview(warpSubKindEndpoints, "w1"), "warp", "普通 WARP 端点", "WARP", false, 25)
+	if st := loadWarpSubLocked(warpSubKindEndpoints); st.WarpID != "w3" {
+		t.Fatalf("只读预览不应改掉已绑定节点: %+v", st)
+	}
+	// 重置令牌带 warp_id=w1 同步绑定到进入节点。
+	rr := httptest.NewRecorder()
+	handleVPNGateSubResetToken(rr, httptest.NewRequest(http.MethodPost,
+		"/api/warp/vpngate-sub/reset-token", strings.NewReader(`{"kind":"endpoints","warp_id":"w1"}`)))
+	var reset map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &reset); err != nil {
+		t.Fatalf("重置返回不是 JSON: %s", rr.Body.String())
+	}
+	assertPool(reset, "warp", "普通 WARP 端点", "WARP", false, 25)
+	if reset["warp_id"] != "w1" || reset["has_token"] != true {
+		t.Fatalf("重置应绑定 w1 并保留新令牌: %+v", reset)
+	}
+	if st := loadWarpSubLocked(warpSubKindEndpoints); st.WarpID != "w1" || st.Token == "" {
+		t.Fatalf("重置后状态应绑定 w1: %+v", st)
 	}
 }

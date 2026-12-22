@@ -1324,15 +1324,15 @@ const indexTemplate = `<!DOCTYPE html>
       </div>
       <label class="subcheck subenable"><input type="checkbox" id="warpSubEnabled"> 开启订阅（关闭时链接请求一律拒绝）</label>
       <div class="fgrp">
-        <h3>域名与前置 WARP</h3>
+        <h3>域名与当前节点</h3>
         <label class="field"><span>域名（订阅链接用这个域名）</span><select id="warpSubDomain"></select></label>
         <div class="hintline" id="warpSubDomainHint" hidden></div>
-        <label class="field"><span>前置 / 直连用的 WARP 身份</span><select id="warpSubWarp"></select></label>
+        <div class="hintline" id="warpSubWarpName">当前节点：读取中…</div>
       </div>
       <div class="fgrp">
         <h3>订阅链接（含 WARP 私钥，不要外发）</h3>
         <div class="hint" id="warpSubStatus">读取中…</div>
-        <textarea id="warpSubURL" readonly rows="2" autocomplete="off" spellcheck="false"></textarea>
+        <textarea id="warpSubURL" readonly rows="2" autocomplete="off" spellcheck="false" placeholder="开启订阅后自动生成链接"></textarea>
         <div class="hint" id="warpSubNote">手机 → WARP直连 → VPN Gate 出口 → 网站（服务器不开启出口隧道）。Throne 中把该订阅分组的「前置代理」设为订阅里的 WARP直连 节点；不设前置代理，出口是直连的。</div>
       </div>
     </div>

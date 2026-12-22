@@ -4988,6 +4988,10 @@ async function run(name, want, fn){
     created_at: '2026-12-16 17:31:00', account_type: 'unlimited', has_license: true,
     link: 'masque://BBB%3D@162.159.198.2:443?transport=h3#WARP-MASQUE',
     json: '{"type":"masque-client"}', throne: 'throne://add/eyJ0eXBlIjoibWFzcXVlIn0'};
+  const baseW3 = {id: 'w3', name: 'WARP-ZT', type: 'masque', zerotrust: true, team: 'myteam',
+    endpoint: '162.159.197.2:443', created_at: '2026-12-16 17:32:00', account_type: 'free',
+    has_license: false, link: 'masque://CCC%3D@162.159.197.2:443?transport=h3#WARP-ZT',
+    json: '{"type":"masque-client"}', throne: 'throne://add/eyJ0eXBlIjoiWlQifQ'};
   const mkNodes = (o1, o2) => [Object.assign({}, baseW1, o1 || {}), Object.assign({}, baseW2, o2 || {})];
   // 第三方端点接口（内置快照形态：24/1/12/4）
   const epItem = (endpoint, country) => ({endpoint, country});
@@ -5073,7 +5077,7 @@ async function run(name, want, fn){
   const enAt = subBlock.indexOf('id="warpSubEnabled"');
   const domAt = subBlock.indexOf('<select id="warpSubDomain"');
   const hintAt = subBlock.indexOf('id="warpSubDomainHint"');
-  const warpAt = subBlock.indexOf('id="warpSubWarp"');
+  const warpNameAt = subBlock.indexOf('id="warpSubWarpName"');
   const statusAt = subBlock.indexOf('id="warpSubStatus"');
   const urlAt = subBlock.indexOf('id="warpSubURL"');
   const noteAt = subBlock.indexOf('id="warpSubNote"');
@@ -5082,9 +5086,14 @@ async function run(name, want, fn){
     subBlock.includes('data-wsubtab="vpngate">VPN Gate</button>') &&
     subBlock.includes('data-wsubtab="endpoints">WARP端点</button>'),
     '弹窗 body 最顶部有两个标签按钮：VPN Gate / WARP端点');
-  assert(enAt >= 0 && enAt < domAt && domAt < hintAt && hintAt < warpAt && warpAt < statusAt &&
+  assert(enAt >= 0 && enAt < domAt && domAt < hintAt && hintAt < warpNameAt && warpNameAt < statusAt &&
     statusAt < urlAt && urlAt < noteAt,
-    '单页顺序：标签 → 开关 → 域名下拉 → 域名状态提示 → WARP 下拉 → 状态 → 订阅链接 → 用法说明');
+    '单页顺序：标签 → 开关 → 域名下拉 → 域名状态提示 → 当前节点行 → 状态 → 订阅链接 → 用法说明');
+  assert(!subBlock.includes('<select id="warpSubWarp"') && !subBlock.includes('id="warpSubWarp"') &&
+    !subBlock.includes('前置 / 直连用的 WARP 身份'),
+    '「前置 / 直连用的 WARP 身份」下拉选择框已移除');
+  assert(subBlock.includes('<div class="hintline" id="warpSubWarpName">当前节点：读取中…</div>'),
+    '改为只读的「当前节点」行 #warpSubWarpName');
   assert(!subBlock.includes('warpSubPanelAll') && !subBlock.includes('warpSubPanelList') &&
     !subBlock.includes('warpSubExitAll') && !subBlock.includes('warpSubExitList') &&
     !subBlock.includes('warpSubSkip') && !subBlock.includes('warpSubDirect') &&
@@ -5107,11 +5116,16 @@ async function run(name, want, fn){
     '前端已移除面板节点/国家勾选逻辑');
   assert(adminJsWarp.includes('data-wsubtab') === false || adminJsWarp.includes('warpSubTabEndpoints'),
     '前端绑定 WARP端点 标签');
-  assert(adminJsWarp.includes('四组地址') && adminJsWarp.includes('一般无需设置「前置代理」'),
-    '前端 WARP端点 说明写明四组地址全部加入、一般无需前置代理');
+  assert(!adminJsWarp.includes("$('#warpSubWarp')") && !adminJsWarp.includes('id="warpSubWarp"'),
+    '前端已移除 #warpSubWarp 下拉渲染与绑定');
+  assert(adminJsWarp.includes('普通 WARP 身份只加入') && adminJsWarp.includes('ZeroTrust 身份只加入') &&
+    adminJsWarp.includes('两种端点不混用') && adminJsWarp.includes('一般无需设置「前置代理」'),
+    '前端 WARP端点 说明写明按身份只取对应两组端点、两种端点不混用、一般无需前置代理');
   assert(subBlock.includes('id="warpSubEnabled"') && !subBlock.includes('id="warpSubEnabled" checked') &&
     subBlock.includes('class="subcheck subenable"'), '订阅开关默认关闭并放在顶部醒目位置');
-  assert(subBlock.includes('<textarea id="warpSubURL" readonly rows="2"'), '订阅链接用可换行只读 textarea，手机上不被横向截断');
+  assert(subBlock.includes('<textarea id="warpSubURL" readonly rows="2"') &&
+    subBlock.includes('placeholder="开启订阅后自动生成链接"'),
+    '订阅链接用可换行只读 textarea，带未开启占位提示');
   assert(subBlock.includes('id="warpSubReset"') && !subBlock.includes('id="warpSubReset" hidden') &&
     subBlock.includes('<button class="danger" id="warpSubDelete">删除订阅</button>') &&
     subBlock.includes('<button id="warpSubRefresh">刷新出口</button>') && subBlock.includes('id="warpSubSave"') &&
@@ -5150,35 +5164,43 @@ async function run(name, want, fn){
        subInfo('attach.example.com', 'nginx_attach', '已有 Nginx · 保存时挂接 /sub-warp/', '保存时挂接 /sub-warp/'),
        subInfo('nocert.example.com', 'no_cert', '无证书 · 不可用', '该域名没有证书')];
   const subUrlPayload = (o) => Object.assign({
-    kind: 'vpngate',
-    enabled: false, domains: ['fanout.example.com', 'attach.example.com', 'nocert.example.com'],
+    kind: 'vpngate', enabled: false, has_token: true, can_delete: true,
+    domains: ['fanout.example.com', 'attach.example.com', 'nocert.example.com'],
     domain_info: subDomainInfo({}),
     domain: 'fanout.example.com',
     url: 'https://fanout.example.com/sub-warp/tok1234567890abcdef', warp_id: 'w1',
-    warp_name: 'WARP-MASQUE',
-    has_warp: true, exits: 3, countries: 2, skipped: 0, fetched_at: '', last_error: '',
+    warp_name: 'WARP', warp_zerotrust: false, has_warp: true,
+    exits: 3, countries: 2, skipped: 0, fetched_at: '', last_error: '',
     sub_bytes: 1024, generated_at: '2026-12-22T09:00:00+08:00',
   }, o || {});
   const subEpPayload = (o) => subUrlPayload(Object.assign({
     kind: 'endpoints', enabled: true,
     url: 'https://fanout.example.com/sub-warp/epToken1234567890abcdef',
-    endpoints: 41, endpoint_groups: {warp_ipv6: 24, warp_ipv4: 1, zt_ipv6: 12, zt_ipv4: 4},
+    endpoints: 25, endpoint_groups: {warp_ipv6: 24, warp_ipv4: 1, zt_ipv6: 0, zt_ipv4: 0},
+    endpoint_pool: 'warp', endpoint_pool_label: '普通 WARP 端点', endpoint_zt: false,
     builtin: false, fetched_at: '2026-12-22T08:00:00+08:00', sub_bytes: 8192,
   }, o || {}));
-  responses['api/warp/vpngate-sub?kind=vpngate'] = subUrlPayload();
-  responses['api/warp/vpngate-sub?kind=endpoints'] = subEpPayload();
+  const subEpZtPayload = (o) => subEpPayload(Object.assign({
+    warp_id: 'w3', warp_name: 'WARP-ZT', warp_zerotrust: true,
+    endpoint_pool: 'zerotrust', endpoint_pool_label: 'ZeroTrust 端点', endpoint_zt: true,
+    endpoints: 16, endpoint_groups: {warp_ipv6: 0, warp_ipv4: 0, zt_ipv6: 12, zt_ipv4: 4},
+  }, o || {}));
+  ctx.renderWarp(mkNodes().concat([baseW3]));
+  responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w1'] = subUrlPayload();
+  responses['api/warp/vpngate-sub?kind=endpoints&warp_id=w1'] = subEpPayload();
   const realFetchSub = ctx.fetch;
   const fetchedSubUrls = [];
   ctx.fetch = async (url, opts) => {
     fetchedSubUrls.push(url);
     return realFetchSub(url, opts);
   };
-  await ctx.openWarpSub();
-  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=vpngate') &&
+  await ctx.openWarpSub('w1');
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=vpngate&warp_id=w1') &&
     el('#warpsubbox').classList.contains('open') && el('#warpSubEnabled').checked === false &&
     el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/tok1234567890abcdef' &&
-    el('#warpSubDomain').value === 'fanout.example.com' && el('#warpSubWarp').value === 'w1',
-    '打开单页小窗：按 kind=vpngate 拉状态，开关、域名下拉、链接立即可见');
+    el('#warpSubDomain').value === 'fanout.example.com' &&
+    el('#warpSubWarpName').textContent === '当前节点：WARP（普通 WARP）',
+    '打开单页小窗：按 kind=vpngate&warp_id=w1 拉状态，当前节点行显示节点与普通 WARP 类型');
   assert(el('#warpSubTabVPNGate').classList.contains('on') && !el('#warpSubTabEndpoints').classList.contains('on') &&
     el('#warpSubRefresh').textContent === '刷新出口' && el('#warpSubNote').textContent.includes('前置代理'),
     '默认 VPN Gate 标签高亮、刷新按钮写刷新出口、说明为前置代理链式');
@@ -5200,10 +5222,35 @@ async function run(name, want, fn){
     el('#warpSubDomainHint').className.includes('bad'), '无证书域名显示警示提示');
   el('#warpSubDomain').value = 'fanout.example.com';
   el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
-  assert(el('#warpSubStatus').textContent.includes('订阅当前关闭'),
-    '关闭状态时状态行提示链接会被拒绝');
-  responses['api/warp/vpngate-sub?kind=vpngate'] = subUrlPayload({ enabled: true });
-  await ctx.openWarpSub();
+  assert(el('#warpSubStatus').textContent.includes('订阅已关闭：链接请求会被拒绝，重新开启后恢复原链接'),
+    '关闭但已有令牌时状态行提示关闭并会恢复原链接');
+  // 从未开启（无令牌）：URL 为空带占位，复制/重置/删除禁用，开关仍可用
+  responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w1'] =
+    subUrlPayload({ enabled: false, has_token: false, can_delete: false, url: '' });
+  await ctx.openWarpSub('w1');
+  assert(el('#warpSubURL').value === '' && el('#warpSubURL').placeholder === '开启订阅后自动生成链接' &&
+    el('#warpSubCopy').disabled === true && el('#warpSubReset').disabled === true &&
+    el('#warpSubDelete').disabled === true && el('#warpSubEnabled').disabled === false &&
+    el('#warpSubStatus').textContent.includes('未开启：勾选「开启订阅」后生成链接'),
+    '无令牌时链接为空带占位提示，复制/重置/删除禁用，开关可用，状态提示开启后生成链接');
+  // 打开开关 ON：提交 kind+enabled+warp_id，立即拿到令牌与链接
+  const toggleOnSent = {};
+  ctx.fetch = async (url, opts) => {
+    if (opts && opts.body) { try { toggleOnSent[url] = JSON.parse(opts.body); } catch (e) {} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({ enabled: true });
+  await el('#warpSubEnabled').onchange({ target: { checked: true } });
+  ctx.fetch = realFetchSub;
+  const toggleOnBody = toggleOnSent['api/warp/vpngate-sub/config'];
+  assert(toggleOnBody && toggleOnBody.kind === 'vpngate' && toggleOnBody.enabled === true &&
+    toggleOnBody.warp_id === 'w1' && el('#warpSubEnabled').checked === true &&
+    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/tok1234567890abcdef' &&
+    el('#toast').textContent === '订阅已开启' && el('#warpSubCopy').disabled === false &&
+    el('#warpSubReset').disabled === false,
+    '开启订阅提交 kind+enabled+warp_id，返回令牌后立即显示链接并启用复制/重置');
+  responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w1'] = subUrlPayload({ enabled: true });
+  await ctx.openWarpSub('w1');
   assert(el('#warpSubEnabled').checked === true, '已开启订阅时开关回显勾选');
   assert(el('#warpSubStatus').textContent.includes('出口 3 条') &&
     el('#warpSubStatus').textContent.includes('2 个国家/地区'), '开启订阅后状态行显示出口统计');
@@ -5254,10 +5301,11 @@ async function run(name, want, fn){
   await el('#warpSubEnabled').onchange({ target: { checked: false } });
   ctx.fetch = realFetchSub;
   const toggleBody = toggleSent['api/warp/vpngate-sub/config'];
-  assert(toggleBody && Object.keys(toggleBody).length === 2 && toggleBody.kind === 'vpngate' &&
-    toggleBody.enabled === false &&
-    el('#warpSubEnabled').checked === false && el('#toast').textContent === '订阅已关闭',
-    '顶部开关单独切换只提交 kind+enabled，关闭后仍保留链接');
+  assert(toggleBody && Object.keys(toggleBody).length === 3 && toggleBody.kind === 'vpngate' &&
+    toggleBody.enabled === false && toggleBody.warp_id === 'w1' &&
+    el('#warpSubEnabled').checked === false && el('#toast').textContent === '订阅已关闭' &&
+    el('#warpSubURL').value === 'https://sub.example.com/sub-warp/tok1234567890abcdef',
+    '顶部开关单独切换只提交 kind+enabled+warp_id，关闭后仍保留链接');
   // VPN Gate 标签重置令牌也带 kind=vpngate
   const vResetSent = {};
   const prevConfirmV = ctx.confirmBox;
@@ -5275,11 +5323,12 @@ async function run(name, want, fn){
   ctx.fetch = realFetchSub;
   assert(vResetSent['api/warp/vpngate-sub/reset-token'] &&
     vResetSent['api/warp/vpngate-sub/reset-token'].kind === 'vpngate' &&
-    el('#toast').textContent === '令牌已重置', 'VPN Gate 重置令牌提交 kind=vpngate');
+    vResetSent['api/warp/vpngate-sub/reset-token'].warp_id === 'w1' &&
+    el('#toast').textContent === '令牌已重置', 'VPN Gate 重置令牌提交 kind=vpngate 与 warp_id=w1');
 
-  // ---- 切到 WARP端点 标签：拉 ?kind=endpoints，文案/状态/链接/按钮全部切换 ----
+  // ---- 切到 WARP端点 标签：拉 ?kind=endpoints&warp_id=w1，文案/状态/链接/按钮全部切换 ----
   fetchedSubUrls.length = 0;
-  responses['api/warp/vpngate-sub?kind=endpoints'] = subEpPayload({
+  responses['api/warp/vpngate-sub?kind=endpoints&warp_id=w1'] = subEpPayload({
     enabled: true, domain: 'ep.example.com',
     domains: ['fanout.example.com', 'ep.example.com'],
     domain_info: [
@@ -5294,27 +5343,32 @@ async function run(name, want, fn){
   };
   await el('#warpSubTabEndpoints').onclick();
   ctx.fetch = realFetchSub;
-  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=endpoints'),
-    '切到 WARP端点 标签按 kind=endpoints 拉状态');
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=endpoints&warp_id=w1'),
+    '切到 WARP端点 标签按 kind=endpoints 且继续带同一个 warp_id=w1 拉状态');
   assert(el('#warpSubTabEndpoints').classList.contains('on') && !el('#warpSubTabVPNGate').classList.contains('on'),
     '标签高亮切到 WARP端点');
+  assert(el('#warpSubWarpName').textContent === '当前节点：WARP（普通 WARP）',
+    '切标签后当前节点行仍显示进入的节点');
   assert(el('#warpSubRefresh').textContent === '刷新端点', '刷新按钮文案随标签变成刷新端点');
-  assert(el('#warpSubNote').textContent.includes('WARP 端点') &&
+  assert(el('#warpSubNote').textContent.includes('当前 WARP 身份对应的端点池') &&
+    el('#warpSubNote').textContent.includes('普通 WARP 身份只加入') &&
+    el('#warpSubNote').textContent.includes('ZeroTrust 身份只加入') &&
+    el('#warpSubNote').textContent.includes('两种端点不混用') &&
     el('#warpSubNote').textContent.includes('一般无需设置「前置代理」'),
-    'WARP端点 用法说明写明包含全部端点、一般无需前置代理');
-  assert(el('#warpSubStatus').textContent.includes('端点 41 条') &&
+    'WARP端点 用法说明写明按身份只取对应两组端点、两种端点不混用、一般无需前置代理');
+  assert(el('#warpSubStatus').textContent.includes('普通 WARP 端点 25 条（IPv6 + IPv4，已去重）') &&
     el('#warpSubStatus').textContent.includes('上次更新'),
-    'WARP端点 状态显示端点条数与上次更新');
+    'WARP端点 状态显示普通 WARP 端点池与去重后条数、上次更新');
   assert(el('#warpSubEnabled').checked === true &&
     el('#warpSubDomain').value === 'ep.example.com' &&
     el('#warpSubURL').value === 'https://ep.example.com/sub-warp/epToken1234567890abcdef',
     '切标签后回显该组开关、域名与订阅链接');
   // 内建快照时状态提示内置快照
-  responses['api/warp/vpngate-sub?kind=endpoints'] = subEpPayload({enabled: true, fetched_at: '', builtin: true});
+  responses['api/warp/vpngate-sub?kind=endpoints&warp_id=w1'] = subEpPayload({enabled: true, fetched_at: '', builtin: true});
   await ctx.openWarpSub();
   assert(el('#warpSubStatus').textContent.includes('当前为内置快照'),
     'WARP端点 内置快照时状态提示可点刷新端点');
-  responses['api/warp/vpngate-sub?kind=endpoints'] = subEpPayload({
+  responses['api/warp/vpngate-sub?kind=endpoints&warp_id=w1'] = subEpPayload({
     enabled: true, domain: 'ep.example.com',
     domains: ['fanout.example.com', 'ep.example.com'],
     domain_info: [
@@ -5340,36 +5394,84 @@ async function run(name, want, fn){
   const savedE = sentEpSave['api/warp/vpngate-sub/config'];
   assert(savedE && savedE.kind === 'endpoints' && savedE.domain === 'ep2.example.com' &&
     savedE.warp_id === 'w1' && !('panel_mode' in savedE) && !('exit_mode' in savedE),
-    'WARP端点 点「保存」带 kind=endpoints 与域名/WARP 身份');
+    'WARP端点 点「保存」带 kind=endpoints、域名与进入节点的 warp_id');
   assert(el('#warpSubURL').value === 'https://ep2.example.com/sub-warp/epToken1234567890abcdef',
     'WARP端点 保存后立即回显新域名订阅链接');
-  // WARP端点 切换前置 WARP 身份带 kind=endpoints
-  const sentEpSelect = {};
+  // ---- 从 ZeroTrust 节点进入：点管理弹窗「订阅链接」捕获节点 id，GET ?warp_id=w3 只读预览 ZeroTrust 池 ----
+  const epDomainsW3 = {
+    enabled: true, domain: 'ep.example.com',
+    domains: ['fanout.example.com', 'ep.example.com'],
+    domain_info: [
+      subInfo('fanout.example.com', 'panel', '面板域名 · 免改', '面板域名不改 Nginx'),
+      subInfo('ep.example.com', 'panel', '面板域名 · 免改', '面板域名不改 Nginx'),
+    ],
+    url: 'https://ep.example.com/sub-warp/ztToken1234567890abcdef',
+  };
+  fetchedSubUrls.length = 0;
+  responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w3'] = subUrlPayload({
+    enabled: true, warp_id: 'w3', warp_name: 'WARP-ZT', warp_zerotrust: true,
+    domain: 'ep.example.com', domains: ['fanout.example.com', 'ep.example.com'],
+    url: 'https://ep.example.com/sub-warp/ztToken1234567890abcdef',
+  });
+  responses['api/warp/vpngate-sub?kind=endpoints&warp_id=w3'] = subEpZtPayload(epDomainsW3);
   ctx.fetch = async (url, opts) => {
-    if (opts && opts.body) { try { sentEpSelect[url] = JSON.parse(opts.body); } catch (e) {} }
+    fetchedSubUrls.push(url);
     return realFetchSub(url, opts);
   };
-  responses['api/warp/vpngate-sub/select'] = subEpPayload({enabled: true, warp_id: 'w2'});
-  await el('#warpSubWarp').onchange({target: {value: 'w2'}});
+  ctx.openWarpManage('w3');
+  const fakeSubBtn = {dataset: {wmact: 'sub'}, textContent: '订阅链接', disabled: false};
+  for(const [t, fn] of docListeners) if(t === 'click')
+    await fn({target: {closest: sel => sel === '[data-wmact]' ? fakeSubBtn : null}});
   ctx.fetch = realFetchSub;
-  assert(sentEpSelect['api/warp/vpngate-sub/select'] &&
-    sentEpSelect['api/warp/vpngate-sub/select'].kind === 'endpoints' &&
-    sentEpSelect['api/warp/vpngate-sub/select'].warp_id === 'w2',
-    'WARP端点 切换 WARP 身份提交 kind=endpoints');
-  // WARP端点 刷新端点带 kind=endpoints
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=vpngate&warp_id=w3') &&
+    el('#warpsubbox').classList.contains('open') &&
+    el('#warpSubWarpName').textContent === '当前节点：WARP-ZT（ZeroTrust）',
+    '从管理弹窗点「订阅链接」进入：捕获该节点 id，GET 带 warp_id=w3，当前节点行显示 ZeroTrust 类型');
+  fetchedSubUrls.length = 0;
+  ctx.fetch = async (url, opts) => {
+    fetchedSubUrls.push(url);
+    return realFetchSub(url, opts);
+  };
+  await el('#warpSubTabEndpoints').onclick();
+  ctx.fetch = realFetchSub;
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=endpoints&warp_id=w3') &&
+    el('#warpSubWarpName').textContent === '当前节点：WARP-ZT（ZeroTrust）' &&
+    el('#warpSubStatus').textContent.includes('ZeroTrust 端点 16 条（IPv6 + IPv4，已去重）'),
+    '切到 WARP端点 继续用进入节点的 warp_id=w3，端点池统计切到 ZeroTrust 16 条');
+  fetchedSubUrls.length = 0;
+  ctx.fetch = async (url, opts) => {
+    fetchedSubUrls.push(url);
+    return realFetchSub(url, opts);
+  };
+  await el('#warpSubTabVPNGate').onclick();
+  ctx.fetch = realFetchSub;
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=vpngate&warp_id=w3') &&
+    el('#warpSubWarpName').textContent === '当前节点：WARP-ZT（ZeroTrust）',
+    '切回 VPN Gate 标签仍带同一个 warp_id=w3，不换节点');
+  fetchedSubUrls.length = 0;
+  ctx.fetch = async (url, opts) => {
+    fetchedSubUrls.push(url);
+    return realFetchSub(url, opts);
+  };
+  await el('#warpSubTabEndpoints').onclick();
+  ctx.fetch = realFetchSub;
+  assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=endpoints&warp_id=w3'),
+    '再次切回 WARP端点 仍带 warp_id=w3');
+  // WARP端点 刷新端点带 kind=endpoints 与进入节点的 warp_id
   const sentEpRefresh = {};
   ctx.fetch = async (url, opts) => {
     if (opts && opts.body) { try { sentEpRefresh[url] = JSON.parse(opts.body); } catch (e) {} }
     return realFetchSub(url, opts);
   };
-  responses['api/warp/vpngate-sub/refresh'] = subEpPayload({enabled: true, endpoints: 41});
+  responses['api/warp/vpngate-sub/refresh'] = subEpZtPayload({enabled: true, endpoints: 16});
   await el('#warpSubRefresh').onclick();
   ctx.fetch = realFetchSub;
   assert(sentEpRefresh['api/warp/vpngate-sub/refresh'] &&
     sentEpRefresh['api/warp/vpngate-sub/refresh'].kind === 'endpoints' &&
-    el('#toast').textContent === '端点已刷新：41 条',
-    'WARP端点 点「刷新端点」提交 kind=endpoints 并提示刷新端点数');
-  // WARP端点 重置令牌带 kind=endpoints
+    sentEpRefresh['api/warp/vpngate-sub/refresh'].warp_id === 'w3' &&
+    el('#toast').textContent === '端点已刷新：16 条',
+    'WARP端点 点「刷新端点」提交 kind=endpoints + warp_id=w3 并提示刷新端点数');
+  // WARP端点 重置令牌带 kind=endpoints 与进入节点的 warp_id
   const epResetSent = {};
   const prevConfirmE = ctx.confirmBox;
   ctx.confirmBox = async () => true;
@@ -5377,7 +5479,7 @@ async function run(name, want, fn){
     if (opts && opts.body) { try { epResetSent[url] = JSON.parse(opts.body); } catch (e) {} }
     return realFetchSub(url, opts);
   };
-  responses['api/warp/vpngate-sub/reset-token'] = subEpPayload({
+  responses['api/warp/vpngate-sub/reset-token'] = subEpZtPayload({
     enabled: true, url: 'https://ep.example.com/sub-warp/newEpToken1234567890abcdef',
   });
   await el('#warpSubReset').onclick();
@@ -5385,7 +5487,8 @@ async function run(name, want, fn){
   ctx.fetch = realFetchSub;
   assert(epResetSent['api/warp/vpngate-sub/reset-token'] &&
     epResetSent['api/warp/vpngate-sub/reset-token'].kind === 'endpoints' &&
-    el('#toast').textContent === '令牌已重置', 'WARP端点 重置令牌提交 kind=endpoints');
+    epResetSent['api/warp/vpngate-sub/reset-token'].warp_id === 'w3' &&
+    el('#toast').textContent === '令牌已重置', 'WARP端点 重置令牌提交 kind=endpoints 与 warp_id=w3');
   // WARP端点 删除：先 confirmBox；取消不发请求；确认后带 kind=endpoints 并关闭弹窗
   const sentDelete = {};
   ctx.fetch = async (url, opts) => {
@@ -5401,9 +5504,9 @@ async function run(name, want, fn){
     delAsks[0].text.includes('/sub-warp/') &&
     !sentDelete['api/warp/vpngate-sub/delete'] && el('#warpsubbox').classList.contains('open'),
     'WARP端点 删除先弹 confirmBox（说明只重置本组令牌与 Nginx 保留条件），点取消不调接口、弹窗不关');
-  responses['api/warp/vpngate-sub/delete'] = subEpPayload({
-    enabled: false, domain: 'fanout.example.com',
-    url: 'https://fanout.example.com/sub-warp/freshEpToken1234567890abcd',
+  responses['api/warp/vpngate-sub/delete'] = subEpZtPayload({
+    enabled: false, has_token: false, can_delete: false, url: '',
+    domain: 'fanout.example.com', warp_name: 'WARP-ZT', warp_zerotrust: true,
     nginx_message: '另一组订阅仍在使用域名 ep.example.com，已保留 Nginx /sub-warp/ 配置',
     nginx_kept: true,
   });
@@ -5414,14 +5517,15 @@ async function run(name, want, fn){
   assert(delAsks.length === 2 && sentDelete['api/warp/vpngate-sub/delete'] &&
     sentDelete['api/warp/vpngate-sub/delete'].kind === 'endpoints',
     'WARP端点 确认后 POST /api/warp/vpngate-sub/delete 带 kind=endpoints');
-  assert(el('#warpSubEnabled').checked === false &&
-    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/freshEpToken1234567890abcd',
-    '删除后界面重渲染为该组干净默认状态');
+  assert(el('#warpSubEnabled').checked === false && el('#warpSubURL').value === '' &&
+    el('#warpSubCopy').disabled === true && el('#warpSubReset').disabled === true &&
+    el('#warpSubDelete').disabled === true,
+    '删除后界面重渲染为该组干净默认状态（无令牌、空链接、复制/重置/删除禁用）');
   assert(!el('#warpsubbox').classList.contains('open') &&
     el('#toast').textContent === '已删除订阅 · 另一组订阅仍在使用域名 ep.example.com，已保留 Nginx /sub-warp/ 配置',
     '删除成功关闭弹窗并带 nginx_message 提示保留配置');
   ctx.closeModal('warpsubbox');
-
+  ctx.renderWarp(mkNodes());
   ctx.closeModal('warpsubbox');
 
   const clickWact = async (wid, act) => {

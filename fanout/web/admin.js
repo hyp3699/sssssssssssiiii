@@ -4574,18 +4574,27 @@ function renderWarp(nodes){
 }
 
 // WARP 订阅小窗（v1.7.87）：顶部「VPN Gate / WARP端点」两组独立订阅切换，
-// 每组单页完成——开关、域名/前置 WARP、状态与链接、用法说明。不再勾选面板
-// 节点或地区，固定包含 WARP 直连 + 全部 VPN Gate 出口 / 全部 WARP 端点。
+// 每组单页完成——开关、域名、状态与链接、用法说明。不再勾选面板节点或地区，
+// 固定包含 WARP 直连 + 全部 VPN Gate 出口 / 当前节点对应端点池。
+// v1.7.88：去掉「前置 / 直连用的 WARP 身份」下拉，从哪个 WARP 节点点进来
+// 就用那个节点（warpSubWarpID），状态 GET 带 warp_id 只读预览端点池，开启/
+// 保存/刷新/重置时把 warp_id 一并写入绑定。
 var warpSubData = null;
 var warpSubTab = 'vpngate';
 var warpSubReqSeq = 0;
+var warpSubWarpID = ''; 
 
 function warpSubKind(){ return warpSubTab === 'endpoints' ? 'endpoints' : 'vpngate'; }
 function warpSubTabLabel(kind){ return kind === 'endpoints' ? 'WARP端点' : 'VPN Gate'; }
 function warpSubNoteText(kind){
   if(kind === 'endpoints')
-    return '包含 WARP直连 节点和全部 WARP 端点（WARP IPv6 / WARP IPv4 / ZeroTrust IPv6 / ZeroTrust IPv4 四组地址全部自动加入）。一般无需设置「前置代理」，除非想让端点经 WARP直连 链式出去。';
+    return '包含 WARP直连 节点和当前 WARP 身份对应的端点池：普通 WARP 身份只加入 WARP IPv6 / WARP IPv4 两组，ZeroTrust 身份只加入 ZeroTrust IPv6 / ZeroTrust IPv4 两组（IPv6 + IPv4，按地址去重，两种端点不混用）。一般无需设置「前置代理」，除非想让端点经 WARP直连 链式出去。';
   return '手机 → WARP直连 → VPN Gate 出口 → 网站（服务器不开启出口隧道）。Throne 中把该订阅分组的「前置代理」设为订阅里的 WARP直连 节点；不设前置代理，出口是直连的。';
+}
+function warpSubCurrentID(){
+  if(typeof warpSubWarpID !== 'undefined' && warpSubWarpID) return String(warpSubWarpID);
+  if(typeof wmId !== 'undefined' && wmId) return String(wmId);
+  return '';
 }
 function applyWarpSubTabUI(){
   const kind = warpSubKind();
@@ -4600,14 +4609,18 @@ function applyWarpSubTabUI(){
 async function loadWarpSubKind(kind){
   kind = kind === 'endpoints' ? 'endpoints' : 'vpngate';
   const seq = ++warpSubReqSeq;
-  const d = await api('/api/warp/vpngate-sub?kind=' + encodeURIComponent(kind));
+  let url = '/api/warp/vpngate-sub?kind=' + encodeURIComponent(kind);
+  const wid = warpSubCurrentID();
+  if(wid) url += '&warp_id=' + encodeURIComponent(wid);
+  const d = await api(url);
   if(seq !== warpSubReqSeq) return null; // 快速切换时丢弃过期响应
   if(d && d.error) return d;
   if(!d.kind) d.kind = kind;
   renderWarpSub(d);
   return d;
 }
-async function openWarpSub(){
+async function openWarpSub(id){
+  if(id !== undefined) warpSubWarpID = String(id || '');
   openModal('warpsubbox');
   applyWarpSubTabUI();
   const d = await loadWarpSubKind(warpSubTab);
@@ -4652,13 +4665,15 @@ function renderWarpSub(d){
   warpSubData = d;
   applyWarpSubTabUI();
   const kind = warpSubKind();
-  const sel = $('#warpSubWarp');
-  if(sel){
-    sel.innerHTML = warpState.length
-      ? warpState.map(n => '<option value="' + esc(n.id) + '">' + esc(n.name) + '</option>').join('')
-      : '<option value="">（还没有 WARP 节点，先生成一个）</option>';
-    if(d.warp_id) sel.value = d.warp_id;
-    sel.disabled = !warpState.length;
+  const wn = $('#warpSubWarpName');
+  if(wn){
+    if(d.has_warp && d.warp_name){
+      const zt = d.warp_zerotrust !== undefined ? !!d.warp_zerotrust
+        : !!(warpState.find(x => x.id === (d.warp_id || warpSubCurrentID())) || {}).zerotrust;
+      wn.textContent = '当前节点：' + d.warp_name + '（' + (zt ? 'ZeroTrust' : '普通 WARP') + '）';
+    }else{
+      wn.textContent = '当前节点：还没有 WARP 节点';
+    }
   }
   const domSel = $('#warpSubDomain');
   if(domSel){
@@ -4673,31 +4688,47 @@ function renderWarpSub(d){
   }
   updateWarpSubDomainHint();
   const en = $('#warpSubEnabled');
-  if(en) en.checked = !!d.enabled;
+  if(en){ en.checked = !!d.enabled; en.disabled = !d.has_warp; }
+  const hasToken = d.has_token !== undefined ? !!d.has_token : !!d.url;
   const urlEl = $('#warpSubURL');
-  if(urlEl) urlEl.value = d.has_warp ? (d.url || '') : '';
+  if(urlEl){
+    urlEl.value = (d.has_warp && hasToken) ? (d.url || '') : '';
+    urlEl.placeholder = '开启订阅后自动生成链接';
+  }
   const copyBtn = $('#warpSubCopy');
-  if(copyBtn) copyBtn.disabled = !d.has_warp;
+  if(copyBtn) copyBtn.disabled = !d.has_warp || !hasToken;
+  const resetBtn = $('#warpSubReset');
+  if(resetBtn) resetBtn.disabled = !hasToken;
+  const delBtn = $('#warpSubDelete');
+  if(delBtn) delBtn.disabled = !(d.can_delete !== undefined ? !!d.can_delete : (hasToken || !!d.enabled));
   const st = $('#warpSubStatus');
   if(st){
     if(!d.has_warp){
       st.textContent = '还没有 WARP 节点：先生成一个 WARP 节点，再回来复制订阅。';
-    }else if(!d.enabled){
-      st.textContent = '订阅当前关闭：链接请求会被拒绝。勾选「开启订阅」后生效。';
-    }else if(kind === 'endpoints'){
-      let s = '端点 ' + (d.endpoints || 0) + ' 条（WARP IPv6 / IPv4 / ZeroTrust IPv6 / IPv4 全部加入）';
-      s += d.fetched_at ? '；上次更新 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
-        : '；当前为内置快照（点「刷新端点」拉取最新）';
-      if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
-      if(d.last_error) s += '；上次刷新失败（用旧缓存）：' + d.last_error;
-      st.textContent = s;
     }else{
-      let s = '出口 ' + (d.exits || 0) + ' 条（' + (d.countries || 0) + ' 个国家/地区）';
-      if(d.skipped) s += '，跳过坏配置 ' + d.skipped + ' 条';
-      s += d.fetched_at ? '；上次拉取 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
-        : '；还没拉过，Throne 第一次更新订阅时自动拉取';
-      if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
-      if(d.last_error) s += '；上次拉取失败（用旧缓存）：' + d.last_error;
+      let s;
+      if(kind === 'endpoints'){
+        const pool = d.endpoint_pool_label || ((d.endpoint_pool === 'zerotrust' || d.endpoint_zt) ? 'ZeroTrust 端点' : '普通 WARP 端点');
+        s = pool + ' ' + (d.endpoints || 0) + ' 条（IPv6 + IPv4，已去重）';
+      }else{
+        s = '出口 ' + (d.exits || 0) + ' 条（' + (d.countries || 0) + ' 个国家/地区）';
+        if(d.skipped) s += '，跳过坏配置 ' + d.skipped + ' 条';
+      }
+      if(!hasToken && !d.enabled){
+        s += '；未开启：勾选「开启订阅」后生成链接';
+      }else if(!d.enabled){
+        s += '；订阅已关闭：链接请求会被拒绝，重新开启后恢复原链接';
+      }else if(kind === 'endpoints'){
+        s += d.fetched_at ? '；上次更新 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
+          : '；当前为内置快照（点「刷新端点」拉取最新）';
+        if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
+        if(d.last_error) s += '；上次刷新失败（用旧缓存）：' + d.last_error;
+      }else{
+        s += d.fetched_at ? '；上次拉取 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
+          : '；还没拉过，Throne 第一次更新订阅时自动拉取';
+        if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
+        if(d.last_error) s += '；上次拉取失败（用旧缓存）：' + d.last_error;
+      }
       st.textContent = s;
     }
   }
@@ -4706,7 +4737,7 @@ async function warpSubSave(){
   const domainEl = $('#warpSubDomain');
   const body = {
     kind: warpSubKind(),
-    warp_id: $('#warpSubWarp') ? $('#warpSubWarp').value : '',
+    warp_id: warpSubCurrentID(),
     domain: domainEl ? domainEl.value : '',
   };
   const d = await postJSON('/api/warp/vpngate-sub/config', body);
@@ -5008,10 +5039,10 @@ document.addEventListener('click', async e => {
     return;
   }
   if(act === 'sub'){
-    // 订阅以当前管理弹窗这个身份做前置/直连：默认选 VPN Gate 组，不动另一组的身份。
-    if(id) await postJSON('/api/warp/vpngate-sub/select', {kind: 'vpngate', warp_id: id});
+    // 从哪个节点点「订阅链接」就用哪个节点：只读 GET 预览，不在打开时写状态。
+    warpSubWarpID = id || '';
     warpSubTab = 'vpngate';
-    openWarpSub();
+    await openWarpSub(id);
     return;
   }
   if(act === 'epupdate'){
@@ -5291,7 +5322,7 @@ function initAdmin(){
   };
   if($('#warpSubRefresh')) $('#warpSubRefresh').onclick = async e => {
     const kind = warpSubKind();
-    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/refresh', {kind}));
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/refresh', {kind, warp_id: warpSubCurrentID()}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
     toast(kind === 'endpoints'
@@ -5301,7 +5332,7 @@ function initAdmin(){
   if($('#warpSubReset')) $('#warpSubReset').onclick = async e => {
     const kind = warpSubKind();
     if(!(await confirmBox('重置后「' + warpSubTabLabel(kind) + '」的旧订阅链接立即失效，Throne 里要换新链接；另一组订阅不受影响。继续？'))) return;
-    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {kind}));
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {kind, warp_id: warpSubCurrentID()}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
     toast('令牌已重置');
@@ -5315,11 +5346,6 @@ function initAdmin(){
     closeModal('warpsubbox');
     toast(d.nginx_message ? '已删除订阅 · ' + d.nginx_message : '已删除订阅');
   };
-  if($('#warpSubWarp')) $('#warpSubWarp').onchange = async e => {
-    const d = await postJSON('/api/warp/vpngate-sub/select', {kind: warpSubKind(), warp_id: e.target.value});
-    if(d.error) return toast(d.error, true);
-    renderWarpSub(d);
-  };
   if($('#warpSubDomain')) $('#warpSubDomain').onchange = () => updateWarpSubDomainHint();
   if($('#warpSubSave')) $('#warpSubSave').onclick = async e => {
     const d = await withBusy(e && e.currentTarget, warpSubSave);
@@ -5329,7 +5355,7 @@ function initAdmin(){
   };
   if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
     const kind = warpSubKind();
-    const d = await postJSON('/api/warp/vpngate-sub/config', {kind, enabled: e.target.checked});
+    const d = await postJSON('/api/warp/vpngate-sub/config', {kind, enabled: e.target.checked, warp_id: warpSubCurrentID()});
     if(d.error){ e.target.checked = !e.target.checked; return toast(d.error, true); }
     renderWarpSub(d);
     toast(d.enabled ? '订阅已开启' : '订阅已关闭');
