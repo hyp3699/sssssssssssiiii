@@ -844,16 +844,17 @@ func vpngateSubDomains(r *http.Request) []string {
 
 type vpngateSubConfigReq struct {
 	Enabled       *bool    `json:"enabled"`
-	WarpID        string   `json:"warp_id"`
-	Domain        string   `json:"domain"`
-	PanelMode     string   `json:"panel_mode"`
+	WarpID        *string  `json:"warp_id"`
+	Domain        *string  `json:"domain"`
+	PanelMode     *string  `json:"panel_mode"`
 	PanelKeys     []string `json:"panel_keys"`
-	ExitMode      string   `json:"exit_mode"`
+	ExitMode      *string  `json:"exit_mode"`
 	ExitCountries []string `json:"exit_countries"`
 }
 
-// handleVPNGateSubConfig 保存分步选择（域名 + 内容范围），订阅更新
-// 时按此生成。默认全选由前端预选、后端空值按 all 处理。
+// handleVPNGateSubConfig 保存页面上的设置（开关、域名、WARP 身份、内容范围），
+// 订阅更新时按此生成。只更新请求里带上的字段：开关单独切换时不能把已选的
+// 域名/内容重置掉。默认全选由前端预选、后端空值按 all 处理。
 func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
@@ -870,10 +871,13 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		return "all"
 	}
-	domain := strings.ToLower(strings.TrimSpace(req.Domain))
-	if domain != "" && !validDomain(domain) {
-		c.fail(http.StatusOK, "域名格式不对")
-		return
+	domain := ""
+	if req.Domain != nil {
+		domain = strings.ToLower(strings.TrimSpace(*req.Domain))
+		if domain != "" && !validDomain(domain) {
+			c.fail(http.StatusOK, "域名格式不对")
+			return
+		}
 	}
 	vpngateSubMu.Lock()
 	st := loadVPNGateSubLocked()
@@ -881,14 +885,20 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		st.Enabled = *req.Enabled
 	}
-	if req.WarpID != "" {
-		st.WarpID = req.WarpID
+	if req.WarpID != nil {
+		st.WarpID = strings.TrimSpace(*req.WarpID)
 	}
-	st.Domain = domain
-	st.PanelMode = mode(req.PanelMode)
-	st.PanelKeys = req.PanelKeys
-	st.ExitMode = mode(req.ExitMode)
-	st.ExitCountries = req.ExitCountries
+	if req.Domain != nil {
+		st.Domain = domain
+	}
+	if req.PanelMode != nil {
+		st.PanelMode = mode(*req.PanelMode)
+		st.PanelKeys = req.PanelKeys
+	}
+	if req.ExitMode != nil {
+		st.ExitMode = mode(*req.ExitMode)
+		st.ExitCountries = req.ExitCountries
+	}
 	err := saveVPNGateSubLocked(st)
 	vpngateSubMu.Unlock()
 	if err != nil {

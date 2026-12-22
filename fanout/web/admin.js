@@ -4573,28 +4573,14 @@ function renderWarp(nodes){
   }
 }
 
-// 出口订阅分步小窗：选域名 → 选内容（默认全选）→ 链接与开关。
+// 出口订阅小窗（v1.7.85）：一页完成——顶部开关、选域名/前置 WARP、选包含内容、底部链接与状态。
 // 链式靠 Throne 分组「前置代理」选 WARP 直连档，弹窗里写明这一步。
 var warpSubData = null;
-var warpSubStep = 1;
 async function openWarpSub(){
-  warpSubStep = 1;
   openModal('warpsubbox');
   const d = await api('/api/warp/vpngate-sub');
   if(d.error) return toast(d.error, true);
   renderWarpSub(d);
-}
-function warpSubShowStep(){
-  for(const i of [1, 2, 3]){
-    const el = $('#warpSubStep' + i);
-    if(el) el.hidden = warpSubStep !== i;
-  }
-  $('#warpSubBack').hidden = warpSubStep === 1;
-  $('#warpSubNext').hidden = warpSubStep === 3;
-  $('#warpSubNext').textContent = warpSubStep === 2 ? '生成订阅链接' : '下一步';
-  $('#warpSubCopy').hidden = warpSubStep !== 3;
-  $('#warpSubReset').hidden = warpSubStep !== 3;
-  $('#warpSubRefresh').hidden = warpSubStep !== 3;
 }
 function renderWarpSub(d){
   warpSubData = d;
@@ -4606,12 +4592,12 @@ function renderWarpSub(d){
     if(d.warp_id) sel.value = d.warp_id;
     sel.disabled = !warpState.length;
   }
-  const domBox = $('#warpSubDomains');
-  if(domBox){
+  const domSel = $('#warpSubDomain');
+  if(domSel){
     const domains = d.domains && d.domains.length ? d.domains : [d.domain || ''];
-    domBox.innerHTML = domains.map(x =>
-      '<label class="subcheck"><input type="radio" name="warpSubDomain" value="' + esc(x) + '"'
-      + (x === d.domain ? ' checked' : '') + '> ' + esc(x || '（当前面板地址）') + '</label>').join('');
+    domSel.innerHTML = domains.map(x =>
+      '<option value="' + esc(x) + '">' + esc(x || '（当前面板地址）') + '</option>').join('');
+    domSel.value = d.domain || domains[0] || '';
   }
   const panelAll = $('#warpSubPanelAll');
   if(panelAll) panelAll.checked = d.panel_mode !== 'custom' && d.panel_mode !== 'none';
@@ -4664,10 +4650,9 @@ function renderWarpSub(d){
     skip.hidden = !list.length;
     if(list.length) skip.textContent = '未进订阅的面板节点：' + list.join('；');
   }
-  warpSubShowStep();
 }
 async function warpSubSave(){
-  const domainEl = document.querySelector('input[name="warpSubDomain"]:checked');
+  const domainEl = $('#warpSubDomain');
   const panelItems = [...document.querySelectorAll('.warpSubPanelItem:not(:disabled)')];
   const panelChecked = panelItems.filter(x => x.checked).map(x => x.value);
   const exitItems = [...document.querySelectorAll('.warpSubExitItem')];
@@ -5266,7 +5251,7 @@ function initAdmin(){
     toast('出口已刷新：' + (d.exits || 0) + ' 条');
   };
   if($('#warpSubReset')) $('#warpSubReset').onclick = async e => {
-    if(!confirm('重置后旧订阅链接立即失效，Throne 里要换新链接。继续？')) return;
+    if(!(await confirmBox('重置后旧订阅链接立即失效，Throne 里要换新链接。继续？'))) return;
     const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {}));
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
@@ -5277,18 +5262,11 @@ function initAdmin(){
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
   };
-  if($('#warpSubNext')) $('#warpSubNext').onclick = async e => {
-    if(warpSubStep === 2){
-      const d = await withBusy(e && e.currentTarget, warpSubSave);
-      if(!d) return;
-      renderWarpSub(d);
-    }
-    warpSubStep = Math.min(3, warpSubStep + 1);
-    warpSubShowStep();
-  };
-  if($('#warpSubBack')) $('#warpSubBack').onclick = () => {
-    warpSubStep = Math.max(1, warpSubStep - 1);
-    warpSubShowStep();
+  if($('#warpSubSave')) $('#warpSubSave').onclick = async e => {
+    const d = await withBusy(e && e.currentTarget, warpSubSave);
+    if(!d) return;
+    renderWarpSub(d);
+    toast('订阅设置已保存');
   };
   if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
     const d = await postJSON('/api/warp/vpngate-sub/config', {enabled: e.target.checked});

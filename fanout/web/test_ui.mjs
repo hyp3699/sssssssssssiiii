@@ -5066,17 +5066,108 @@ async function run(name, want, fn){
   const delAt = wmBlock.indexOf('data-wmact="delete"', maintAt);
   assert(maintAt >= 0 && subAt > maintAt && subAt < regenAt && regenAt < delAt &&
     wmBlock.includes('>订阅链接<'), '维护行顺序：订阅链接（最左）/ 重新生成 / 删除');
+  // v1.7.85：出口订阅改成单页小窗：顶部开关 → 域名/前置 WARP 下拉 → 包含内容 → 底部链接与状态，无分步按钮
   const subBlock = webGoWarp.slice(webGoWarp.indexOf('id="warpsubbox"'), webGoWarp.indexOf('id="warpztbox"'));
-  const step1At = subBlock.indexOf('第一步：选择域名');
-  const step2At = subBlock.indexOf('第二步：选择要包含的内容');
-  const step3At = subBlock.indexOf('第三步：订阅链接');
-  assert(step1At >= 0 && step1At < step2At && step2At < step3At, '订阅小窗分步顺序：域名 → 内容 → 链接');
+  const enAt = subBlock.indexOf('id="warpSubEnabled"');
+  const domAt = subBlock.indexOf('<select id="warpSubDomain"');
+  const warpAt = subBlock.indexOf('id="warpSubWarp"');
+  const directAt = subBlock.indexOf('id="warpSubDirect"');
+  const panelAt = subBlock.indexOf('id="warpSubPanelAll"');
+  const exitAt = subBlock.indexOf('id="warpSubExitAll"');
+  const urlAt = subBlock.indexOf('id="warpSubURL"');
+  assert(enAt >= 0 && enAt < domAt && domAt < warpAt && warpAt < directAt && directAt < panelAt && panelAt < exitAt && exitAt < urlAt,
+    '订阅小窗单页顺序：开关 → 域名下拉 → WARP 下拉 → 包含内容 → 订阅链接');
+  assert(!subBlock.includes('warpSubStep1') && !subBlock.includes('warpSubStep2') && !subBlock.includes('warpSubStep3') &&
+    !subBlock.includes('id="warpSubNext"') && !subBlock.includes('id="warpSubBack"') &&
+    !subBlock.includes('上一步') && !subBlock.includes('下一步') && !subBlock.includes('第一步') &&
+    !subBlock.includes('第二步') && !subBlock.includes('第三步'),
+    '出口订阅小窗不再有分步向导与上一步/下一步按钮');
+  const adminJsWarp = fs.readFileSync('web/admin.js', 'utf8');
+  assert(!adminJsWarp.includes('warpSubStep') && !adminJsWarp.includes('warpSubShowStep') &&
+    !adminJsWarp.includes('warpSubNext') && !adminJsWarp.includes('warpSubBack'),
+    '前端已移除分步向导逻辑');
   assert(subBlock.includes('id="warpSubPanelAll" checked') && subBlock.includes('id="warpSubExitAll" checked') &&
     subBlock.includes('id="warpSubDirect" checked disabled'), '默认全选：全部端点 + 全部出口 + WARP 直连');
-  assert(subBlock.includes('id="warpSubEnabled"') && !subBlock.includes('id="warpSubEnabled" checked'),
-    '订阅开关默认关闭');
+  assert(subBlock.includes('id="warpSubEnabled"') && !subBlock.includes('id="warpSubEnabled" checked') &&
+    subBlock.includes('class="subcheck subenable"'), '订阅开关默认关闭并放在顶部醒目位置');
+  assert(subBlock.includes('<textarea id="warpSubURL" readonly rows="2"'), '订阅链接用可换行只读 textarea，手机上不被横向截断');
+  assert(subBlock.includes('id="warpSubReset"') && !subBlock.includes('id="warpSubReset" hidden') &&
+    subBlock.includes('id="warpSubRefresh"') && subBlock.includes('id="warpSubSave"') &&
+    subBlock.includes('data-close="warpsubbox">关闭<') && subBlock.includes('id="warpSubCopy"'),
+    '底栏有 重置令牌 / 刷新出口 / 保存 / 关闭 / 复制订阅链接');
+  assert(subBlock.indexOf('id="warpSubReset"') < subBlock.indexOf('id="warpSubRefresh"') &&
+    subBlock.indexOf('id="warpSubRefresh"') < subBlock.indexOf('id="warpSubSave"') &&
+    subBlock.indexOf('id="warpSubSave"') < subBlock.indexOf('data-close="warpsubbox">关闭<') &&
+    subBlock.indexOf('data-close="warpsubbox">关闭<') < subBlock.indexOf('id="warpSubCopy"'),
+    '底栏按钮顺序：重置令牌 → 刷新出口 → 保存 → 关闭 → 复制订阅链接');
   assert(subBlock.includes('前置代理') && subBlock.includes('不设前置代理，出口是直连的'),
     '订阅小窗写明前置代理链式一步');
+  assert(warpCss.includes('#warpsubbox #warpSubURL{') && warpCss.includes('word-break:break-all;overflow-wrap:anywhere') &&
+    warpCss.includes('#warpsubbox .subenable{') && warpCss.includes('#warpsubbox .subenable input{width:24px;height:24px}'),
+    '单页订阅样式：链接完整换行、顶部开关加大好点');
+  assert(warpCss.includes('#warpsubbox .sheet .foot>button{flex:1 1 calc(50% - 4px)'),
+    '订阅小窗底栏 5 个按钮手机窄屏两列换行不溢出');
+
+  // 单页小窗运行态：打开即显示顶部开关、域名下拉与已生成链接；保存后链接立即更新
+  const subUrlPayload = (o) => Object.assign({
+    enabled: false, domains: ['fanout.example.com', 'sub.example.com'], domain: 'fanout.example.com',
+    panel_mode: 'all', panel_keys: [], panel_items: [], exit_mode: 'all', exit_countries_sel: [], exit_countries: [],
+    url: 'https://fanout.example.com/sub-warp/tok1234567890abcdef', warp_id: 'w1',
+    has_warp: true, exits: 3, countries: 2, skipped: 0, fetched_at: '', last_error: '',
+    sub_bytes: 1024, panel_skip: [], generated_at: '2026-12-22T09:00:00+08:00',
+  }, o || {});
+  responses['api/warp/vpngate-sub'] = subUrlPayload();
+  await ctx.openWarpSub();
+  assert(el('#warpsubbox').classList.contains('open') && el('#warpSubEnabled').checked === false &&
+    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/tok1234567890abcdef' &&
+    el('#warpSubDomain').value === 'fanout.example.com' && el('#warpSubWarp').value === 'w1',
+    '打开单页小窗：开关、域名下拉、链接立即可见');
+  assert(el('#warpSubStatus').textContent.includes('订阅当前关闭') && el('#warpSubSkip').hidden === true,
+    '关闭状态时状态行提示链接会被拒绝');
+  responses['api/warp/vpngate-sub'] = subUrlPayload({ enabled: true });
+  await ctx.openWarpSub();
+  assert(el('#warpSubEnabled').checked === true, '已开启订阅时开关回显勾选');
+  assert(el('#warpSubStatus').textContent.includes('出口 3 条') &&
+    el('#warpSubStatus').textContent.includes('2 个国家/地区'), '开启订阅后状态行显示出口统计');
+  // 修改域名下拉后点「保存」：POST 带上新域名并立即回显新链接
+  const sentWarpSub = {};
+  const realFetchSub = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if (opts && opts.body) { try { sentWarpSub[url] = JSON.parse(opts.body); } catch (e) {} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: true, domain: 'sub.example.com',
+    url: 'https://sub.example.com/sub-warp/tok1234567890abcdef',
+  });
+  el('#warpSubDomain').value = 'sub.example.com';
+  await el('#warpSubSave').onclick();
+  ctx.fetch = realFetchSub;
+  assert(sentWarpSub['api/warp/vpngate-sub/config'] &&
+    sentWarpSub['api/warp/vpngate-sub/config'].domain === 'sub.example.com' &&
+    sentWarpSub['api/warp/vpngate-sub/config'].panel_mode === 'all' &&
+    sentWarpSub['api/warp/vpngate-sub/config'].exit_mode === 'all',
+    '点「保存」提交域名与内容选择');
+  assert(el('#warpSubURL').value === 'https://sub.example.com/sub-warp/tok1234567890abcdef' &&
+    el('#toast').textContent === '订阅设置已保存', '保存后立即显示新域名订阅链接并提示已保存');
+  // 顶部开关单独切换只提交 enabled，关闭后仍保留链接
+  const toggleSent = {};
+  ctx.fetch = async (url, opts) => {
+    if (opts && opts.body) { try { toggleSent[url] = JSON.parse(opts.body); } catch (e) {} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: false, domain: 'sub.example.com',
+    url: 'https://sub.example.com/sub-warp/tok1234567890abcdef',
+  });
+  await el('#warpSubEnabled').onchange({ target: { checked: false } });
+  ctx.fetch = realFetchSub;
+  assert(toggleSent['api/warp/vpngate-sub/config'] &&
+    Object.keys(toggleSent['api/warp/vpngate-sub/config']).length === 1 &&
+    toggleSent['api/warp/vpngate-sub/config'].enabled === false &&
+    el('#warpSubEnabled').checked === false && el('#toast').textContent === '订阅已关闭',
+    '顶部开关单独切换只提交 enabled，关闭后仍保留链接');
+  ctx.closeModal('warpsubbox');
 
   const clickWact = async (wid, act) => {
     const card = {dataset: {warp: wid}};

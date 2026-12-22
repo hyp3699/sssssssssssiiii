@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -238,5 +239,100 @@ func TestVPNGateSubHandlerAuthAndFetch(t *testing.T) {
 	handleVPNGateSub(rec2, httptest.NewRequest(http.MethodGet, "/sub-warp/"+token, nil))
 	if rec2.Code != http.StatusOK || calls.Load() != 1 {
 		t.Fatalf("间隔内第二次应 200 且不拉取: code=%d calls=%d", rec2.Code, calls.Load())
+	}
+}
+
+// 有访问路径时 /sub-warp/<token> 不能被 StripBasePath 拦成 404（和 /sub-json/ 一样直通），
+// 且 GET 能穿过 auth.Wrap 到达内层 handler。
+func TestVPNGateSubBypassesBasePath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "basepath"), []byte("abc123\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	basePathMu.RLock()
+	oldCur, oldDir := basePathCur, basePathDir
+	basePathMu.RUnlock()
+	t.Cleanup(func() {
+		basePathMu.Lock()
+		basePathCur, basePathDir = oldCur, oldDir
+		basePathMu.Unlock()
+	})
+	if _, err := initBasePath(dir); err != nil {
+		t.Fatal(err)
+	}
+	if currentBasePath() == "" {
+		t.Skip("访问路径没生效")
+	}
+	hit := ""
+	reached := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	})
+	h := StripBasePath((&Auth{}).Wrap(reached))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sub-warp/tok123", nil))
+	if rec.Code != http.StatusOK || hit != "/sub-warp/tok123" {
+		t.Fatalf("/sub-warp/ 应绕过访问路径并穿过鉴权到达内层: code=%d hit=%q", rec.Code, hit)
+	}
+	hit = ""
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/servers", nil))
+	if hit != "" || rec.Code != http.StatusNotFound {
+		t.Fatalf("其它路径仍要访问路径: code=%d hit=%q", rec.Code, hit)
+	}
+}
+
+// 单页小窗里单独切开关（只发 enabled）不能冲掉已保存的域名/内容选项，
+// 保存后返回的订阅链接始终带非空令牌。
+func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
+	setupPanel(t)
+	warpStoreMu.Lock()
+	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
+		ID: "w1", Name: "WARP", Type: "masque",
+		PrivateKey: "dGVzdA==", PeerPublicKey: "dGVzdA==",
+		IPv4: "172.16.0.2", Endpoint: "162.159.198.2:443",
+	}}})
+	warpStoreMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := func(body string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handleVPNGateSubConfig(rec, httptest.NewRequest(http.MethodPost, "/api/warp/vpngate-sub/config", strings.NewReader(body)))
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("返回不是 JSON: %v %s", err, rec.Body.String())
+		}
+		if out["error"] != nil {
+			t.Fatalf("配置保存失败: %v", out["error"])
+		}
+		return out
+	}
+	out := cfg(`{"warp_id":"w1","domain":"sub.example.com","panel_mode":"custom","panel_keys":["a.json"],"exit_mode":"custom","exit_countries":["JP"]}`)
+	url, _ := out["url"].(string)
+	token := strings.TrimPrefix(url, "https://sub.example.com/sub-warp/")
+	if token == "" || token == url || strings.ContainsAny(token, "/") {
+		t.Fatalf("保存后应返回带非空令牌的完整订阅链接: %q", url)
+	}
+	if out["domain"] != "sub.example.com" || out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
+		t.Fatalf("保存后配置回显不对: %+v", out)
+	}
+	out = cfg(`{"enabled":true}`)
+	if out["enabled"] != true {
+		t.Fatalf("开关应已打开: %+v", out)
+	}
+	if out["domain"] != "sub.example.com" || out["panel_mode"] != "custom" || out["exit_mode"] != "custom" {
+		t.Fatalf("只切开关不应冲掉域名/内容选项: %+v", out)
+	}
+	if ks, _ := out["panel_keys"].([]any); len(ks) != 1 || ks[0] != "a.json" {
+		t.Fatalf("面板节点选择被冲掉: %v", out["panel_keys"])
+	}
+	if cs, _ := out["exit_countries_sel"].([]any); len(cs) != 1 || cs[0] != "JP" {
+		t.Fatalf("出口国家选择被冲掉: %v", out["exit_countries_sel"])
+	}
+	out = cfg(`{"enabled":false}`)
+	if out["enabled"] != false || out["domain"] != "sub.example.com" {
+		t.Fatalf("关开关后设置应保留: %+v", out)
 	}
 }

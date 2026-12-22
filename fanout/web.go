@@ -1318,42 +1318,41 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body">
-      <div id="warpSubStep1">
-        <div class="hint"><b>第一步：选择域名</b>（订阅链接和面板节点端点用这个域名）</div>
-        <div id="warpSubDomains"></div>
+      <label class="subcheck subenable"><input type="checkbox" id="warpSubEnabled"> 开启订阅（关闭时链接请求一律拒绝）</label>
+      <div class="fgrp">
+        <h3>域名与前置 WARP</h3>
+        <label class="field"><span>域名（订阅链接和面板节点端点用这个域名）</span><select id="warpSubDomain"></select></label>
         <label class="field"><span>前置 / 直连用的 WARP 身份</span><select id="warpSubWarp"></select></label>
       </div>
-      <div id="warpSubStep2" hidden>
-        <div class="hint"><b>第二步：选择要包含的内容</b>（默认全部，WARP 直连始终包含）</div>
+      <div class="fgrp">
+        <h3>包含内容</h3>
         <label class="subcheck"><input type="checkbox" id="warpSubDirect" checked disabled> WARP 直连（前置代理选它）</label>
-        <div class="fgrp">
-          <h3>面板端点</h3>
+        <div class="subgrp">
+          <h4>面板端点</h4>
           <label class="subcheck"><input type="checkbox" id="warpSubPanelAll" checked> 全部端点</label>
           <div id="warpSubPanelList"></div>
         </div>
-        <div class="fgrp">
-          <h3>VPN Gate 出口</h3>
+        <div class="subgrp">
+          <h4>VPN Gate 出口</h4>
           <label class="subcheck"><input type="checkbox" id="warpSubExitAll" checked> 全部出口</label>
           <div id="warpSubExitList"></div>
         </div>
       </div>
-      <div id="warpSubStep3" hidden>
-        <div class="hint"><b>第三步：订阅链接</b>。服务器不开出口隧道，流量手机 → WARP → 出口 → 网站；Throne 更新订阅时面板自动拉最新出口（5 分钟内用缓存）。</div>
-        <div class="hint"><b>链式关键一步：</b>Throne 导入订阅后，编辑该订阅分组，把「前置代理」设为订阅里的 WARP 直连节点。设好后所有出口都经 WARP 出去；不设前置代理，出口是直连的。订阅更新不影响这个设置。</div>
-        <label class="subcheck"><input type="checkbox" id="warpSubEnabled"> 开启订阅（关闭时链接请求一律拒绝）</label>
+      <div class="fgrp">
+        <h3>订阅链接（含 WARP 私钥，不要外发）</h3>
         <div class="hint" id="warpSubStatus">读取中…</div>
-        <label class="field"><span>订阅链接（含 WARP 私钥，不要外发）</span><input id="warpSubURL" type="text" readonly autocomplete="off" spellcheck="false"></label>
+        <textarea id="warpSubURL" readonly rows="2" autocomplete="off" spellcheck="false"></textarea>
         <div class="hint" id="warpSubSkip" hidden></div>
+        <div class="hint"><b>链式关键一步：</b>Throne 导入订阅后，编辑该订阅分组，把「前置代理」设为订阅里的 WARP 直连节点。设好后所有出口都经 WARP 出去；不设前置代理，出口是直连的。订阅更新不影响这个设置。</div>
       </div>
     </div>
     <div class="foot">
-      <button class="danger" id="warpSubReset" hidden>重置令牌</button>
-      <button id="warpSubRefresh" hidden>刷新出口</button>
+      <button class="danger" id="warpSubReset">重置令牌</button>
+      <button id="warpSubRefresh">刷新出口</button>
       <span class="spacer"></span>
-      <button id="warpSubBack" hidden>上一步</button>
+      <button id="warpSubSave">保存</button>
       <button data-close="warpsubbox">关闭</button>
-      <button class="primary" id="warpSubNext">下一步</button>
-      <button class="primary" id="warpSubCopy" hidden>复制订阅链接</button>
+      <button class="primary" id="warpSubCopy">复制订阅链接</button>
     </div>
   </div>
 </div>

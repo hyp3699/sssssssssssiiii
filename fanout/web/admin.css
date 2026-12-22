@@ -801,3 +801,20 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 #warpsubbox .subcheck{display:flex;align-items:center;gap:8px;min-height:36px;font-size:13px;overflow-wrap:anywhere}
 #warpsubbox .subcheck input{flex:none;width:18px;height:18px;margin:0}
 #warpSubPanelList,#warpSubExitList{max-height:180px;overflow:auto}
+
+/* v1.7.85：出口订阅改成单页小窗——顶部开关好点、链接框完整换行、底栏 5 键在手机窄屏两列换行不溢出 */
+#warpsubbox .subenable{margin:0 0 10px;padding:9px 11px;min-height:46px;border:1px solid var(--line);border-radius:8px;background:#0e1116;font-size:13px;font-weight:600;cursor:pointer}
+#warpsubbox .subenable input{width:20px;height:20px;accent-color:var(--accent)}
+#warpsubbox .subgrp{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
+#warpsubbox .subgrp>h4{margin:0 0 4px;font-size:11px;font-weight:600;color:var(--dim)}
+#warpsubbox .field{margin-bottom:9px}
+#warpsubbox .field:last-child{margin-bottom:0}
+#warpsubbox #warpSubURL{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;word-break:break-all;overflow-wrap:anywhere;resize:none;height:auto;min-height:52px;padding:7px 9px;background:#0e1116}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot{flex-wrap:wrap;gap:8px}
+.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot>button{flex:1 1 calc(50% - 4px);min-width:0;min-height:42px;padding:8px 10px;font-size:13px;white-space:normal;line-height:1.3}
+@media (max-width:640px){
+  #warpsubbox .subenable{min-height:52px;padding:10px 12px;font-size:14px}
+  #warpsubbox .subenable input{width:24px;height:24px}
+  #warpsubbox #warpSubURL{font-size:13px;min-height:58px}
+  .modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot>button{min-height:44px;font-size:13.5px}
+}
