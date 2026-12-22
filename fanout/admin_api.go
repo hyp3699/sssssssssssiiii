@@ -211,6 +211,12 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/zerotrust", handleWarpZeroTrust)
 	mux.HandleFunc("/api/warp/zerotrust/saved", handleWarpZTSaved)
 	mux.HandleFunc("/api/warp/zerotrust/saved/delete", handleWarpZTSaved)
+	// WARP + VPN Gate 全部出口链式订阅（状态/刷新/选身份/重置令牌）
+	mux.HandleFunc("/api/warp/vpngate-sub", handleVPNGateSubStatus)
+	mux.HandleFunc("/api/warp/vpngate-sub/refresh", handleVPNGateSubRefresh)
+	mux.HandleFunc("/api/warp/vpngate-sub/select", handleVPNGateSubSelect)
+	mux.HandleFunc("/api/warp/vpngate-sub/reset-token", handleVPNGateSubResetToken)
+	mux.HandleFunc("/api/warp/vpngate-sub/config", handleVPNGateSubConfig)
 	// Reality 偷自己伪装站（测速/File Browser/Cloudreve 三选一）
 	mux.HandleFunc("/api/selfsteal", handleSelfSteal)
 	mux.HandleFunc("/api/selfsteal/enable", handleSelfStealEnable)

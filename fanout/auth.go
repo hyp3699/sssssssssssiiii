@@ -585,6 +585,12 @@ func (a *Auth) Wrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// WARP + VPN Gate 出口订阅：令牌在路径里，handler 验令牌
+		// （错令牌 403）。只放行 GET，订阅含 WARP 私钥，令牌即密钥。
+		if strings.HasPrefix(r.URL.Path, "/sub-warp/") && r.Method == http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// 本机脚本：带 localtoken 且来自 127.0.0.1
 		if lt := r.Header.Get("X-Fanout-Local"); lt != "" && fromLoopback(r) && eqConst(lt, a.localToken) {
 			next.ServeHTTP(w, r)

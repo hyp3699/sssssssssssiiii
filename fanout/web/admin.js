@@ -4573,6 +4573,120 @@ function renderWarp(nodes){
   }
 }
 
+// 出口订阅分步小窗：选域名 → 选内容（默认全选）→ 链接与开关。
+// 链式靠 Throne 分组「前置代理」选 WARP 直连档，弹窗里写明这一步。
+var warpSubData = null;
+var warpSubStep = 1;
+async function openWarpSub(){
+  warpSubStep = 1;
+  openModal('warpsubbox');
+  const d = await api('/api/warp/vpngate-sub');
+  if(d.error) return toast(d.error, true);
+  renderWarpSub(d);
+}
+function warpSubShowStep(){
+  for(const i of [1, 2, 3]){
+    const el = $('#warpSubStep' + i);
+    if(el) el.hidden = warpSubStep !== i;
+  }
+  $('#warpSubBack').hidden = warpSubStep === 1;
+  $('#warpSubNext').hidden = warpSubStep === 3;
+  $('#warpSubNext').textContent = warpSubStep === 2 ? '生成订阅链接' : '下一步';
+  $('#warpSubCopy').hidden = warpSubStep !== 3;
+  $('#warpSubReset').hidden = warpSubStep !== 3;
+  $('#warpSubRefresh').hidden = warpSubStep !== 3;
+}
+function renderWarpSub(d){
+  warpSubData = d;
+  const sel = $('#warpSubWarp');
+  if(sel){
+    sel.innerHTML = warpState.length
+      ? warpState.map(n => '<option value="' + esc(n.id) + '">' + esc(n.name) + '</option>').join('')
+      : '<option value="">（还没有 WARP 节点，先生成一个）</option>';
+    if(d.warp_id) sel.value = d.warp_id;
+    sel.disabled = !warpState.length;
+  }
+  const domBox = $('#warpSubDomains');
+  if(domBox){
+    const domains = d.domains && d.domains.length ? d.domains : [d.domain || ''];
+    domBox.innerHTML = domains.map(x =>
+      '<label class="subcheck"><input type="radio" name="warpSubDomain" value="' + esc(x) + '"'
+      + (x === d.domain ? ' checked' : '') + '> ' + esc(x || '（当前面板地址）') + '</label>').join('');
+  }
+  const panelAll = $('#warpSubPanelAll');
+  if(panelAll) panelAll.checked = d.panel_mode !== 'custom' && d.panel_mode !== 'none';
+  const panelList = $('#warpSubPanelList');
+  if(panelList){
+    const selKeys = d.panel_keys || [];
+    panelList.innerHTML = (d.panel_items || []).map(it =>
+      '<label class="subcheck"><input type="checkbox" class="warpSubPanelItem" value="' + esc(it.key) + '"'
+      + (d.panel_mode !== 'custom' || selKeys.includes(it.key) ? ' checked' : '')
+      + (it.skip ? ' disabled' : '') + '> ' + esc(it.label)
+      + (it.skip ? '（' + esc(it.skip) + '）' : '') + '</label>').join('')
+      || '<div class="hint">面板还没有节点</div>';
+  }
+  const exitAll = $('#warpSubExitAll');
+  if(exitAll) exitAll.checked = d.exit_mode !== 'custom' && d.exit_mode !== 'none';
+  const exitList = $('#warpSubExitList');
+  if(exitList){
+    const selCC = d.exit_countries_sel || [];
+    exitList.innerHTML = (d.exit_countries || []).map(it =>
+      '<label class="subcheck"><input type="checkbox" class="warpSubExitItem" value="' + esc(it.code) + '"'
+      + (d.exit_mode !== 'custom' || selCC.includes(it.code) ? ' checked' : '')
+      + '> ' + esc(it.code) + '（' + it.count + ' 条）</label>').join('')
+      || '<div class="hint">还没拉过出口，生成链接后 Throne 更新订阅时自动拉取全部国家</div>';
+  }
+  const en = $('#warpSubEnabled');
+  if(en) en.checked = !!d.enabled;
+  const urlEl = $('#warpSubURL');
+  if(urlEl) urlEl.value = d.has_warp ? (d.url || '') : '';
+  const copyBtn = $('#warpSubCopy');
+  if(copyBtn) copyBtn.disabled = !d.has_warp;
+  const st = $('#warpSubStatus');
+  if(st){
+    if(!d.has_warp){
+      st.textContent = '还没有 WARP 节点：先生成一个 WARP 节点，再回来复制订阅。';
+    }else if(!d.enabled){
+      st.textContent = '订阅当前关闭：链接请求会被拒绝。勾选「开启订阅」后生效。';
+    }else{
+      let s = '出口 ' + (d.exits || 0) + ' 条（' + (d.countries || 0) + ' 个国家/地区）';
+      if(d.skipped) s += '，跳过坏配置 ' + d.skipped + ' 条';
+      s += d.fetched_at ? '；上次拉取 ' + d.fetched_at.replace('T', ' ').slice(0, 19)
+        : '；还没拉过，Throne 第一次更新订阅时自动拉取';
+      if(d.sub_bytes) s += '；订阅大小约 ' + Math.round(d.sub_bytes / 1024) + ' KB';
+      if(d.last_error) s += '；上次拉取失败（用旧缓存）：' + d.last_error;
+      st.textContent = s;
+    }
+  }
+  const skip = $('#warpSubSkip');
+  if(skip){
+    const list = d.panel_skip || [];
+    skip.hidden = !list.length;
+    if(list.length) skip.textContent = '未进订阅的面板节点：' + list.join('；');
+  }
+  warpSubShowStep();
+}
+async function warpSubSave(){
+  const domainEl = document.querySelector('input[name="warpSubDomain"]:checked');
+  const panelItems = [...document.querySelectorAll('.warpSubPanelItem:not(:disabled)')];
+  const panelChecked = panelItems.filter(x => x.checked).map(x => x.value);
+  const exitItems = [...document.querySelectorAll('.warpSubExitItem')];
+  const exitChecked = exitItems.filter(x => x.checked).map(x => x.value);
+  const body = {
+    warp_id: $('#warpSubWarp') ? $('#warpSubWarp').value : '',
+    domain: domainEl ? domainEl.value : '',
+    panel_mode: $('#warpSubPanelAll').checked ? 'all'
+      : (panelChecked.length ? 'custom' : 'none'),
+    panel_keys: panelChecked,
+    exit_mode: $('#warpSubExitAll').checked ? 'all'
+      : (exitChecked.length ? 'custom' : 'none'),
+    exit_countries: exitChecked,
+  };
+  const d = await postJSON('/api/warp/vpngate-sub/config', body);
+  if(d.error){ toast(d.error, true); return null; }
+  return d;
+}
+
 // 类型标签 + 套餐标签（列表卡片和管理弹窗共用）。
 function warpTagsHTML(n){
   const masque = n.type === 'masque';
@@ -4866,6 +4980,12 @@ document.addEventListener('click', async e => {
     showLinkQR({dataset: {link: n.link || ''}}, title);
     return;
   }
+  if(act === 'sub'){
+    // 订阅以当前管理弹窗这个身份做前置/直连，先存选择再开小窗。
+    if(id) await postJSON('/api/warp/vpngate-sub/select', {warp_id: id});
+    openWarpSub();
+    return;
+  }
   if(act === 'epupdate'){
     await withBusy(btn, () => loadWarpEndpoints(true));
     return;
@@ -5135,6 +5255,55 @@ function initAdmin(){
     renderWarp(d.nodes || []);
   };
   if($('#warpZTNew')) $('#warpZTNew').onclick = () => openWarpZT(null);
+  if($('#warpSubCopy')) $('#warpSubCopy').onclick = () => {
+    const v = $('#warpSubURL').value;
+    if(v) copy(v, '订阅链接已复制');
+  };
+  if($('#warpSubRefresh')) $('#warpSubRefresh').onclick = async e => {
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/refresh', {}));
+    if(d.error) return toast(d.error, true);
+    renderWarpSub(d);
+    toast('出口已刷新：' + (d.exits || 0) + ' 条');
+  };
+  if($('#warpSubReset')) $('#warpSubReset').onclick = async e => {
+    if(!confirm('重置后旧订阅链接立即失效，Throne 里要换新链接。继续？')) return;
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/warp/vpngate-sub/reset-token', {}));
+    if(d.error) return toast(d.error, true);
+    renderWarpSub(d);
+    toast('令牌已重置');
+  };
+  if($('#warpSubWarp')) $('#warpSubWarp').onchange = async e => {
+    const d = await postJSON('/api/warp/vpngate-sub/select', {warp_id: e.target.value});
+    if(d.error) return toast(d.error, true);
+    renderWarpSub(d);
+  };
+  if($('#warpSubNext')) $('#warpSubNext').onclick = async e => {
+    if(warpSubStep === 2){
+      const d = await withBusy(e && e.currentTarget, warpSubSave);
+      if(!d) return;
+      renderWarpSub(d);
+    }
+    warpSubStep = Math.min(3, warpSubStep + 1);
+    warpSubShowStep();
+  };
+  if($('#warpSubBack')) $('#warpSubBack').onclick = () => {
+    warpSubStep = Math.max(1, warpSubStep - 1);
+    warpSubShowStep();
+  };
+  if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
+    const d = await postJSON('/api/warp/vpngate-sub/config', {enabled: e.target.checked});
+    if(d.error){ e.target.checked = !e.target.checked; return toast(d.error, true); }
+    renderWarpSub(d);
+    toast(d.enabled ? '订阅已开启' : '订阅已关闭');
+  };
+  if($('#warpSubPanelAll')) $('#warpSubPanelAll').onchange = e => {
+    document.querySelectorAll('.warpSubPanelItem:not(:disabled)')
+      .forEach(x => { x.checked = e.target.checked; });
+  };
+  if($('#warpSubExitAll')) $('#warpSubExitAll').onchange = e => {
+    document.querySelectorAll('.warpSubExitItem')
+      .forEach(x => { x.checked = e.target.checked; });
+  };
   if($('#warpZTDeleteSaved')) $('#warpZTDeleteSaved').onclick = async e => {
     const btn = e && e.currentTarget;
     let d;

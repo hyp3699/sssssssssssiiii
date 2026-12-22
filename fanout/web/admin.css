@@ -487,6 +487,8 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpmanage .wmactions{display:flex;flex-wrap:wrap;gap:8px;margin-top:9px}
 #warpmanage .wmactions button{flex:1 1 calc(50% - 4px);min-width:0;min-height:36px;justify-content:center;padding:6px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #warpmanage .wmactions button.danger{color:#e58e8a;border-color:rgba(194,84,80,.35)}
+#warpmanage .wmmaint{flex-wrap:nowrap}
+#warpmanage .wmmaint button{flex:1 1 calc(33.333% - 6px)}
 #warpmanage .wmep{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center}
 #warpmanage .wmep input{width:100%;min-width:0;margin:0}
 #warpmanage .wmep button{min-height:34px;justify-content:center;padding:5px 10px;font-size:12px;white-space:nowrap}
@@ -796,3 +798,6 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #warpepcountry.modal{padding:10px}
   .wepclist button{min-height:40px;font-size:12px}
 }
+#warpsubbox .subcheck{display:flex;align-items:center;gap:8px;min-height:36px;font-size:13px;overflow-wrap:anywhere}
+#warpsubbox .subcheck input{flex:none;width:18px;height:18px;margin:0}
+#warpSubPanelList,#warpSubExitList{max-height:180px;overflow:auto}

@@ -287,6 +287,10 @@ func registerCoreRoutes(mux *http.ServeMux, mgr *Manager) {
 	// （两条出站：SS detour → ShadowTLS）；鉴权在 auth.Wrap 里放行本机调用。
 	mux.HandleFunc("/sub-json/", handleSubJSON)
 
+	// WARP + VPN Gate 出口订阅：路径带随机令牌，handler 里验令牌，
+	// auth.Wrap 对这个前缀放行（否则 Throne 更新订阅会被登录页挡）。
+	mux.HandleFunc("/sub-warp/", handleVPNGateSub)
+
 	// 心跳：主面板看本机、子机都用它
 	mux.HandleFunc("/api/agent/info", handleAgentInfo)
 

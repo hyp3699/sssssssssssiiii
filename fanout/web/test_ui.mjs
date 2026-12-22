@@ -5059,6 +5059,24 @@ async function run(name, want, fn){
     assert(wmBlock.includes('data-wmact="' + a + '"'), 'WARP 管理弹窗含按钮：' + a);
   assert(wmBlock.includes('>收起<') && wmBlock.includes('data-wmact="probeclose"'), '管理弹窗测速区右上角有「收起」按钮');
   assert(wmBlock.includes('data-close="warpmanage"') && wmBlock.includes('>关闭<'), '管理弹窗底部关闭按钮');
+  // 出口订阅：维护行最左 [订阅链接] [重新生成] [删除]，分步小窗默认全选、默认关闭
+  const maintAt = wmBlock.indexOf('wmmaint');
+  const subAt = wmBlock.indexOf('data-wmact="sub"', maintAt);
+  const regenAt = wmBlock.indexOf('data-wmact="regen"', maintAt);
+  const delAt = wmBlock.indexOf('data-wmact="delete"', maintAt);
+  assert(maintAt >= 0 && subAt > maintAt && subAt < regenAt && regenAt < delAt &&
+    wmBlock.includes('>订阅链接<'), '维护行顺序：订阅链接（最左）/ 重新生成 / 删除');
+  const subBlock = webGoWarp.slice(webGoWarp.indexOf('id="warpsubbox"'), webGoWarp.indexOf('id="warpztbox"'));
+  const step1At = subBlock.indexOf('第一步：选择域名');
+  const step2At = subBlock.indexOf('第二步：选择要包含的内容');
+  const step3At = subBlock.indexOf('第三步：订阅链接');
+  assert(step1At >= 0 && step1At < step2At && step2At < step3At, '订阅小窗分步顺序：域名 → 内容 → 链接');
+  assert(subBlock.includes('id="warpSubPanelAll" checked') && subBlock.includes('id="warpSubExitAll" checked') &&
+    subBlock.includes('id="warpSubDirect" checked disabled'), '默认全选：全部端点 + 全部出口 + WARP 直连');
+  assert(subBlock.includes('id="warpSubEnabled"') && !subBlock.includes('id="warpSubEnabled" checked'),
+    '订阅开关默认关闭');
+  assert(subBlock.includes('前置代理') && subBlock.includes('不设前置代理，出口是直连的'),
+    '订阅小窗写明前置代理链式一步');
 
   const clickWact = async (wid, act) => {
     const card = {dataset: {warp: wid}};
