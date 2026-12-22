@@ -2110,18 +2110,46 @@ const adminJs1534 = fs.readFileSync('web/admin.js', 'utf8');
   assert(cfpHTML.includes('<h2>CF Token 权限说明</h2>') && cfpHTML.includes('data-close="cfperms"') &&
     cfpHTML.includes('<div class="foot">') && cfpHTML.includes('<button data-close="cfperms">关闭</button>'),
     'v1.7.75：#cfperms 有标题、关闭图标与底栏「关闭」按钮');
+  // v1.7.89：权限说明按最新 Cloudflare 控制台路径（设置 → 用户设置 → API 凭证 → API 令牌）与最新中英文权限名补全。
   const cfpNeed = [
+    '右上角头像 → 设置（Settings）→ 用户设置（User settings）→ API 凭证（API credentials）→ API 令牌（API tokens）→ 创建令牌（Create token）→ 从头开始（Start from scratch）',
     '申请 / 续期域名证书', '区域 → 区域 → 读取', 'Zone · Zone · Read',
-    '区域 → DNS → 编辑', 'Zone · DNS · Edit', '_acme-challenge TXT',
+    '区域 → DNS → 编辑', 'Zone · DNS · Edit', '_acme-challenge TXT', 'Let\'s Encrypt / ZeroSSL DNS-01',
+    '区域 → SSL 和证书 → 编辑', 'Zone · SSL and Certificates · Edit', 'Origin CA', 'POST /certificates',
     'DNS 管理', '查询、新增、修改、删除解析记录',
+    '区域 → 区域设置 → 编辑', 'Zone · Zone Settings · Edit', '关闭 / 灵活 / 完全 / 完全（严格）',
     '隧道管理', '账户 → Cloudflare Tunnel → 编辑', 'Account · Cloudflare Tunnel · Edit',
-    '区域 → Analytics → 读取', 'Zone · Analytics · Read', '24 小时流量',
+    '区域 → 分析 → 读取', 'Zone · Analytics · Read', '24 小时流量', 'GraphQL',
     '回源管理', '区域 → 源站规则 → 编辑', 'Zone · Origin Rules · Edit',
-    '区域 → 区域设置 → 编辑', 'Zone · Zone Settings · Edit', 'Flexible / Full / Strict',
-    '所有区域', 'All zones', 'Global API Key',
+    '所有区域', 'All zones', '所有账户', 'All accounts', 'Edit / Write', 'Global API Key', 'cfut_',
+    'Account · Account Settings · Read',
   ];
   for (const t of cfpNeed)
     assert(cfpHTML.includes(t), 'v1.7.75：#cfperms 权限说明包含「' + t + '」');
+  const cfpCard = (title) => {
+    const i = cfpHTML.indexOf('<h3>' + title + '</h3>');
+    if (i < 0) return '';
+    const j = cfpHTML.indexOf('<div class="cfcard">', i);
+    const k = cfpHTML.indexOf('<div class="foot">', i);
+    return cfpHTML.slice(i, j < 0 || (k >= 0 && k < j) ? k : j);
+  };
+  assert(cfpCard('申请 / 续期域名证书').includes('区域 → SSL 和证书 → 编辑') &&
+    cfpCard('申请 / 续期域名证书').includes('Zone · SSL and Certificates · Edit') &&
+    cfpCard('申请 / 续期域名证书').includes('cfperm-opt">Origin CA'),
+    'v1.7.89：证书卡列出「区域 → SSL 和证书 → 编辑」（Origin CA）');
+  assert(cfpCard('DNS 管理').includes('区域 → 区域设置 → 编辑') &&
+    cfpCard('DNS 管理').includes('Zone · Zone Settings · Edit'),
+    'v1.7.89：DNS 管理卡列出「区域 → 区域设置 → 编辑」');
+  assert(cfpCard('隧道管理').includes('区域 → 分析 → 读取') &&
+    cfpCard('隧道管理').includes('Zone · Analytics · Read') &&
+    cfpCard('隧道管理').includes('cfperm-opt">可选'),
+    'v1.7.89：隧道管理卡列出可选的「区域 → 分析 → 读取」');
+  assert(cfpCard('回源管理').includes('区域 → 源站规则 → 编辑') &&
+    cfpCard('回源管理').includes('Zone · Origin Rules · Edit') &&
+    cfpCard('回源管理').includes('区域 → 区域设置 → 编辑'),
+    'v1.7.89：回源管理卡列出「区域 → 源站规则 → 编辑」与可选的「区域 → 区域设置 → 编辑」');
+  assert(!cfpHTML.includes('我的个人资料') && !cfpHTML.includes('自定义令牌') && !cfpHTML.includes('区域 → Analytics → 读取'),
+    'v1.7.89：#cfperms 已移除旧控制台路径与旧权限名');
   assert(cfCssAll.includes('#cfperms.modal{padding:20px;align-items:center;justify-content:center}') &&
     cfCssAll.includes('#cfperms .sheet{width:min(560px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}') &&
     cfCssAll.includes('#cfperms .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto'),

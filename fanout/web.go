@@ -1023,7 +1023,7 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body">
-      <div class="hintline">在 Cloudflare 控制台「我的个人资料 → API 令牌 → 创建令牌 → 自定义令牌」里按需勾选下面各项（中文控制台名称 / 英文原名对照）：</div>
+      <div class="hintline">在 Cloudflare 控制台「右上角头像 → 设置（Settings）→ 用户设置（User settings）→ API 凭证（API credentials）→ API 令牌（API tokens）→ 创建令牌（Create token）→ 从头开始（Start from scratch）」中，按需添加策略并勾选权限（中文界面 / 英文界面对照；也可在账户设置里创建账户 API 令牌）：</div>
       <div class="cfcard">
         <h3>申请 / 续期域名证书</h3>
         <div class="cfpermlist">
@@ -1033,7 +1033,11 @@ const indexTemplate = `<!DOCTYPE html>
           </div>
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → DNS → 编辑<em>Zone · DNS · Edit</em></div>
-            <div class="cfperm-use">自动写入 / 清理 _acme-challenge TXT 验证记录</div>
+            <div class="cfperm-use">自动写入 / 清理 _acme-challenge TXT 验证记录（Let's Encrypt / ZeroSSL DNS-01）</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → SSL 和证书 → 编辑<span class="badge acc cfperm-opt">Origin CA</span><em>Zone · SSL and Certificates · Edit</em></div>
+            <div class="cfperm-use">申请 15 年 Cloudflare Origin CA 证书（POST /certificates）</div>
           </div>
         </div>
       </div>
@@ -1042,11 +1046,15 @@ const indexTemplate = `<!DOCTYPE html>
         <div class="cfpermlist">
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → 区域 → 读取<em>Zone · Zone · Read</em></div>
-            <div class="cfperm-use">列出域名</div>
+            <div class="cfperm-use">列出域名（Zones）</div>
           </div>
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → DNS → 编辑<em>Zone · DNS · Edit</em></div>
-            <div class="cfperm-use">查询、新增、修改、删除解析记录</div>
+            <div class="cfperm-use">查询、新增、修改、删除解析记录（仅查看可给「读取 / Read」）</div>
+          </div>
+          <div class="cfperm-item">
+            <div class="cfperm-name">区域 → 区域设置 → 编辑<em>Zone · Zone Settings · Edit</em></div>
+            <div class="cfperm-use">查询与切换域名 SSL/TLS 加密模式（关闭 / 灵活 / 完全 / 完全（严格）；仅查看可给「读取 / Read」）</div>
           </div>
         </div>
       </div>
@@ -1062,8 +1070,8 @@ const indexTemplate = `<!DOCTYPE html>
             <div class="cfperm-use">给隧道自动绑定 / 更新 CNAME 域名</div>
           </div>
           <div class="cfperm-item">
-            <div class="cfperm-name">区域 → Analytics → 读取<span class="badge acc cfperm-opt">可选</span><em>Zone · Analytics · Read</em></div>
-            <div class="cfperm-use">拉取隧道绑定域名的近 24 小时流量（不配不影响隧道使用，仅不显示 24h 流量）</div>
+            <div class="cfperm-name">区域 → 分析 → 读取<span class="badge acc cfperm-opt">可选</span><em>Zone · Analytics · Read</em></div>
+            <div class="cfperm-use">拉取隧道绑定域名的近 24 小时流量（GraphQL，不配不影响隧道使用，仅不显示 24h 流量）</div>
           </div>
         </div>
       </div>
@@ -1072,23 +1080,26 @@ const indexTemplate = `<!DOCTYPE html>
         <div class="cfpermlist">
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → 区域 → 读取<em>Zone · Zone · Read</em></div>
-            <div class="cfperm-use">列出域名</div>
+            <div class="cfperm-use">列出域名（Zones）</div>
           </div>
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → 源站规则 → 编辑<em>Zone · Origin Rules · Edit</em></div>
-            <div class="cfperm-use">查询、新建、修改、删除回源规则（仅查看可给「读取」）</div>
+            <div class="cfperm-use">查询、新建、修改、删除回源规则（仅查看可给「读取 / Read」）</div>
           </div>
           <div class="cfperm-item">
             <div class="cfperm-name">区域 → 区域设置 → 编辑<span class="badge acc cfperm-opt">可选</span><em>Zone · Zone Settings · Edit</em></div>
-            <div class="cfperm-use">查询与切换域名 SSL 模式（Flexible / Full / Strict）</div>
+            <div class="cfperm-use">查询与切换域名 SSL/TLS 加密模式（与 DNS 管理弹窗共用同一项权限；仅查看可给「读取 / Read」）</div>
           </div>
         </div>
       </div>
       <div class="cfcard">
         <h3>补充说明</h3>
         <ul class="cfperm-notes">
-          <li>区域资源建议选「所有区域」（<span class="mono">All zones</span>）；若只管单个域名，也可只选指定区域。</li>
-          <li>若直接填 <span class="mono">Global API Key</span> + 账号邮箱，则自带全权限，无需单独勾选上述条目。</li>
+          <li>区域级权限的资源范围选「所有区域」（<span class="mono">All zones</span>）或指定区域；账户级权限（如 <span class="mono">Cloudflare Tunnel</span>）选「所有账户」（<span class="mono">All accounts</span>）或目标账户。</li>
+          <li>部分文档 / 旧界面里「编辑」也叫「写入」（<span class="mono">Edit / Write</span>），两者是同一项权限。</li>
+          <li>若账号下还没接入任何域名（只有 Tunnel），面板会查 <span class="mono">/accounts</span> 取 Account ID，还需加上「账户 → 账户设置 → 读取 / <span class="mono">Account · Account Settings · Read</span>」；账号下已有域名时会从 Zone 信息里取 Account ID，无需此项。</li>
+          <li>若直接填 <span class="mono">Global API Key</span> + 账号邮箱，则自带全部权限，无需单独勾选上述条目。</li>
+          <li>新生成的用户 API 令牌通常以 <span class="mono">cfut_</span> 开头（密钥只显示一次，注意保存）。</li>
         </ul>
       </div>
     </div>
