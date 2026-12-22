@@ -5070,13 +5070,14 @@ async function run(name, want, fn){
   const subBlock = webGoWarp.slice(webGoWarp.indexOf('id="warpsubbox"'), webGoWarp.indexOf('id="warpztbox"'));
   const enAt = subBlock.indexOf('id="warpSubEnabled"');
   const domAt = subBlock.indexOf('<select id="warpSubDomain"');
+  const hintAt = subBlock.indexOf('id="warpSubDomainHint"');
   const warpAt = subBlock.indexOf('id="warpSubWarp"');
   const directAt = subBlock.indexOf('id="warpSubDirect"');
   const panelAt = subBlock.indexOf('id="warpSubPanelAll"');
   const exitAt = subBlock.indexOf('id="warpSubExitAll"');
   const urlAt = subBlock.indexOf('id="warpSubURL"');
-  assert(enAt >= 0 && enAt < domAt && domAt < warpAt && warpAt < directAt && directAt < panelAt && panelAt < exitAt && exitAt < urlAt,
-    '订阅小窗单页顺序：开关 → 域名下拉 → WARP 下拉 → 包含内容 → 订阅链接');
+  assert(enAt >= 0 && enAt < domAt && domAt < hintAt && hintAt < warpAt && warpAt < directAt && directAt < panelAt && panelAt < exitAt && exitAt < urlAt,
+    '订阅小窗单页顺序：开关 → 域名下拉 → 域名状态提示 → WARP 下拉 → 包含内容 → 订阅链接');
   assert(!subBlock.includes('warpSubStep1') && !subBlock.includes('warpSubStep2') && !subBlock.includes('warpSubStep3') &&
     !subBlock.includes('id="warpSubNext"') && !subBlock.includes('id="warpSubBack"') &&
     !subBlock.includes('上一步') && !subBlock.includes('下一步') && !subBlock.includes('第一步') &&
@@ -5107,10 +5108,22 @@ async function run(name, want, fn){
     '单页订阅样式：链接完整换行、顶部开关加大好点');
   assert(warpCss.includes('#warpsubbox .sheet .foot>button{flex:1 1 calc(50% - 4px)'),
     '订阅小窗底栏 5 个按钮手机窄屏两列换行不溢出');
+  assert(warpCss.includes('#warpsubbox #warpSubDomainHint{') && warpCss.includes('#warpsubbox #warpSubDomainHint.bad{color:var(--bad)}'),
+    '域名状态提示单行紧凑，无证书时用警示色');
 
   // 单页小窗运行态：打开即显示顶部开关、域名下拉与已生成链接；保存后链接立即更新
+  const subInfo = (domain, status, label, note) => ({domain, status, label, note});
+  const subDomainInfo = (o) => o.attachStatus
+    ? [subInfo('fanout.example.com', 'panel', '面板域名 · 免改', '面板域名不改 Nginx'),
+       subInfo('attach.example.com', o.attachStatus, o.attachLabel, o.attachStatus === 'nginx_ready' ? '已挂接 /sub-warp/，保存不改 Nginx' : '保存时挂接 /sub-warp/'),
+       subInfo('nocert.example.com', 'no_cert', '无证书 · 不可用', '该域名没有证书')]
+    : [subInfo('fanout.example.com', 'panel', '面板域名 · 免改', '面板域名不改 Nginx'),
+       subInfo('attach.example.com', 'nginx_attach', '已有 Nginx · 保存时挂接 /sub-warp/', '保存时挂接 /sub-warp/'),
+       subInfo('nocert.example.com', 'no_cert', '无证书 · 不可用', '该域名没有证书')];
   const subUrlPayload = (o) => Object.assign({
-    enabled: false, domains: ['fanout.example.com', 'sub.example.com'], domain: 'fanout.example.com',
+    enabled: false, domains: ['fanout.example.com', 'attach.example.com', 'nocert.example.com'],
+    domain_info: subDomainInfo({}),
+    domain: 'fanout.example.com',
     panel_mode: 'all', panel_keys: [], panel_items: [], exit_mode: 'all', exit_countries_sel: [], exit_countries: [],
     url: 'https://fanout.example.com/sub-warp/tok1234567890abcdef', warp_id: 'w1',
     has_warp: true, exits: 3, countries: 2, skipped: 0, fetched_at: '', last_error: '',
@@ -5122,6 +5135,24 @@ async function run(name, want, fn){
     el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/tok1234567890abcdef' &&
     el('#warpSubDomain').value === 'fanout.example.com' && el('#warpSubWarp').value === 'w1',
     '打开单页小窗：开关、域名下拉、链接立即可见');
+  assert(el('#warpSubDomain').innerHTML.includes('fanout.example.com（面板域名 · 免改）') &&
+    el('#warpSubDomain').innerHTML.includes('attach.example.com（已有 Nginx · 保存时挂接 /sub-warp/）') &&
+    el('#warpSubDomain').innerHTML.includes('nocert.example.com（无证书 · 不可用）'),
+    '域名下拉每项带智能状态标签');
+  assert(el('#warpSubDomainHint').hidden === false &&
+    el('#warpSubDomainHint').textContent === '面板域名不改 Nginx' &&
+    !el('#warpSubDomainHint').className.includes('bad'), '选中域名下方单行提示保存时的行为');
+  // 下拉切换：提示实时更新；无证书域名显示警示样式
+  el('#warpSubDomain').value = 'attach.example.com';
+  el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
+  assert(el('#warpSubDomainHint').textContent === '保存时挂接 /sub-warp/' &&
+    !el('#warpSubDomainHint').className.includes('bad'), '切换到已有 Nginx 域名时提示实时更新');
+  el('#warpSubDomain').value = 'nocert.example.com';
+  el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
+  assert(el('#warpSubDomainHint').textContent === '该域名没有证书' &&
+    el('#warpSubDomainHint').className.includes('bad'), '无证书域名显示警示提示');
+  el('#warpSubDomain').value = 'fanout.example.com';
+  el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
   assert(el('#warpSubStatus').textContent.includes('订阅当前关闭') && el('#warpSubSkip').hidden === true,
     '关闭状态时状态行提示链接会被拒绝');
   responses['api/warp/vpngate-sub'] = subUrlPayload({ enabled: true });
@@ -5150,6 +5181,22 @@ async function run(name, want, fn){
     '点「保存」提交域名与内容选择');
   assert(el('#warpSubURL').value === 'https://sub.example.com/sub-warp/tok1234567890abcdef' &&
     el('#toast').textContent === '订阅设置已保存', '保存后立即显示新域名订阅链接并提示已保存');
+  // 保存触发 Nginx 挂接：toast 带 nginx_message，标签立即翻成已挂接
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: true, domain: 'attach.example.com',
+    domain_info: subDomainInfo({attachStatus: 'nginx_ready', attachLabel: '已有 Nginx · 已挂接 /sub-warp/'}),
+    nginx_action: 'attached', nginx_message: '已挂接 /sub-warp/ 到现有 Nginx',
+    url: 'https://attach.example.com/sub-warp/tok1234567890abcdef',
+  });
+  el('#warpSubDomain').value = 'attach.example.com';
+  await el('#warpSubSave').onclick();
+  assert(el('#toast').textContent === '订阅设置已保存 · 已挂接 /sub-warp/ 到现有 Nginx',
+    '保存后 toast 反映 nginx_message');
+  assert(el('#warpSubDomain').innerHTML.includes('attach.example.com（已有 Nginx · 已挂接 /sub-warp/）'),
+    '保存后 domain_info 重新渲染，标签翻成已挂接 /sub-warp/');
+  assert(el('#warpSubDomainHint').textContent === '已挂接 /sub-warp/，保存不改 Nginx',
+    '保存后选中域名的提示同步更新');
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({ enabled: true });
   // 顶部开关单独切换只提交 enabled，关闭后仍保留链接
   const toggleSent = {};
   ctx.fetch = async (url, opts) => {

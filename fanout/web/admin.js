@@ -4582,6 +4582,28 @@ async function openWarpSub(){
   if(d.error) return toast(d.error, true);
   renderWarpSub(d);
 }
+function updateWarpSubDomainHint(){
+  const sel = $('#warpSubDomain');
+  const hint = $('#warpSubDomainHint');
+  if(!hint) return;
+  const domain = sel ? (sel.value || '') : '';
+  const infos = (warpSubData && warpSubData.domain_info) || [];
+  const info = infos.find(it => it && it.domain === domain);
+  if(!domain){
+    hint.hidden = true;
+    hint.textContent = '';
+    hint.className = 'hintline';
+    return;
+  }
+  hint.hidden = false;
+  if(!info){
+    hint.textContent = '保存时按该域名当前状态自动处理 Nginx。';
+    hint.className = 'hintline';
+    return;
+  }
+  hint.textContent = info.note || info.label || '';
+  hint.className = 'hintline' + (info.status === 'no_cert' ? ' bad' : '');
+}
 function renderWarpSub(d){
   warpSubData = d;
   const sel = $('#warpSubWarp');
@@ -4595,10 +4617,15 @@ function renderWarpSub(d){
   const domSel = $('#warpSubDomain');
   if(domSel){
     const domains = d.domains && d.domains.length ? d.domains : [d.domain || ''];
-    domSel.innerHTML = domains.map(x =>
-      '<option value="' + esc(x) + '">' + esc(x || '（当前面板地址）') + '</option>').join('');
+    const infos = d.domain_info || [];
+    domSel.innerHTML = domains.map(x => {
+      const inf = infos.find(it => it && it.domain === x);
+      const text = x ? x + (inf && inf.label ? '（' + inf.label + '）' : '') : '（当前面板地址）';
+      return '<option value="' + esc(x) + '">' + esc(text) + '</option>';
+    }).join('');
     domSel.value = d.domain || domains[0] || '';
   }
+  updateWarpSubDomainHint();
   const panelAll = $('#warpSubPanelAll');
   if(panelAll) panelAll.checked = d.panel_mode !== 'custom' && d.panel_mode !== 'none';
   const panelList = $('#warpSubPanelList');
@@ -5262,11 +5289,12 @@ function initAdmin(){
     if(d.error) return toast(d.error, true);
     renderWarpSub(d);
   };
+  if($('#warpSubDomain')) $('#warpSubDomain').onchange = () => updateWarpSubDomainHint();
   if($('#warpSubSave')) $('#warpSubSave').onclick = async e => {
     const d = await withBusy(e && e.currentTarget, warpSubSave);
     if(!d) return;
     renderWarpSub(d);
-    toast('订阅设置已保存');
+    toast(d.nginx_message ? '订阅设置已保存 · ' + d.nginx_message : '订阅设置已保存');
   };
   if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
     const d = await postJSON('/api/warp/vpngate-sub/config', {enabled: e.target.checked});

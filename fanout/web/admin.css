@@ -809,6 +809,8 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 #warpsubbox .subgrp>h4{margin:0 0 4px;font-size:11px;font-weight:600;color:var(--dim)}
 #warpsubbox .field{margin-bottom:9px}
 #warpsubbox .field:last-child{margin-bottom:0}
+#warpsubbox #warpSubDomainHint{margin:0 0 9px;line-height:1.5;overflow-wrap:anywhere}
+#warpsubbox #warpSubDomainHint.bad{color:var(--bad)}
 #warpsubbox #warpSubURL{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;word-break:break-all;overflow-wrap:anywhere;resize:none;height:auto;min-height:52px;padding:7px 9px;background:#0e1116}
 .modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot{flex-wrap:wrap;gap:8px}
 .modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot>button{flex:1 1 calc(50% - 4px);min-width:0;min-height:42px;padding:8px 10px;font-size:13px;white-space:normal;line-height:1.3}

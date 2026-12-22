@@ -285,7 +285,8 @@ func TestVPNGateSubBypassesBasePath(t *testing.T) {
 // 单页小窗里单独切开关（只发 enabled）不能冲掉已保存的域名/内容选项，
 // 保存后返回的订阅链接始终带非空令牌。
 func TestVPNGateSubConfigTogglePreservesAndReturnsURL(t *testing.T) {
-	setupPanel(t)
+	lp, _ := setupPanel(t)
+	writeSelfStealCert(t, lp, "sub.example.com")
 	warpStoreMu.Lock()
 	err := saveWarpStoreLocked(&warpStore{Nodes: []*warpIdentity{{
 		ID: "w1", Name: "WARP", Type: "masque",

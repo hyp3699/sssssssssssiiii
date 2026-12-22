@@ -672,7 +672,25 @@ func vpngateSubPayload(r *http.Request) map[string]any {
 		}
 		panelItems = append(panelItems, item)
 	}
-	domains := vpngateSubDomains(r)
+	certs := listCerts()
+	domains := vpngateSubDomainsWithCerts(r, certs)
+	if cur := strings.ToLower(strings.TrimSpace(st.Domain)); cur != "" && validDomain(cur) {
+		found := false
+		for _, d := range domains {
+			if d == cur {
+				found = true
+				break
+			}
+		}
+		if !found {
+			domains = append(domains, cur)
+			sort.Strings(domains)
+		}
+	}
+	domainInfo := make([]warpSubDomainInfo, 0, len(domains))
+	for _, d := range domains {
+		domainInfo = append(domainInfo, classifyWarpSubDomain(d, r, certs))
+	}
 	domain := st.Domain
 	if domain == "" && len(domains) > 0 {
 		domain = domains[0]
@@ -690,6 +708,9 @@ func vpngateSubPayload(r *http.Request) map[string]any {
 	return map[string]any{
 		"enabled":            st.Enabled,
 		"domains":            domains,
+		"domain_info":        domainInfo,
+		"nginx_action":       "",
+		"nginx_message":      "",
 		"domain":             domain,
 		"panel_mode":         modeOrAll(st.PanelMode),
 		"panel_keys":         st.PanelKeys,
@@ -807,6 +828,12 @@ func subReplaceLinkHost(link, domain string) string {
 // vpngateSubDomains 面板已有域名：证书域名（非自签）+ 节点 SNI/Host +
 // 当前面板域名，去重排序。只有一个也返回，UI 第一步照常显示。
 func vpngateSubDomains(r *http.Request) []string {
+	return vpngateSubDomainsWithCerts(r, listCerts())
+}
+
+// vpngateSubDomainsWithCerts 同 vpngateSubDomains，证书列表由调用方传入，
+// 避免一次请求里反复扫证书目录。
+func vpngateSubDomainsWithCerts(r *http.Request, certs []certItem) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(d string) {
@@ -824,7 +851,7 @@ func vpngateSubDomains(r *http.Request) []string {
 		}
 		add(host)
 	}
-	for _, c := range listCerts() {
+	for _, c := range certs {
 		if !c.SelfSign {
 			add(c.Domain)
 		}
@@ -879,6 +906,17 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 保存域名时按该域名在本机的状态处理 Nginx：面板域名/已挂接不改，已有站点
+	// 挂接 /sub-warp/，只有证书的新建仅 /sub-warp/ 站点，无证书直接报错不保存。
+	nginxAction, nginxMessage := "", ""
+	if req.Domain != nil && domain != "" {
+		action, msg, err := applyWarpSubNginx(domain, r)
+		if err != nil {
+			c.fail(http.StatusOK, "%s", err.Error())
+			return
+		}
+		nginxAction, nginxMessage = action, msg
+	}
 	vpngateSubMu.Lock()
 	st := loadVPNGateSubLocked()
 	ensureVPNGateSubTokenLocked(st)
@@ -905,5 +943,8 @@ func handleVPNGateSubConfig(w http.ResponseWriter, r *http.Request) {
 		c.fail(http.StatusOK, "保存失败: %s", err.Error())
 		return
 	}
-	c.ok(vpngateSubPayload(r))
+	payload := vpngateSubPayload(r)
+	payload["nginx_action"] = nginxAction
+	payload["nginx_message"] = nginxMessage
+	c.ok(payload)
 }

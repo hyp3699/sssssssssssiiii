@@ -1322,6 +1322,7 @@ const indexTemplate = `<!DOCTYPE html>
       <div class="fgrp">
         <h3>域名与前置 WARP</h3>
         <label class="field"><span>域名（订阅链接和面板节点端点用这个域名）</span><select id="warpSubDomain"></select></label>
+        <div class="hintline" id="warpSubDomainHint" hidden></div>
         <label class="field"><span>前置 / 直连用的 WARP 身份</span><select id="warpSubWarp"></select></label>
       </div>
       <div class="fgrp">
