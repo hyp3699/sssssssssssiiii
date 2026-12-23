@@ -2659,9 +2659,23 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 log() { echo "[release_80] $*"; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+pid_protected() {
+    # 绝不停/杀：面板自己（按进程名 fanout / fanout-agent 认；面板拉起的 acme.sh socat 同在面板 cgroup，仍可清理）
+    # 与 docker / containerd（docker-proxy 发布的 80 端口，杀了容器端口映射不会自己回来）
+    pu=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1 | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//')
+    case "$pu" in
+        docker|containerd) return 0 ;;
+    esac
+    pc=$(cat "/proc/$1/comm" 2>/dev/null | tr -d '\n')
+    case "$pc" in
+        fanout|fanout-agent|docker-proxy|dockerd|containerd*) return 0 ;;
+    esac
+    return 1
+}
+
 collect_pids() {
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
     elif have_cmd lsof; then
         lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
     elif have_cmd fuser; then
@@ -2669,10 +2683,17 @@ collect_pids() {
     fi
 }
 
+# 只返回可以停/杀的占用进程（剔除 pid_protected）
+killable_pids() {
+    for p in $(collect_pids); do
+        pid_protected "$p" || echo "$p"
+    done
+}
+
 proc_table() {
     # 每行：PID 进程名
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
     fi
     for pid in $(collect_pids); do
         name=$(cat "/proc/$pid/comm" 2>/dev/null | tr -d '\n')
@@ -2715,6 +2736,7 @@ service_ignored() {
     # 停掉它会把整机所有容器一起停掉
     case "$1" in
         docker|docker.service|containerd|containerd.service) return 0 ;;
+        fanout|fanout.service|fanout-agent|fanout-agent.service) return 0 ;;
     esac
     return 1
 }
@@ -2809,21 +2831,21 @@ stop_service() {
 }
 
 kill_port80() {
-    for pid in $(collect_pids); do
+    for pid in $(killable_pids); do
         kill -0 "$pid" 2>/dev/null || continue
         kill -TERM "$pid" 2>/dev/null || true
     done
     sleep 1
-    for pid in $(collect_pids); do
+    for pid in $(killable_pids); do
         kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
     done
-    if have_cmd fuser; then
-        fuser -k -9 80/tcp >/dev/null 2>&1 || true
-    fi
+    for pid in $(collect_pids); do
+        pid_protected "$pid" && log "80 端口被受保护进程占用（PID $pid，$(cat /proc/$pid/comm 2>/dev/null)），不停不杀；续期前请先把它从 80 端口挪开"
+    done
     n=0
     while [ "$n" -lt 10 ]; do
         live=""
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && live="$live $pid"
         done
         [ -z "$live" ] && break
@@ -2958,14 +2980,35 @@ export LC_ALL=C 2>/dev/null || true
 log() { echo "[restore_80] $*"; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+pid_protected() {
+    # 绝不停/杀：面板自己（按进程名 fanout / fanout-agent 认；面板拉起的 acme.sh socat 同在面板 cgroup，仍可清理）
+    # 与 docker / containerd（docker-proxy 发布的 80 端口，杀了容器端口映射不会自己回来）
+    pu=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1 | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//')
+    case "$pu" in
+        docker|containerd) return 0 ;;
+    esac
+    pc=$(cat "/proc/$1/comm" 2>/dev/null | tr -d '\n')
+    case "$pc" in
+        fanout|fanout-agent|docker-proxy|dockerd|containerd*) return 0 ;;
+    esac
+    return 1
+}
+
 collect_pids() {
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
     elif have_cmd lsof; then
         lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
     elif have_cmd fuser; then
         fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
     fi
+}
+
+# 只返回可以停/杀的占用进程（剔除 pid_protected）
+killable_pids() {
+    for p in $(collect_pids); do
+        pid_protected "$p" || echo "$p"
+    done
 }
 
 service_active() {
@@ -3048,17 +3091,17 @@ main_restore() {
     mv -f "$tmp.u" "$tmp" 2>/dev/null || true
     if [ -s "$tmp" ]; then
         # 有原服务要恢复：先清掉还可能占着 80 端口的残留进程（例如超时遗留的 acme standalone / socat）
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
         done
         sleep 1
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
         done
         n=0
         while [ "$n" -lt 10 ]; do
             live=""
-            for pid in $(collect_pids); do
+            for pid in $(killable_pids); do
                 kill -0 "$pid" 2>/dev/null && live="$live $pid"
             done
             [ -z "$live" ] && break
@@ -3251,9 +3294,23 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 log() { echo "[release_80] $*"; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+pid_protected() {
+    # 绝不停/杀：面板自己（按进程名 fanout / fanout-agent 认；面板拉起的 acme.sh socat 同在面板 cgroup，仍可清理）
+    # 与 docker / containerd（docker-proxy 发布的 80 端口，杀了容器端口映射不会自己回来）
+    pu=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1 | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//')
+    case "$pu" in
+        docker|containerd) return 0 ;;
+    esac
+    pc=$(cat "/proc/$1/comm" 2>/dev/null | tr -d '\n')
+    case "$pc" in
+        fanout|fanout-agent|docker-proxy|dockerd|containerd*) return 0 ;;
+    esac
+    return 1
+}
+
 collect_pids() {
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
     elif have_cmd lsof; then
         lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
     elif have_cmd fuser; then
@@ -3261,10 +3318,17 @@ collect_pids() {
     fi
 }
 
+# 只返回可以停/杀的占用进程（剔除 pid_protected）
+killable_pids() {
+    for p in $(collect_pids); do
+        pid_protected "$p" || echo "$p"
+    done
+}
+
 proc_table() {
     # 每行：PID 进程名
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o '"[^"]*",pid=[0-9]*' | sed 's/^"\([^"]*\)",pid=\([0-9]*\)/\2 \1/'
     fi
     for pid in $(collect_pids); do
         name=$(cat "/proc/$pid/comm" 2>/dev/null | tr -d '\n')
@@ -3307,6 +3371,7 @@ service_ignored() {
     # 停掉它会把整机所有容器一起停掉
     case "$1" in
         docker|docker.service|containerd|containerd.service) return 0 ;;
+        fanout|fanout.service|fanout-agent|fanout-agent.service) return 0 ;;
     esac
     return 1
 }
@@ -3401,21 +3466,21 @@ stop_service() {
 }
 
 kill_port80() {
-    for pid in $(collect_pids); do
+    for pid in $(killable_pids); do
         kill -0 "$pid" 2>/dev/null || continue
         kill -TERM "$pid" 2>/dev/null || true
     done
     sleep 1
-    for pid in $(collect_pids); do
+    for pid in $(killable_pids); do
         kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
     done
-    if have_cmd fuser; then
-        fuser -k -9 80/tcp >/dev/null 2>&1 || true
-    fi
+    for pid in $(collect_pids); do
+        pid_protected "$pid" && log "80 端口被受保护进程占用（PID $pid，$(cat /proc/$pid/comm 2>/dev/null)），不停不杀；续期前请先把它从 80 端口挪开"
+    done
     n=0
     while [ "$n" -lt 10 ]; do
         live=""
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && live="$live $pid"
         done
         [ -z "$live" ] && break
@@ -3550,14 +3615,35 @@ export LC_ALL=C 2>/dev/null || true
 log() { echo "[restore_80] $*"; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+pid_protected() {
+    # 绝不停/杀：面板自己（按进程名 fanout / fanout-agent 认；面板拉起的 acme.sh socat 同在面板 cgroup，仍可清理）
+    # 与 docker / containerd（docker-proxy 发布的 80 端口，杀了容器端口映射不会自己回来）
+    pu=$(cat "/proc/$1/cgroup" 2>/dev/null | head -n1 | sed -n 's|.*/\([^/]*\.service\)$|\1|p' | head -n1 | sed 's/\.service$//')
+    case "$pu" in
+        docker|containerd) return 0 ;;
+    esac
+    pc=$(cat "/proc/$1/comm" 2>/dev/null | tr -d '\n')
+    case "$pc" in
+        fanout|fanout-agent|docker-proxy|dockerd|containerd*) return 0 ;;
+    esac
+    return 1
+}
+
 collect_pids() {
     if have_cmd ss; then
-        ss -tulpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+        ss -tlpn 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
     elif have_cmd lsof; then
         lsof -t -iTCP:80 -sTCP:LISTEN 2>/dev/null | grep -E '^[0-9]+$' | sort -u
     elif have_cmd fuser; then
         fuser 80/tcp 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u
     fi
+}
+
+# 只返回可以停/杀的占用进程（剔除 pid_protected）
+killable_pids() {
+    for p in $(collect_pids); do
+        pid_protected "$p" || echo "$p"
+    done
 }
 
 service_active() {
@@ -3640,17 +3726,17 @@ main_restore() {
     mv -f "$tmp.u" "$tmp" 2>/dev/null || true
     if [ -s "$tmp" ]; then
         # 有原服务要恢复：先清掉还可能占着 80 端口的残留进程（例如超时遗留的 acme standalone / socat）
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
         done
         sleep 1
-        for pid in $(collect_pids); do
+        for pid in $(killable_pids); do
             kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
         done
         n=0
         while [ "$n" -lt 10 ]; do
             live=""
-            for pid in $(collect_pids); do
+            for pid in $(killable_pids); do
                 kill -0 "$pid" 2>/dev/null && live="$live $pid"
             done
             [ -z "$live" ] && break

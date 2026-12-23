@@ -783,3 +783,25 @@ func TestCertAutoRenewAPI(t *testing.T) {
 		t.Errorf("重新开启后日志接口状态不对: %+v", out)
 	}
 }
+
+// 80 端口释放/恢复脚本：只看 TCP 监听（UDP 80 上的 hy2 等不该被停），
+// 面板自己与 docker-proxy 受保护不停不杀，不再用 fuser -k 无差别清场。
+func TestPort80ScriptsProtectPanelAndDocker(t *testing.T) {
+	for name, s := range map[string]string{"release": release80Script, "restore": restore80Script} {
+		if strings.Contains(s, "ss -tulpn") {
+			t.Errorf("%s 脚本不该把 UDP 80 也算进占用", name)
+		}
+		if !strings.Contains(s, "pid_protected()") || !strings.Contains(s, "killable_pids()") {
+			t.Errorf("%s 脚本缺少受保护进程过滤", name)
+		}
+		if strings.Contains(s, "fuser -k") {
+			t.Errorf("%s 脚本不该再 fuser -k 无差别杀 80 端口", name)
+		}
+		if !strings.Contains(s, "docker-proxy") || !strings.Contains(s, "fanout|fanout-agent|docker-proxy") {
+			t.Errorf("%s 脚本应保护 fanout 与 docker-proxy", name)
+		}
+	}
+	if !strings.Contains(release80Script, "fanout|fanout.service|fanout-agent|fanout-agent.service) return 0 ;;") {
+		t.Error("service_ignored 应跳过 fanout 自身服务")
+	}
+}

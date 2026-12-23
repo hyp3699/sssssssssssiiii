@@ -839,6 +839,10 @@ func renewAcmeCert(item *certItem, log *strings.Builder, creds *cfCreds, credNam
 		// acme.sh --renew 按配置里的 Le_Webroot=no 重放 standalone；这里显式带上 80 端口与钩子，
 		// 同时下面的 --installcert --pre-hook/--post-hook 会把新钩子写回配置供 --cron 使用。
 		args = append(args, "--standalone", "--httpport", "80", "--pre-hook", rel, "--post-hook", res)
+		// IPv6 IP 证书：Let's Encrypt 走 IPv6 来验证，standalone 必须监听 IPv6（acme.sh 默认只听 IPv4）。
+		if ip := net.ParseIP(item.Domain); ip != nil && ip.To4() == nil {
+			args = append(args, "--listen-v6")
+		}
 	}
 	// 把实际跑的命令记进日志（只含域名与参数，凭证在环境变量里、不进日志），
 	// 以后续期失败能一眼看出 --ecc 带没带、--dns 带没带。
@@ -1508,6 +1512,9 @@ func issueIPCert(spec certIssueSpec) (*certItem, string, error) {
 	issueArgs := []string{"--issue", "-d", ip, "--standalone", "--httpport", "80", "-k", "ec-256",
 		"--server", "letsencrypt", "--cert-profile", "shortlived", "--days", "3", "--force",
 		"--pre-hook", rel, "--post-hook", res}
+	if pip := net.ParseIP(ip); pip != nil && pip.To4() == nil {
+		issueArgs = append(issueArgs, "--listen-v6") // IPv6 IP 证书：standalone 要监听 IPv6
+	}
 	log.WriteString("acme.sh " + scrubNamedCredSecrets(acme+" "+strings.Join(issueArgs, " ")) + "\n")
 	out, issueErr := runWithTimeout(acmeEnv, acmeRenewTimeout, acme, issueArgs...)
 	log.WriteString(trimOut(out))
