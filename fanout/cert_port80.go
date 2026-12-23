@@ -468,6 +468,9 @@ open_firewall_80() {
                 if [ "$policy" = "drop" ] || [ "$policy" = "reject" ] || printf '%s\n' "$chain" | grep -qE 'drop|reject'; then
                     if nft add rule inet filter script_input tcp dport 80 accept comment FanoutTemp80 >/dev/null 2>&1; then
                         fw_mark nft
+                    elif nft insert rule inet filter input tcp dport 80 accept comment FanoutTemp80 >/dev/null 2>&1; then
+                        # 没有 script_input 链（或 input 没 jump 到它）时：插到 input 链最前面
+                        fw_mark nft
                     fi
                 fi
             fi
@@ -595,9 +598,11 @@ close_firewall_80() {
                 log "已撤回 firewalld 临时放行 80/tcp"
                 ;;
             nft)
-                handles=$(nft -a list chain inet filter script_input 2>/dev/null | grep 'FanoutTemp80' | sed -n 's/.*handle \([0-9]*\).*/\1/p')
-                for h in $handles; do
-                    nft delete rule inet filter script_input handle "$h" >/dev/null 2>&1 || true
+                for ch in script_input input; do
+                    handles=$(nft -a list chain inet filter $ch 2>/dev/null | grep 'FanoutTemp80' | sed -n 's/.*handle \([0-9]*\).*/\1/p')
+                    for h in $handles; do
+                        nft delete rule inet filter $ch handle "$h" >/dev/null 2>&1 || true
+                    done
                 done
                 log "已撤回 nftables 临时放行 80/tcp"
                 ;;

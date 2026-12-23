@@ -1149,6 +1149,98 @@ assert(el('#cfbox').innerHTML.includes('Token abcd'), 'CF 凭证提示（脱敏�
   assert(!el('#certmgr').classList.contains('open'), '关闭证书弹窗');
 }
 
+// ---- v1.7.90：证书内置自动续期状态栏 + 续期日志（只放在弹窗里，卡片保持瘦身） ----
+{
+  const webGoCert2 = fs.readFileSync('web.go', 'utf8');
+  const mgrStart2 = webGoCert2.indexOf('<div class="modal" id="certmgr">');
+  const mgrEnd2 = webGoCert2.indexOf('<div class="modal" id="certnew">');
+  const mgrHTML2 = webGoCert2.slice(mgrStart2, mgrEnd2);
+  assert(mgrHTML2.includes('<div class="hintline certautobar" id="certAutoBar"></div>') &&
+    mgrHTML2.indexOf('id="certAutoBar"') < mgrHTML2.indexOf('<div id="certs"></div>'),
+    '#certmgr 弹窗内、证书卡片上方有紧凑的内置自动续期状态栏 #certAutoBar（不改卡片）');
+  const rnStart2 = webGoCert2.indexOf('<div class="modal" id="certrenew">');
+  const rnEnd2 = webGoCert2.indexOf('<div class="modal" id="nodecert">', rnStart2);
+  const rnHTML2 = webGoCert2.slice(rnStart2, rnEnd2);
+  assert(rnHTML2.includes('id="rnAuto"') && rnHTML2.includes('id="rnAutoToggle"') &&
+    rnHTML2.includes('id="rnLogBtn"') && rnHTML2.includes('id="rnLog"'),
+    '#certrenew 续期弹窗内有自动续期状态行、单证书开关与「续期日志」按钮/日志容器');
+  const certCss2 = fs.readFileSync('web/admin.css', 'utf8');
+  assert(certCss2.includes('#certmgr .certautobar{display:flex') && certCss2.includes('#certrenew .certlog{'),
+    '自动续期状态栏与续期日志有紧凑样式');
+
+  const prevFetch2 = ctx.fetch;
+  const savedCertsResp2 = responses['api/certs'];
+  const savedCfCredsResp2 = responses['api/cf/creds'];
+  const v190Certs = [
+    { domain: 'node.example.com', cert_path: '/k', key_path: '/k', not_after: '2027-01-01 00:00', days: 400, self_signed: false, issuer: 'R3', used_by: [], renewable: true, auto_renew: 'on', auto_renew_engine: 'builtin', last_auto_at: '2026-12-23T18:00:05+08:00', last_auto_ok: true, renew_kind: 'acme_dns_cf', renew_needs_cred: true },
+    { domain: 'self.example.com', cert_path: '/k2', key_path: '/k2', not_after: '2036-01-01 00:00', days: 3000, self_signed: true, issuer: 'self.example.com', used_by: [], renewable: true, auto_renew: 'na', auto_renew_engine: 'na', renew_kind: 'self', renew_needs_cred: false },
+  ];
+  const v190Auto = { enabled: true, disabled_domains: [], domain_days: 30, ip_hours: 72 };
+  responses['api/certs'] = { certs: v190Certs, auto_renew: v190Auto };
+  responses['api/cf/creds'] = { creds: [], defaults: {} };
+  ctx.infraState.certs = v190Certs;
+  ctx.infraState.autoRenew = v190Auto;
+  ctx.renderCerts();
+  assert(el('#certAutoBar').innerHTML.includes('内置自动续期：开启（常规 &lt;30 天 / IP &lt;72 小时）') &&
+    el('#certAutoBar').innerHTML.includes('id="certAutoGlobalBtn"'),
+    '证书管理弹窗状态栏显示内置自动续期阈值与全局开关按钮');
+  const slimCards = el('#certs').innerHTML;
+  assert(slimCards.includes('自动续期：内置') && !slimCards.includes('certAutoGlobalBtn') && !slimCards.includes('data-cact="log"'),
+    '证书卡片保持瘦身：内置自动续期只用单个标签如实显示，不塞日志/开关按钮');
+  assert(slimCards.includes('自动续期：不适用'), '自签证书卡片仍显示不适用');
+  ctx.infraState.autoRenew = { enabled: false, disabled_domains: [], domain_days: 30, ip_hours: 72 };
+  ctx.renderCerts();
+  assert(el('#certAutoBar').innerHTML.includes('内置自动续期：已关闭'), '全局关闭时状态栏如实显示已关闭');
+  ctx.infraState.autoRenew = v190Auto;
+  ctx.renderCerts();
+
+  const posted2 = [];
+  responses['api/certs/renew-log?domain=node.example.com'] = {
+    domain: 'node.example.com', enabled: true,
+    entries: [
+      { at: '2026-12-23T18:00:05+08:00', source: 'auto', result: 'ok', cred_name: '主站', summary: '续期成功，有效期至 2027-02-21 18:00', output: 'renew ok\nline2' },
+      { at: '2026-12-22T09:10:00+08:00', source: 'manual', result: 'error', cred_name: '主站', summary: 'acme.sh 续期失败: rate limit', output: 'rate limit' },
+    ],
+  };
+  ctx.fetch = async (url, opts) => {
+    if (url === 'api/certs/auto-renew' && opts && opts.method === 'POST') {
+      const body = JSON.parse(opts.body); posted2.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, enabled: body.enabled, domain: body.domain }) };
+    }
+    return prevFetch2(url, opts);
+  };
+  await ctx.openRenewModal('node.example.com');
+  assert(el('#rnAuto').textContent.includes('内置自动续期：已开启') &&
+    el('#rnAuto').textContent.includes('上次自动：2026-12-23 18:00:05 成功'),
+    '续期弹窗显示内置自动续期状态与上次自动结果');
+  assert(el('#rnAutoToggle').hidden === false && el('#rnAutoToggle').textContent === '关闭此证书自动续期',
+    '续期弹窗有单证书自动续期开关');
+  assert(el('#rnLog').hidden === true, '续期日志默认收起');
+  await ctx.toggleCertRenewLog();
+  assert(el('#rnLog').hidden === false && el('#rnLog').innerHTML.includes('自动 成功') &&
+    el('#rnLog').innerHTML.includes('手动 失败'), '点「续期日志」显示自动/手动、成功/失败记录（新的在前）');
+  assert(el('#rnLog').innerHTML.includes('凭证：主站') && el('#rnLog').innerHTML.includes('<details') &&
+    el('#rnLog').innerHTML.includes('renew ok'), '续期日志显示凭证名字与可展开输出日志');
+  const logHTMLPos = el('#rnLog').innerHTML.indexOf('自动 成功');
+  assert(logHTMLPos < el('#rnLog').innerHTML.indexOf('手动 失败'), '续期日志新的在前');
+  await ctx.toggleCertRenewLog();
+  assert(el('#rnLog').hidden === true, '再点一次收起续期日志');
+  await ctx.toggleCertAutoDomain();
+  assert(posted2.some(b => b.domain === 'node.example.com' && b.enabled === false),
+    '单证书开关提交 /api/certs/auto-renew（关闭该证书自动续期）');
+  assert(el('#rnAutoToggle').textContent === '开启此证书自动续期', '切换后按钮文案变成开启此证书自动续期');
+  await ctx.openRenewModal('self.example.com');
+  assert(el('#rnAuto').textContent.includes('自签证书不参与') && el('#rnAutoToggle').hidden === true,
+    '自签证书续期弹窗说明不参与自动续期且隐藏开关');
+  await ctx.toggleCertAutoGlobal(el('#certAutoGlobalBtn'));
+  assert(posted2.some(b => b.enabled === false && !('domain' in b)), '全局开关提交 /api/certs/auto-renew 不带 domain');
+  ctx.fetch = prevFetch2;
+  responses['api/certs'] = savedCertsResp2;
+  responses['api/cf/creds'] = savedCfCredsResp2;
+  ctx.infraState.autoRenew = { enabled: true };
+  ctx.renderCerts();
+}
+
 // ---- 系统 ----
 ctx.sysState = {
   overview: { version: 'v1.3.0', singbox_version: '1.14.4', public_ip: '203.0.113.9', hostname: 'vps', node_count: 2, user_count: 1, conf_count: 5, firewall: 'drop' },

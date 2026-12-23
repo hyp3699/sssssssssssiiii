@@ -213,6 +213,7 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{
 			"certs":         listCerts(),
 			"cf_configured": hasNamedCred(),
+			"auto_renew":    certAutoRenewInfoForAPI(),
 		}
 		if first := firstNamedCredPublic(); first != nil {
 			out["cf_hint"] = first.Hint

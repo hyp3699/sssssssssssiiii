@@ -216,6 +216,7 @@ func main() {
 		// 手动停掉的没有 .want 标记，不会被复活。
 		quickSyncWatchdog()
 		startUserLimitLoop()
+		startCertAutoRenewLoop()
 
 		mgr.WatchHealth()
 	}()

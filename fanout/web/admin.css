@@ -824,3 +824,17 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #warpsubbox #warpSubURL{font-size:13px;min-height:58px}
   .modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)#warpsubbox .sheet .foot>button{min-height:44px;font-size:13.5px}
 }
+
+/* v1.7.90：证书内置自动续期状态栏（#certmgr 弹窗内）与续期日志（#certrenew 弹窗内）；证书卡片保持瘦身不加东西 */
+#certmgr .certautobar{display:flex;align-items:center;gap:8px;margin-top:0;line-height:1.5}
+#certmgr .certautobar>span{flex:1;min-width:0}
+#certmgr .certautobar>button{flex:none;font-size:11px;padding:4px 9px;min-height:28px;white-space:nowrap}
+#rnAuto{margin-top:8px;line-height:1.55;overflow-wrap:anywhere}
+#certrenew .certlog{margin-top:8px;max-height:220px;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:6px}
+.certlogrow{border:1px solid var(--line);border-radius:6px;padding:7px 9px;background:#0e1116;min-width:0}
+.certloghead{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--dim)}
+.certlogtime{font-variant-numeric:tabular-nums}
+.certlogsum{font-size:11.5px;margin-top:4px;overflow-wrap:anywhere;line-height:1.5}
+.certlogout{margin-top:4px}
+.certlogout>summary{cursor:pointer;font-size:11px;color:var(--dim)}
+.certlogout>pre{margin:5px 0 0;padding:7px 8px;border-radius:5px;background:#0a0d11;border:1px solid var(--line);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;max-height:180px;overflow-y:auto}

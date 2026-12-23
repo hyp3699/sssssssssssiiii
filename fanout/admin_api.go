@@ -175,6 +175,8 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/certs/issue", handleCertIssue)
 	mux.HandleFunc("/api/certs/delete", handleCertDelete)
 	mux.HandleFunc("/api/certs/renew", handleCertRenew)
+	mux.HandleFunc("/api/certs/renew-log", handleCertRenewLog)
+	mux.HandleFunc("/api/certs/auto-renew", handleCertAutoRenew)
 	mux.HandleFunc("/api/cf", handleCFStatus)
 	mux.HandleFunc("/api/cf/cred", handleCFCred)
 	mux.HandleFunc("/api/cf/creds", handleCFCreds)

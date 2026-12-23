@@ -398,7 +398,7 @@ function srvDropCaches(){
   warpState = [];
   subsState = {subs: [], nodes: []};
   const cfCreds = (infraState && infraState.cfCreds) || {};
-  infraState = {status: {}, sub_domain: '', sub_port: '', sites: [], certs: [], zones: [], cf: {}, cfCreds: cfCreds};
+  infraState = {status: {}, sub_domain: '', sub_port: '', sites: [], certs: [], zones: [], cf: {}, cfCreds: cfCreds, autoRenew: {enabled: true}};
   sysState = null;
   xState = {users: [], servers: []};
   srvData = {nodes: SRV_STALE, subs: SRV_STALE, infra: SRV_STALE, system: SRV_STALE, selfsteal: SRV_STALE, warp: SRV_STALE};
@@ -3249,7 +3249,7 @@ async function submitSubAdd(only){
 
 // ================= Nginx 与证书 =================
 
-var infraState = {status: {}, sub_domain: '', sub_port: '', sites: [], certs: [], zones: [], cf: {}};
+var infraState = {status: {}, sub_domain: '', sub_port: '', sites: [], certs: [], zones: [], cf: {}, autoRenew: {enabled: true}};
 
 async function loadInfra(){
   const gen = srvGen;
@@ -3282,6 +3282,7 @@ async function loadInfra(){
   infraState.sites = sites.sites || [];
   infraState.certs = certs.certs || [];
   infraState.zones = certs.zones || cf.zones || [];
+  if(certs.auto_renew) infraState.autoRenew = certs.auto_renew;
   infraState.cf = cf;
   infraState.cfCreds = creds || {};
   renderNginx();
@@ -3320,15 +3321,130 @@ function renderNginx(){
 }
 
 function autoRenewTag(c){
+  // v1.7.90：有内置引擎时按 auto_renew_engine 如实显示（内置 / 内置+定时 / crontab）；
+  // 没有该字段（旧数据 / 测试桩）时回退旧逻辑。标签仍只有一个，不撑宽卡片。
+  if(c && c.auto_renew_engine === 'builtin') return tag('ok', '自动续期：内置');
+  if(c && c.auto_renew_engine === 'builtin+crontab') return tag('ok', '自动续期：内置+定时');
+  if(c && c.auto_renew_engine === 'crontab') return tag('ok', '自动续期：crontab');
   if(c.auto_renew === 'on') return tag('ok', '自动续期：已开启');
   if(c.auto_renew === 'off') return tag('warn', '自动续期：未开启');
   if(c.auto_renew === 'na') return tag('', '自动续期：不适用');
   return '';
 }
 
+// ---- v1.7.90：证书内置自动续期状态与续期日志（只放在弹窗里，不动卡片） ----
+function fmtCertTime(s){
+  return String(s || '').replace('T', ' ').replace(/([+-]\d\d:\d\d|Z)$/, '').slice(0, 19);
+}
+function certAutoGlobalEnabled(){
+  const a = infraState && infraState.autoRenew;
+  return !a || a.enabled !== false;
+}
+function certAutoBarHTML(){
+  const on = certAutoGlobalEnabled();
+  const a = (infraState && infraState.autoRenew) || {};
+  const dd = a.domain_days || 30, ih = a.ip_hours || 72;
+  const txt = on
+    ? '内置自动续期：开启（常规 <' + dd + ' 天 / IP <' + ih + ' 小时）'
+    : '内置自动续期：已关闭（仍可手动续期 / crontab）';
+  return '<span>' + esc(txt) + '</span>'
+    + '<button type="button" id="certAutoGlobalBtn">' + (on ? '关闭' : '开启') + '</button>';
+}
+function renderCertAutoBar(){
+  const bar = $('#certAutoBar');
+  if(!bar) return;
+  bar.innerHTML = certAutoBarHTML();
+  const b = $('#certAutoGlobalBtn');
+  if(b) b.onclick = () => toggleCertAutoGlobal(b);
+}
+async function toggleCertAutoGlobal(btn){
+  const next = !certAutoGlobalEnabled();
+  const d = await withBusy(btn, () => postJSON('/api/certs/auto-renew', {enabled: next}));
+  if(d.error) return toast(d.error, true);
+  if(!infraState.autoRenew) infraState.autoRenew = {};
+  infraState.autoRenew.enabled = next;
+  toast(next ? '已开启内置自动续期' : '已关闭内置自动续期');
+  renderCertAutoBar();
+  loadInfra();
+}
+function certAutoInfoHTML(cert){
+  const a = (infraState && infraState.autoRenew) || {};
+  const dd = a.domain_days || 30, ih = a.ip_hours || 72;
+  const kind = (cert && cert.renew_kind) || '';
+  if(kind === 'self') return '自动续期：自签证书不参与（手动续期会重新生成密钥对，指纹会变）';
+  if(kind === 'unknown') return '自动续期：无法判断签发方式，不参与';
+  const off = !!(cert && cert.auto_renew_disabled);
+  const gOn = certAutoGlobalEnabled();
+  let s = '内置自动续期：' + (off ? '此证书已关闭' : (gOn ? '已开启' : '全局已关闭'))
+    + '（常规 <' + dd + ' 天 / IP <' + ih + ' 小时）';
+  const parts = [];
+  if(cert && cert.last_auto_at){
+    let r = '上次自动：' + fmtCertTime(cert.last_auto_at);
+    if(cert.last_auto_ok === true) r += ' 成功';
+    else if(cert.last_auto_ok === false) r += ' 失败';
+    parts.push(r);
+  }
+  if(cert && cert.next_retry_at) parts.push('下次重试：' + fmtCertTime(cert.next_retry_at));
+  if(cert && cert.last_auto_err) parts.push('错误：' + cert.last_auto_err);
+  if(cert && cert.last_auto_skip_note) parts.push(cert.last_auto_skip_note);
+  if(parts.length) s += ' · ' + parts.join(' · ');
+  return s;
+}
+function renderRenewAuto(cert){
+  const elA = $('#rnAuto');
+  if(elA) elA.textContent = certAutoInfoHTML(cert);
+  const btn = $('#rnAutoToggle');
+  if(btn){
+    const kind = (cert && cert.renew_kind) || '';
+    const hide = !cert || !cert.domain || kind === 'self' || kind === 'unknown';
+    btn.hidden = hide;
+    if(!hide) btn.textContent = cert.auto_renew_disabled ? '开启此证书自动续期' : '关闭此证书自动续期';
+  }
+}
+async function toggleCertAutoDomain(){
+  const domain = rnDomain;
+  const cert = (infraState.certs || []).find(c => c.domain === domain) || {};
+  const next = !!cert.auto_renew_disabled;
+  const d = await withBusy($('#rnAutoToggle'), () => postJSON('/api/certs/auto-renew', {domain, enabled: next}));
+  if(d.error) return toast(d.error, true);
+  cert.auto_renew_disabled = !next;
+  toast(next ? '已开启该证书自动续期' : '已关闭该证书自动续期');
+  renderRenewAuto(cert);
+  loadInfra();
+}
+function certRenewLogHTML(entries){
+  if(!entries.length) return '<div class="hintline">还没有续期记录。</div>';
+  return entries.map(e => {
+    const ok = e.result === 'ok';
+    const src = e.source === 'auto' ? '自动' : '手动';
+    const head = '<div class="certloghead">'
+      + '<span class="certlogtime">' + esc(fmtCertTime(e.at)) + '</span>'
+      + tag(ok ? 'ok' : 'bad', src + (ok ? ' 成功' : ' 失败'))
+      + (e.cred_name ? '<span class="dim">凭证：' + esc(e.cred_name) + '</span>' : '')
+      + '</div>';
+    const sm = e.summary ? '<div class="certlogsum">' + esc(e.summary) + '</div>' : '';
+    const out = e.output
+      ? '<details class="certlogout"><summary>输出日志</summary><pre>' + esc(e.output) + '</pre></details>'
+      : '';
+    return '<div class="certlogrow">' + head + sm + out + '</div>';
+  }).join('');
+}
+async function toggleCertRenewLog(){
+  const box = $('#rnLog');
+  if(!box) return;
+  if(!box.hidden){ box.hidden = true; return; }
+  box.hidden = false;
+  box.innerHTML = '<div class="hintline">读取续期日志中…</div>';
+  const d = await api('/api/certs/renew-log?domain=' + encodeURIComponent(rnDomain))
+    .catch(e => ({error: String((e && e.message) || e)}));
+  if(d && d.error){ box.innerHTML = '<div class="hintline bad">' + esc(d.error) + '</div>'; return; }
+  box.innerHTML = certRenewLogHTML((d && d.entries) || []);
+}
+
 function renderCerts(){
   const list = infraState.certs || [];
   $('#certcount').textContent = list.length + ' 张';
+  renderCertAutoBar();
   $('#certs').innerHTML = list.map(c => {
     const days = c.days;
     const cls = days < 0 ? 'bad' : days < 14 ? 'warn' : 'ok';
@@ -3478,6 +3594,9 @@ async function openRenewModal(domain){
   const cert = (infraState.certs || []).find(c => c.domain === domain) || {};
   rnNeedsCred = certRenewNeedsCred(cert);
   rnNeeds80 = !!cert.renew_needs_80;
+  renderRenewAuto(cert);
+  const logBox = $('#rnLog');
+  if(logBox){ logBox.hidden = true; logBox.innerHTML = ''; }
   const box = $('#rnCredBox');
   if(!rnNeedsCred){
     let msg = '给证书 ' + domain + ' 续期，无需 Cloudflare 凭证。';
@@ -5584,6 +5703,8 @@ function initAdmin(){
   $('#rnKind').onchange = syncRnKind;
   $('#rnCancel').onclick = () => closeModal('certrenew');
   $('#rnGo').onclick = submitRenew;
+  $('#rnAutoToggle').onclick = toggleCertAutoDomain;
+  $('#rnLogBtn').onclick = toggleCertRenewLog;
   // 续期弹窗里已有凭证时也能再加一个：点“添加凭证”展开内嵌表单，点“保存凭证”保存
   $('#rnAddBtn').onclick = () => { $('#rnAdd').hidden = false; };
   $('#rnAddSave').onclick = e => withBusy((e && e.currentTarget), submitRenewAdd);

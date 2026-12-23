@@ -680,6 +680,7 @@ func agentStandalone(workDir string, o agentRunOpts) (http.Handler, func(), erro
 		}
 		quickSyncWatchdog()
 		startUserLimitLoop()
+		startCertAutoRenewLoop()
 		mgr.WatchHealth()
 	}()
 	var once sync.Once

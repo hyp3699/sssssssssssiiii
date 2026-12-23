@@ -56,6 +56,7 @@ type fakePort80Env struct {
 	nftInput  string
 	nftChain  string
 	nftChainA string
+	nftInputA string
 	iptCheck  string
 	iptRules  string
 	ip6Check  string
@@ -92,6 +93,7 @@ func setupFakePort80Env(t *testing.T) *fakePort80Env {
 		nftInput:  filepath.Join(base, "nft.input"),
 		nftChain:  filepath.Join(base, "nft.chain"),
 		nftChainA: filepath.Join(base, "nft.chain.a"),
+		nftInputA: filepath.Join(base, "nft.input.a"),
 		iptCheck:  filepath.Join(base, "ipt.check"),
 		iptRules:  filepath.Join(base, "ipt.rules"),
 		ip6Check:  filepath.Join(base, "ip6.check"),
@@ -116,6 +118,7 @@ func setupFakePort80Env(t *testing.T) *fakePort80Env {
 	writeFile(e.nftInput, "")
 	writeFile(e.nftChain, "")
 	writeFile(e.nftChainA, "")
+	writeFile(e.nftInputA, "")
 	writeFile(e.iptCheck, "1")
 	writeFile(e.iptRules, "")
 	writeFile(e.ip6Check, "1")
@@ -133,6 +136,7 @@ func setupFakePort80Env(t *testing.T) *fakePort80Env {
 		"FAKE_NFT_INPUT":   e.nftInput,
 		"FAKE_NFT_CHAIN":   e.nftChain,
 		"FAKE_NFT_CHAIN_A": e.nftChainA,
+		"FAKE_NFT_INPUT_A": e.nftInputA,
 		"FAKE_IPT_CHECK":   e.iptCheck,
 		"FAKE_IPT_RULES":   e.iptRules,
 		"FAKE_IP6_CHECK":   e.ip6Check,
@@ -221,11 +225,14 @@ if [ "$1" = "list" ] && [ "$2" = "chain" ] && [ "$3" = "inet" ] && [ "$4" = "fil
     script_input) [ -s "$FAKE_NFT_CHAIN" ] && { cat "$FAKE_NFT_CHAIN"; exit 0; }; exit 1 ;;
   esac
 fi
-if [ "$1" = "-a" ] && [ "$2" = "list" ] && [ "$6" = "script_input" ]; then
-  cat "$FAKE_NFT_CHAIN_A" 2>/dev/null || true
-  exit 0
+if [ "$1" = "-a" ] && [ "$2" = "list" ] && [ "$4" = "inet" ] && [ "$5" = "filter" ]; then
+  case "$6" in
+    script_input) cat "$FAKE_NFT_CHAIN_A" 2>/dev/null || true; exit 0 ;;
+    input) cat "$FAKE_NFT_INPUT_A" 2>/dev/null || true; exit 0 ;;
+  esac
 fi
-if [ "$1" = "add" ] || [ "$1" = "delete" ]; then exit 0; fi
+if { [ "$1" = "add" ] || [ "$1" = "insert" ]; } && echo "$*" | grep -q "script_input" && [ "${FAKE_NFT_NO_SCRIPT_INPUT:-0}" = "1" ]; then exit 1; fi
+if [ "$1" = "add" ] || [ "$1" = "insert" ] || [ "$1" = "delete" ]; then exit 0; fi
 exit 0
 `)
 	writeFakeCmd(t, e.binDir, "iptables", `echo "iptables $*" >> "$FAKE_CALL_LOG"

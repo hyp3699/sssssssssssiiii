@@ -34,6 +34,8 @@ type panelLayout struct {
 	CertDirs  []string // 证书目录，按脚本顺序
 	CertTrash string   // 删证书时移到这里的回收目录
 
+	CertAutoRenewFile string // 证书内置自动续期状态与续期日志（/etc/sing-box/cert-autorenew.json，0600）
+
 	NginxConfDir         string // /etc/nginx/conf.d
 	NginxUserDir         string // /etc/nginx/conf.d/singbox_users
 	NginxSubConf         string // /etc/nginx/conf.d/singbox_sub.conf
@@ -85,6 +87,7 @@ func panelPaths() panelLayout {
 		SpeedStore:           filepath.Join(base, "user_manager", "speed_limits.json"),
 		CertDirs:             []string{"/root/cert", "/etc/nginx/cert"},
 		CertTrash:            "/root/cert/.fanout-trash",
+		CertAutoRenewFile:    filepath.Join(base, "cert-autorenew.json"),
 		NginxConfDir:         "/etc/nginx/conf.d",
 		NginxUserDir:         "/etc/nginx/conf.d/singbox_users",
 		NginxSubConf:         "/etc/nginx/conf.d/singbox_sub.conf",

@@ -1762,6 +1762,7 @@ const indexTemplate = `<!DOCTYPE html>
       </button>
     </div>
     <div class="body">
+      <div class="hintline certautobar" id="certAutoBar"></div>
       <div id="certs"></div>
     </div>
     <div class="foot">
@@ -1875,6 +1876,7 @@ const indexTemplate = `<!DOCTYPE html>
     </div>
     <div class="body">
       <div class="sub" id="rnDomain"></div>
+      <div class="hintline" id="rnAuto"></div>
       <div id="rnCredBox">
       <div class="sub" id="rnCurrent" style="margin-top:10px">未选择默认凭证</div>
       <div id="rnList" style="margin-top:10px"></div>
@@ -1900,6 +1902,11 @@ const indexTemplate = `<!DOCTYPE html>
         <div class="acts" style="margin-top:10px"><button type="button" class="primary" id="rnAddSave">保存凭证</button></div>
       </div>
       </div>
+      <div class="rowbtn" id="rnAutoRow" style="margin-top:10px">
+        <button type="button" id="rnAutoToggle" hidden>关闭此证书自动续期</button>
+        <button type="button" id="rnLogBtn">续期日志</button>
+      </div>
+      <div id="rnLog" class="certlog" hidden></div>
     </div>
     <div class="foot">
       <span class="spacer"></span>

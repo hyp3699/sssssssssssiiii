@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,7 +44,16 @@ type certItem struct {
 	HasKey    bool     `json:"has_key"`
 	Renewable bool     `json:"renewable"`  // 能不能一键续期
 	RenewTip  string   `json:"renew_tip"`  // 不能续期时的原因
-	AutoRenew string   `json:"auto_renew"` // 自动续期状态："on" | "off" | "na"
+	AutoRenew string   `json:"auto_renew"` // 自动续期状态："on" | "off" | "na"（按系统 crontab 的 acme.sh --cron）
+
+	// 内置自动续期（v1.7.90）：引擎说明、单证书开关、最近一次自动续期结果与退避。
+	AutoRenewDisabled bool   `json:"auto_renew_disabled,omitempty"` // 已单独关闭该证书的自动续期
+	AutoRenewEngine   string `json:"auto_renew_engine,omitempty"`   // builtin / builtin+crontab / crontab / off / na
+	LastAutoAt        string `json:"last_auto_at,omitempty"`
+	LastAutoOK        *bool  `json:"last_auto_ok,omitempty"`
+	LastAutoErr       string `json:"last_auto_err,omitempty"`
+	NextRetryAt       string `json:"next_retry_at,omitempty"`
+	LastAutoSkipNote  string `json:"last_auto_skip_note,omitempty"`
 
 	// 手动续期方式（v1.7.62）：前端据此决定要不要选 Cloudflare 凭证、要不要提示临时占用 80 端口。
 	RenewKind      string `json:"renew_kind,omitempty"` // self / origin_ca / acme_standalone / acme_dns_cf / acme_webroot / acme_dns_other / acme_generic
@@ -139,6 +149,7 @@ func generateSelfSignedPEM() ([]byte, []byte, error) {
 func listCerts() []certItem {
 	lp := panelPaths()
 	cronInstalled := acmeCronInstalled()
+	autoSnap := certAutoRenewSnapshot()
 	seen := map[string]bool{}
 	var out []certItem
 	for _, base := range lp.CertDirs {
@@ -191,6 +202,16 @@ func listCerts() []certItem {
 				item.Renewable = true
 			}
 			item.AutoRenew = certAutoRenew(kind, cronInstalled)
+			domainDisabled := autoSnap.Disabled[domain]
+			item.AutoRenewDisabled = domainDisabled
+			item.AutoRenewEngine = certAutoRenewEngine(kind, cronInstalled, autoSnap.Enabled, domainDisabled)
+			if st, ok := autoSnap.Status[domain]; ok {
+				item.LastAutoAt = st.LastAutoAt
+				item.LastAutoOK = st.LastAutoOK
+				item.LastAutoErr = st.LastAutoErr
+				item.NextRetryAt = st.NextRetryAt
+				item.LastAutoSkipNote = st.LastSkipNote
+			}
 			item.UsedBy = certUsedBy(domain, certPath)
 			key := base + "/" + domain
 			if seen[key] {
@@ -724,7 +745,8 @@ func renewOriginCACert(item *certItem, creds *cfCreds) error {
 	return nil
 }
 
-const certReloadCmd = "systemctl reload nginx >/dev/null 2>&1 || rc-service nginx reload >/dev/null 2>&1; systemctl reload sing-box >/dev/null 2>&1 || rc-service sing-box reload >/dev/null 2>&1; true"
+// certReloadCmd：nginx 先 nginx -t 过了才 reload（配置坏了别盲目重载），sing-box 照旧 reload。
+const certReloadCmd = "nginx -t >/dev/null 2>&1 && (systemctl reload nginx >/dev/null 2>&1 || rc-service nginx reload >/dev/null 2>&1); systemctl reload sing-box >/dev/null 2>&1 || rc-service sing-box reload >/dev/null 2>&1; true"
 
 // buildAcmeInstallArgs 构造 --installcert 参数。对 80 端口 standalone 证书，
 // --installcert 的 --pre-hook/--post-hook 会被 acme.sh 写进域名配置（base64 保存），
@@ -896,6 +918,59 @@ func renewCert(domain, credID string) (*certItem, string, string, error) {
 // renewCertWith 同 renewCert；once 非空时用它（主面板操作子机时按请求带来的
 // 凭证），不记默认、用完删掉 acme.sh 的保存，子机上不留凭证。
 func renewCertWith(domain, credID string, once *cfCreds) (*certItem, string, string, error) {
+	return renewCertWithSource(domain, credID, once, certRenewSourceManual)
+}
+
+// 同一张证书同时只能有一个续期在跑（手动 / 自动互斥），免得两次 acme.sh /
+// 两次 80 端口释放互相踩。
+var (
+	certRenewMu     sync.Mutex
+	certRenewActive = map[string]bool{}
+)
+
+func acquireCertRenew(domain string) (func(), bool) {
+	certRenewMu.Lock()
+	defer certRenewMu.Unlock()
+	if certRenewActive[domain] {
+		return nil, false
+	}
+	certRenewActive[domain] = true
+	return func() {
+		certRenewMu.Lock()
+		delete(certRenewActive, domain)
+		certRenewMu.Unlock()
+	}, true
+}
+
+// certRenewBusy 该域名是不是正有续期在跑（巡检先看一眼，避免白跑一趟）。
+func certRenewBusy(domain string) bool {
+	certRenewMu.Lock()
+	defer certRenewMu.Unlock()
+	return certRenewActive[domain]
+}
+
+// renewCertWithSource 是续期的统一入口：拿域名级互斥锁，调 renewCertCore，
+// 并把这次尝试（成功/失败）记进证书续期日志（source: manual / auto）。
+func renewCertWithSource(domain, credID string, once *cfCreds, source string) (*certItem, string, string, error) {
+	domain = strings.TrimSpace(domain)
+	release, ok := acquireCertRenew(domain)
+	if !ok {
+		return nil, "", "", fmt.Errorf("证书 %s 正在续期，请等上一次结束", domain)
+	}
+	defer release()
+	item, logText, credName, err := renewCertCore(domain, credID, once)
+	// 域名根本不存在时不记日志（避免请求里的垃圾域名把落盘文件撑大）。
+	if !(err != nil && item == nil && logText == "" && strings.HasPrefix(err.Error(), "没有找到 ")) {
+		summary := "续期成功"
+		if err == nil && item != nil && item.NotAfter != "" {
+			summary = "续期成功，有效期至 " + item.NotAfter
+		}
+		recordCertRenewAttempt(domain, source, credName, summary, err, logText, once)
+	}
+	return item, logText, credName, err
+}
+
+func renewCertCore(domain, credID string, once *cfCreds) (*certItem, string, string, error) {
 	item := certByDomain(domain)
 	if item == nil {
 		return nil, "", "", fmt.Errorf("没有找到 %s 的证书", domain)
@@ -953,7 +1028,7 @@ func renewCertWith(domain, credID string, once *cfCreds) (*certItem, string, str
 		return nil
 	}
 	if err := run(); err != nil {
-		return nil, log.String(), "", err
+		return nil, log.String(), credName, err
 	}
 	// 续期成功：把本次用的命名凭证记为该域名的默认。
 	if namedID != "" {
@@ -996,10 +1071,14 @@ func deleteCertWith(domain string, deleteDNS bool, cr *cfCreds) (string, error) 
 	lp := panelPaths()
 	var moved []string
 	found := false
+	keyECC := false
 	for _, base := range lp.CertDirs {
 		dir := filepath.Join(base, domain)
 		if !pathExists(filepath.Join(dir, "fullchain.pem")) {
 			continue
+		}
+		if info := readCertInfo(filepath.Join(dir, "fullchain.pem")); info != nil {
+			keyECC = info.keyEC
 		}
 		if used := certUsedBy(domain, filepath.Join(dir, "fullchain.pem")); len(used) > 0 {
 			return "", fmt.Errorf("证书 %s 正被使用（%s），先删掉或改掉相关入站/站点再删", domain, strings.Join(used, "、"))
@@ -1014,9 +1093,27 @@ func deleteCertWith(domain string, deleteDNS bool, cr *cfCreds) (string, error) 
 	if !found {
 		return "", fmt.Errorf("没有找到 %s 的证书", domain)
 	}
-	// 取消 acme.sh 的续签任务
-	if pathExists(lp.AcmeSh) {
-		_, _ = adminExec(lp.AcmeSh, "--remove", "-d", domain)
+	// 取消 acme.sh 的续签任务。acme.sh 用 ec-256 签的证书配置目录是 <域名>_ecc，
+	// --remove 必须带 --ecc，否则只删了 <域名>/（RSA 目录），_ecc 配置还留着，
+	// 以后 --cron 还会继续去续一张已经删掉的证书。
+	acme, acmeHome := locateAcmeSh()
+	if acme == "" && pathExists(lp.AcmeSh) {
+		acme, acmeHome = lp.AcmeSh, acmeHomeFromPath(lp.AcmeSh)
+	}
+	if acme != "" {
+		ecc := keyECC
+		if _, dirECC, ok := acmeCertDir(acmeHome, domain); ok {
+			ecc = dirECC
+		}
+		first := []string{"--remove", "-d", domain}
+		second := []string{"--remove", "-d", domain, "--ecc"}
+		if ecc {
+			first, second = second, first
+		}
+		if _, err := adminExec(acme, first...); err != nil {
+			// 兜底：ECC 判定可能不对（配置目录缺失 / 证书类型拿不准），再试另一种。
+			_, _ = adminExec(acme, second...)
+		}
 	}
 	dnsNote := ""
 	if deleteDNS {
@@ -1373,6 +1470,10 @@ func issueSelfSignedCert(spec certIssueSpec) (*certItem, string, error) {
 }
 
 func issueIPCert(spec certIssueSpec) (*certItem, string, error) {
+	// 与别的 acme.sh 流程互斥（续期 / 申请都会拿 acmeScrubMu）：IP 证书要临时释放 80 端口，
+	// 并发跑两个 acme.sh 会互相踩 80 端口和 acme.sh 的保存状态。
+	acmeScrubMu.Lock()
+	defer acmeScrubMu.Unlock()
 	lp := panelPaths()
 	ip, err := certDomainFor(spec)
 	if err != nil {
