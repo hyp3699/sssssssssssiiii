@@ -179,7 +179,7 @@ func listCerts() []certItem {
 				HasKey:   pathExists(keyPath),
 			}
 			if info := readCertInfo(certPath); info != nil {
-				item.NotAfter = info.notAfter.Format("2006-01-02 15:04")
+				item.NotAfter = info.notAfter.Local().Format("2006-01-02 15:04")
 				item.Days = int(time.Until(info.notAfter).Hours() / 24)
 				item.SelfSign = info.selfSigned
 				item.DNSNames = info.dnsNames
@@ -1065,7 +1065,9 @@ func deleteCert(domain string, deleteDNS bool) (string, error) {
 
 // deleteCertWith 同 deleteCert；cr 非空时删 DNS 用它（主面板带来的凭证）。
 func deleteCertWith(domain string, deleteDNS bool, cr *cfCreds) (string, error) {
-	if !validDomain(strings.TrimPrefix(domain, "*.")) {
+	// IP 证书（含 IPv6，目录名带冒号）也要能删：validDomain 不认 IPv6。
+	isIP := net.ParseIP(strings.TrimSpace(domain)) != nil
+	if !isIP && !validDomain(strings.TrimPrefix(domain, "*.")) {
 		return "", fmt.Errorf("域名格式无效")
 	}
 	lp := panelPaths()
@@ -1116,7 +1118,7 @@ func deleteCertWith(domain string, deleteDNS bool, cr *cfCreds) (string, error) 
 		}
 	}
 	dnsNote := ""
-	if deleteDNS {
+	if deleteDNS && !isIP {
 		if cr == nil {
 			cr = firstNamedCred()
 		}

@@ -215,42 +215,42 @@ func (w *warpIdentity) throneMasqueLink() string {
 }
 
 // masqueJSON 是 sing-box masque-client endpoint 片段（warp 模式），
-// 字段照 sing-box 文档：version 3 = HTTP/3（auto 不写 disable，1.15
-// 内核 H3 失败自动落 H2；h3 写 disable 锁死），version 2 = HTTP/2，
-// address 静态内网地址，
-// warp.private_key 是 enroll 的 P-256 私钥（SEC1 DER base64），
-// warp.peer_public_key 是边缘证书公钥（SPKI DER base64）做 pinning。
+// 字段对齐 sing-box-ut（10ta/sing-box-ut docs/warp.md）的 warp 对象：
+//   - warp.private_key：enroll 的 P-256 私钥（SEC1 DER base64）
+//   - warp.public_key：边缘证书公钥（SPKI DER base64），服务端证书须带它
+//   - warp.address：静态内网地址，最多一 v4 一 v6；顶层 address 在 warp
+//     模式下会被拒，所以不写顶层
+//
+// warp 模式只认 HTTP/3：version 固定 3 并锁 disable_version_fallback
+// （写 2 会加载失败），面板里的 H2/auto 档位只影响 Throne/masque 链接。
+// tls 在 warp 模式下恒开，server_name 给伪装 SNI（ZeroTrust 与普通不同）。
 func (w *warpIdentity) masqueJSON() string {
 	host, portStr, err := net.SplitHostPort(w.Endpoint)
 	if err != nil {
 		host, portStr = w.Endpoint, "443"
 	}
 	port, _ := strconv.Atoi(portStr)
+	if port == 0 {
+		port = 443
+	}
 	addrs := []string{w.IPv4 + "/32"}
 	if w.IPv6 != "" {
 		addrs = append(addrs, w.IPv6+"/128")
 	}
-	version := 3
-	if w.masqueTransport() == "h2" {
-		version = 2
-	}
 	doc := map[string]any{
-		"type":        "masque-client",
-		"tag":         w.Name,
-		"server":      host,
-		"server_port": port,
-		"version":     version,
-		"address":     addrs,
-		"mtu":         1280,
+		"type":                     "masque-client",
+		"tag":                      w.Name,
+		"server":                   host,
+		"server_port":              port,
+		"version":                  3,
+		"disable_version_fallback": true,
+		"mtu":                      1280,
 		"warp": map[string]any{
-			"enabled":         true,
-			"private_key":     w.PrivateKey,
-			"peer_public_key": w.PeerPublicKey,
+			"private_key": w.PrivateKey,
+			"public_key":  w.PeerPublicKey,
+			"address":     addrs,
 		},
-		"tls": map[string]any{"server_name": w.masqueSNI()},
-	}
-	if w.masqueTransport() == "h3" {
-		doc["disable_version_fallback"] = true
+		"tls": map[string]any{"enabled": true, "server_name": w.masqueSNI()},
 	}
 	blob, _ := json.MarshalIndent(doc, "", "  ")
 	return string(blob)

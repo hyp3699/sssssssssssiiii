@@ -634,3 +634,37 @@ func TestRenewNotFound(t *testing.T) {
 		t.Error("没有这个证书应该报错")
 	}
 }
+
+// IPv6 IP 证书（目录名带冒号）也要能删；validDomain 不认 IPv6，曾被误拦成“域名格式无效”。
+func TestDeleteCertIPv6(t *testing.T) {
+	lp, _ := setupPanel(t)
+	ip := "2001:db8::10"
+	dir := filepath.Join(lp.CertDirs[0], ip)
+	_ = os.MkdirAll(dir, 0755)
+	certPEM, keyPEM := makeTestCert(t, "ipv6.example.com")
+	_ = os.WriteFile(filepath.Join(dir, "fullchain.pem"), certPEM, 0644)
+	_ = os.WriteFile(filepath.Join(dir, "privkey.pem"), keyPEM, 0600)
+	if _, err := deleteCert(ip, true); err != nil {
+		t.Fatalf("IPv6 IP 证书应能删除: %v", err)
+	}
+	if pathExists(dir) {
+		t.Error("IPv6 证书目录应该被移走")
+	}
+	if _, err := deleteCert("../etc", false); err == nil {
+		t.Error("非法域名仍应拒绝")
+	}
+}
+
+// listCerts 的 NotAfter 按本地时区格式化，certRemaining 按本地时区解析，两边要对得上，
+// 否则非 UTC 时区的机器上自动续期判断会差出时区偏移（东八区早 8 小时）。
+func TestCertNotAfterLocalRoundTrip(t *testing.T) {
+	old := time.Local
+	time.Local = time.FixedZone("CST", 8*3600)
+	t.Cleanup(func() { time.Local = old })
+	na := time.Now().Add(50 * time.Hour).UTC().Truncate(time.Minute)
+	item := certItem{NotAfter: na.Local().Format("2006-01-02 15:04")}
+	got := certRemaining(item, time.Now())
+	if d := got - 50*time.Hour; d < -2*time.Minute || d > 2*time.Minute {
+		t.Fatalf("剩余时间应约 50h，实际 %s", got)
+	}
+}

@@ -134,7 +134,7 @@ type nodeCertTypeOption struct {
 // certDaysLeft 读一张证书还剩多少天（读不出来返回 0）。
 func certDaysLeft(certPath string) (days int, notAfter string) {
 	if info := readCertInfo(certPath); info != nil {
-		return int(time.Until(info.notAfter).Hours() / 24), info.notAfter.Format("2006-01-02 15:04")
+		return int(time.Until(info.notAfter).Hours() / 24), info.notAfter.Local().Format("2006-01-02 15:04")
 	}
 	return 0, ""
 }

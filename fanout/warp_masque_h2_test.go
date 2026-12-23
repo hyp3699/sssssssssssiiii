@@ -49,11 +49,12 @@ func TestWarpMasqueTransportExports(t *testing.T) {
 		wantVersion  float64
 		wantDisable  bool // JSON 里 disable_version_fallback 是否为 true
 	}{
-		{"", "auto", "transport=h3", 3, false, 3, false},
-		{"auto", "auto", "transport=h3", 3, false, 3, false},
+		// sing-box JSON（warp 模式）只认 HTTP/3：各档位都出 version 3 + 锁回退
+		{"", "auto", "transport=h3", 3, false, 3, true},
+		{"auto", "auto", "transport=h3", 3, false, 3, true},
 		{"h3", "h3", "transport=h3", 3, true, 3, true},
-		{"h2", "h2", "transport=h2", 2, true, 2, false},
-		{"怪值", "auto", "transport=h3", 3, false, 3, false},
+		{"h2", "h2", "transport=h2", 2, true, 3, true},
+		{"怪值", "auto", "transport=h3", 3, false, 3, true},
 	}
 	for _, tc := range cases {
 		id := base

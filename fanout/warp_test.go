@@ -90,14 +90,29 @@ func TestWarpMasqueLinkAndJSON(t *testing.T) {
 		doc["server_port"] != float64(443) || doc["version"] != float64(3) {
 		t.Fatalf("masque JSON 头部不对: %v", doc)
 	}
+	if doc["disable_version_fallback"] != true {
+		t.Fatalf("warp 模式只认 HTTP/3，应锁 disable_version_fallback: %v", doc)
+	}
+	// 对齐 sing-box-ut：warp 段是 private_key/public_key/address，顶层不写 address
+	if _, ok := doc["address"]; ok {
+		t.Fatalf("warp 模式下顶层 address 会被拒，不应输出: %v", doc)
+	}
+	if tls, _ := doc["tls"].(map[string]any); tls["enabled"] != true {
+		t.Fatalf("masque JSON tls 应恒开: %v", doc["tls"])
+	}
 	warp, _ := doc["warp"].(map[string]any)
-	if warp["enabled"] != true || warp["private_key"] != id.PrivateKey ||
-		warp["peer_public_key"] != id.PeerPublicKey {
+	if warp["private_key"] != id.PrivateKey || warp["public_key"] != id.PeerPublicKey {
 		t.Fatalf("masque JSON warp 段不对: %v", warp)
 	}
-	addrs, _ := doc["address"].([]any)
+	if _, ok := warp["enabled"]; ok {
+		t.Fatalf("warp 段不应再有 enabled: %v", warp)
+	}
+	if _, ok := warp["peer_public_key"]; ok {
+		t.Fatalf("warp 段不应再有 peer_public_key: %v", warp)
+	}
+	addrs, _ := warp["address"].([]any)
 	if len(addrs) != 2 || addrs[0] != "172.16.0.2/32" || !strings.HasSuffix(addrs[1].(string), "/128") {
-		t.Fatalf("masque JSON address 不对: %v", addrs)
+		t.Fatalf("masque JSON warp.address 不对: %v", addrs)
 	}
 }
 

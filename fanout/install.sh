@@ -308,7 +308,7 @@ if [[ -n "${SINGBOX_VERSION:-}" ]]; then SB_TAG="v${SINGBOX_VERSION#v}-xhttp-lim
 if [[ -z "$SB_TAG" ]]; then
   SB_TAG=$(curl -fsSL "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" 2>/dev/null \
     | grep -o '"tag_name": *"v[0-9][^"]*-xhttp-limiter"' | head -1 | sed 's/.*"\(v[^"]*\)"/\1/')
-  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.10-xhttp-limiter
+  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.11-xhttp-limiter
 fi
 SB_ASSET="sing-box-linux-${GOARCH}.tar.gz"
 SB_URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${SB_TAG}/${SB_ASSET}"
