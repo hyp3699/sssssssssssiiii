@@ -10781,6 +10781,24 @@ def load(fn):
         return None
 
 
+def kernel_has(needle):
+    # 探内核二进制标记（与面板 kernelHas 同口径）：连接时 IP 限制
+    # 字段只有新内核认，旧内核遇 unknown field 直接 FATAL，
+    # 探不到就不下发，继续靠面板 3 秒轮询踢兜底。
+    try:
+        keep = b""
+        with open(SB_BIN, "rb") as f:
+            while True:
+                chunk = f.read(256 * 1024)
+                if not chunk:
+                    return False
+                if needle in keep + chunk:
+                    return True
+                keep = (keep + chunk)[-(len(needle) - 1):]
+    except Exception:
+        return False
+
+
 def build():
     store = load(STORE) or {}
     users = store.get("users", {}) if isinstance(store, dict) else {}
@@ -10788,12 +10806,18 @@ def build():
     # IP 受限用户也进 limiter（占位速度 10000MB 实际不限速）：面板靠
     # clash_api 的 matched rule 带出的用户名认连接、踢超限 IP。
     limits = load(LIMITS) or {}
+    user_ip_limits = {}
     for k, v in (limits.get("users", {}) if isinstance(limits, dict) else {}).items():
-        if isinstance(v, dict) and int(v.get("ip_limit") or 0) > 0 and k not in users:
-            users[k] = {"speed": "10000MB", "mode": "bidirectional"}
+        if isinstance(v, dict) and int(v.get("ip_limit") or 0) > 0:
+            user_ip_limits[k] = int(v["ip_limit"])
+            if k not in users:
+                users[k] = {"speed": "10000MB", "mode": "bidirectional"}
     # 节点 IP 限制：受限节点上的全部用户也要进占位名单，否则没设
     # 用户级限制的人 matched rule 里没有用户名，节点级判定认不出来。
     node_limits = limits.get("nodes", {}) if isinstance(limits, dict) else {}
+    # 节点级上限换算成入站 tag（内核 inbound_ip_limits 按 tag 认，
+    # 不认文件名），与面板 nodeIPLimitsByTag 同口径。
+    inbound_ip_limits = {}
     if isinstance(node_limits, dict):
         for fname, limit in node_limits.items():
             if int(limit or 0) <= 0:
@@ -10804,6 +10828,8 @@ def build():
             for ib in doc.get("inbounds") or []:
                 if not isinstance(ib, dict):
                     continue
+                if ib.get("tag"):
+                    inbound_ip_limits[ib["tag"]] = int(limit)
                 for u in ib.get("users") or []:
                     if not isinstance(u, dict):
                         continue
@@ -10842,19 +10868,31 @@ def build():
     if not final or final not in known:
         final = direct or "direct"
     names = sorted(users)
+    # 连接时 IP 限制字段（users[].ip_limit + inbound_ip_limits，
+    # 宽限 90 秒、超限新连接拒绝）：只有内核支持才下发。
+    conn_limit = kernel_has(b"inbound_ip_limits")
+    lusers = []
+    for n in names:
+        u = {
+            "name": n,
+            "strategy": "global",
+            "mode": users[n].get("mode", "bidirectional"),
+            "speed": users[n]["speed"],
+        }
+        if conn_limit and user_ip_limits.get(n, 0) > 0:
+            u["ip_limit"] = user_ip_limits[n]
+        lusers.append(u)
+    limiter = {
+        "type": "bandwidth-limiter",
+        "tag": TAG,
+        "strategy": "users",
+        "users": lusers,
+        "route": {"rules": rules, "final": final},
+    }
+    if conn_limit and inbound_ip_limits:
+        limiter["inbound_ip_limits"] = inbound_ip_limits
     return {
-        "outbounds": [{
-            "type": "bandwidth-limiter",
-            "tag": TAG,
-            "strategy": "users",
-            "users": [{
-                "name": n,
-                "strategy": "global",
-                "mode": users[n].get("mode", "bidirectional"),
-                "speed": users[n]["speed"],
-            } for n in names],
-            "route": {"rules": rules, "final": final},
-        }],
+        "outbounds": [limiter],
         # 每用户一条 route 规则：matched rule 带出用户名，IP 限制靠它认连接
         "route": {"rules": [{"auth_user": names, "action": "sniff"}] + [
             {"auth_user": [n], "outbound": TAG} for n in names

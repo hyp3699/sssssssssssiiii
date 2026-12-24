@@ -181,6 +181,16 @@ assert(ipSheet.includes('每用户') || ipSheet.includes('每个用户'), 'IP �
 assert(ctx.nodeBadges(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 })).includes('每用户 IP 上限 2'), '节点卡片显示 IP 上限标签');
 const ipBlockedSheet = ctx.nodeSheetHTML(Object.assign({}, wgNode, { ip_limit_block: 'WireGuard 没有用户名身份（auth_user），IP 限制不支持' }), '{}');
 assert(ipBlockedSheet.includes('IP 限制不支持') && ipBlockedSheet.includes('id="nIPLimitSave" disabled'), 'WG 节点 IP 限制入口禁用并说明');
+// 旧内核 XFF 警告：后端文案原样显示，入口仍可用（警告不是禁用）；
+// 说明文案按内核能力切换（连接时拒绝 vs 3 秒轮询踢）。
+const ipWarnText = '警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，IP 限制可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失';
+const ipWarnSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2, ip_limit_warn: ipWarnText }), '{}');
+assert(ipWarnSheet.includes('X-Forwarded-For') && ipWarnSheet.includes('可被绕过'), '旧内核节点弹窗显示 XFF 伪造警告');
+assert(ipWarnSheet.includes('id="nIPLimitSave"') && !ipWarnSheet.includes('id="nIPLimitSave" disabled'), '警告不禁用 IP 限制入口');
+assert(ipWarnSheet.includes('约 3 秒内断开'), '旧内核说明是轮询踢口径');
+const ipConnSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2, conn_ip_limit: true }), '{}');
+assert(ipConnSheet.includes('建立时直接拒绝') && ipConnSheet.includes('90 秒宽限'), '新内核说明是连接时拒绝口径');
+assert(!ipConnSheet.includes('X-Forwarded-For'), '新内核无 XFF 警告');
 
 // ---- 后端详情面板 ----
 const sheet = ctx.nodeSheetHTML(ctx.nodesState.nodes[0], '{}');

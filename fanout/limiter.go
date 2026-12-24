@@ -163,15 +163,35 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 			final = "direct"
 		}
 	}
+	// 连接时 IP 限制字段（users[].ip_limit 用户级跨节点 +
+	// inbound_ip_limits 节点级每用户，宽限 90 秒、超限新连接拒绝）：
+	// 只有内核支持才下发，旧内核遇 unknown field 直接 FATAL，
+	// 那时继续靠面板 3 秒轮询踢兜底（占位名单照常生成认连接）。
+	connLimit := connIPLimitReady()
+	userIPL := ipLimitedUsers()
 	lusers := make([]any, 0, len(names))
 	for _, n := range names {
 		mode := str(users[n]["mode"])
 		if mode == "" {
 			mode = "bidirectional"
 		}
-		lusers = append(lusers, map[string]any{
+		u := map[string]any{
 			"name": n, "strategy": "global", "mode": mode, "speed": str(users[n]["speed"]),
-		})
+		}
+		if connLimit && userIPL[n] > 0 {
+			u["ip_limit"] = userIPL[n]
+		}
+		lusers = append(lusers, u)
+	}
+	limiter := map[string]any{
+		"type": "bandwidth-limiter", "tag": limiterTag, "strategy": "users",
+		"users": lusers,
+		"route": map[string]any{"rules": rules, "final": final},
+	}
+	if connLimit {
+		if byTag := nodeIPLimitsByTag(confDir); len(byTag) > 0 {
+			limiter["inbound_ip_limits"] = byTag
+		}
 	}
 	// route 规则每用户一条（sniff 合并一条）：clash_api 的 matched rule
 	// 会带出 "auth_user=<名> => route(limit-users)"，IP 限制靠它认连接
@@ -185,13 +205,29 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 		})
 	}
 	return map[string]any{
-		"outbounds": []any{map[string]any{
-			"type": "bandwidth-limiter", "tag": limiterTag, "strategy": "users",
-			"users": lusers,
-			"route": map[string]any{"rules": rules, "final": final},
-		}},
-		"route": map[string]any{"rules": routeRules},
+		"outbounds": []any{limiter},
+		"route":     map[string]any{"rules": routeRules},
 	}
+}
+
+// nodeIPLimitsByTag 把节点 IP 限制从入站文件名换算成入站 tag
+// （内核 inbound_ip_limits 按 tag 认节点，不认文件名）。一个文件
+// 里多条入站时每条 tag 都带同一上限；文件读不到 / 入站没 tag 的
+// 跳过（轮询判定那边 nodeLimitsByTag 同口径）。
+func nodeIPLimitsByTag(confDir string) map[string]int {
+	out := map[string]int{}
+	for file, limit := range nodeIPLimits() {
+		var doc map[string]any
+		if readJSONFile(filepath.Join(confDir, file), &doc) != nil || doc == nil {
+			continue
+		}
+		for _, ib := range inboundsOf(doc) {
+			if tag := str(ib["tag"]); tag != "" {
+				out[tag] = limit
+			}
+		}
+	}
+	return out
 }
 
 // nodeLimitedNodeUsers 返回设了节点 IP 限制的入站文件里的全部用户名

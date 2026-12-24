@@ -289,29 +289,51 @@ func ensureTrafficService() {
 	}
 }
 
-var speedReadyCache struct {
+var kernelProbeCache struct {
 	sync.Mutex
-	key string
-	val bool
+	key  string
+	vals map[string]bool
 }
 
-// speedReady 看 sing-box 内核里有没有 bandwidth-limiter：分块扫描二进制里的类型名
-// （不整个读进内存，小内存机器上几十 MB 的二进制会把进程撑爆），按文件大小和修改时间缓存。
-func speedReady() bool {
-	fi, err := os.Stat(singbox.Bin)
+// kernelHas 看 sing-box 内核二进制里有没有某个标记字符串：分块扫描
+// （不整个读进内存，小内存机器上几十 MB 的二进制会把进程撑爆），
+// 按文件大小和修改时间缓存。内核换了（大小/mtime 变）自动重探。
+// 新字段下发前必须先探：旧内核遇 unknown field 直接 FATAL 起不来。
+func kernelHas(needle string) bool {
+	bin := panelPaths().Bin
+	fi, err := os.Stat(bin)
 	if err != nil {
 		return false
 	}
-	key := fmt.Sprintf("%d-%d", fi.Size(), fi.ModTime().UnixNano())
-	speedReadyCache.Lock()
-	defer speedReadyCache.Unlock()
-	if speedReadyCache.key == key {
-		return speedReadyCache.val
+	key := fmt.Sprintf("%s-%d-%d", bin, fi.Size(), fi.ModTime().UnixNano())
+	kernelProbeCache.Lock()
+	defer kernelProbeCache.Unlock()
+	if kernelProbeCache.key != key {
+		kernelProbeCache.key = key
+		kernelProbeCache.vals = map[string]bool{}
 	}
-	ok := fileContains(singbox.Bin, []byte("bandwidth-limiter"))
-	speedReadyCache.key, speedReadyCache.val = key, ok
+	if ok, hit := kernelProbeCache.vals[needle]; hit {
+		return ok
+	}
+	ok := fileContains(bin, []byte(needle))
+	kernelProbeCache.vals[needle] = ok
 	return ok
 }
+
+// speedReady 看内核里有没有 bandwidth-limiter（限速 + IP 限制认连接靠它）。
+func speedReady() bool { return kernelHas("bandwidth-limiter") }
+
+// connIPLimitReady 看内核支不支持连接时 IP 限制字段
+// （limiter users[].ip_limit + 顶层 inbound_ip_limits，超限新连接
+// 拨号前拒绝、宽限 90 秒）。不支持时不下发这些字段，继续靠面板
+// 3 秒轮询踢兜底。
+func connIPLimitReady() bool { return kernelHas("inbound_ip_limits") }
+
+// trustedXFFReady 看内核支不支持 trusted_x_forwarded_for 开关。
+// 支持的内核缺省不采信 X-Forwarded-For（来源 = TCP 对端），只有
+// 面板给 CDN / 反代节点显式下发 true 才采信；旧内核采信客户端
+// 自带的 XFF，HTTP 类传输的来源 IP 可被伪造。
+func trustedXFFReady() bool { return kernelHas("trusted_x_forwarded_for") }
 
 func fileContains(path string, needle []byte) bool {
 	f, err := os.Open(path)

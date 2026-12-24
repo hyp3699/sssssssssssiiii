@@ -18,11 +18,14 @@ package main
 // "auth_user=<用户名> => route(limit-users)"。所以 IP 受限用户和限速
 // 用户一样走 bandwidth-limiter 出站（内部 route 复制分流规则，
 // 分流照常），且 limiter 的 route 规则改成每用户一条，规则字段
-// 就能认出连接属于谁。面板每 3 秒拉一次 /connections，按用户数
-// 不同来源 IP，超过上限的 IP（按最早连接时间排，超出的算新 IP）
-// 的连接用 DELETE /connections/{id} 断开——检测+踢超限档，
-// 不是连接建立瞬间拒绝；超限 IP 重连后约 3 秒内会被再踢，
-// 实际用不了。需要带 bandwidth-limiter 的内核（与限速同一要求），
+// 就能认出连接属于谁。新内核（探到 inbound_ip_limits 标记）
+// 下发 users[].ip_limit / inbound_ip_limits，超限新连接在拨号前
+// 直接拒绝、已有连接不踢、名额释放宽限 90 秒；旧内核不下发
+// 这些字段（unknown field 会 FATAL），靠面板每 3 秒拉一次
+// /connections 按用户数不同来源 IP、DELETE 超限连接兜底
+// （超限 IP 重连后约 3 秒内会被再踢，实际用不了）。轮询在
+// 新内核下也保留作兜底。需要带 bandwidth-limiter 的内核
+// （与限速同一要求），
 // clash_api 由面板自动在 config.json 里开（127.0.0.1:9095 + 随机
 // secret）；已有 clash_api 配置时沿用现有的。经 CDN / SNI 分流
 // 且来源 IP 被剥成 127.0.0.1 的节点认不出真实 IP，限制对它不生效。
@@ -1529,6 +1532,9 @@ func startUserLimitLoop() {
 			if err := reconcileUserLimits(time.Now()); err != nil {
 				log.Printf("用户到期对账失败: %v", err)
 			}
+			// XFF 采信开关对账：存量 CDN 节点在内核升级后补上、
+			// 内核降级后摘掉（旧内核遇该字段 FATAL）。
+			syncTrustedXFF()
 			minute := time.NewTicker(time.Minute)
 			poll := time.NewTicker(ipPollInterval)
 			defer minute.Stop()
@@ -1539,6 +1545,7 @@ func startUserLimitLoop() {
 					if err := reconcileUserLimits(now); err != nil {
 						log.Printf("用户到期对账失败: %v", err)
 					}
+					syncTrustedXFF()
 				case <-poll.C:
 					pollIPLimits()
 				}

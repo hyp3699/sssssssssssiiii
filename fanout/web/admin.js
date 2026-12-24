@@ -1047,7 +1047,8 @@ function nodeSheetHTML(n, config){
       ? '<div class="hintline">' + esc(n.ip_limit_block) + '</div>'
         + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled style="flex:1;min-width:110px">'
         + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>'
-      : '<div class="hintline">该节点上每个用户同时在线 IP 上限（0 不限）。检测到超限后约 3 秒内断开超限 IP 的连接；与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN / 隧道进来的流量认不出真实 IP，不受此限制。</div>'
+      : '<div class="hintline">该节点上每个用户同时在线 IP 上限（0 不限）。' + (n.conn_ip_limit ? '超限的新连接在建立时直接拒绝，已有连接不踢（名额释放有 90 秒宽限）；' : '检测到超限后约 3 秒内断开超限 IP 的连接；') + '与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN / 隧道进来的流量认不出真实 IP，不受此限制。</div>'
+        + (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
         + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限" style="flex:1;min-width:110px">'
         + '<button class="primary" id="nIPLimitSave">保存</button></div>')
     + '</div></div>'

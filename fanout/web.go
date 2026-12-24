@@ -441,7 +441,7 @@ const indexTemplate = `<!DOCTYPE html>
           <input id="uexpire" type="date" title="到期日期，留空不限期">
           <input id="uiplimit" type="number" min="0" max="100" step="1" placeholder="同时在线 IP 上限，0 不限">
         </div>
-        <div class="hint">到期日当天有效，次日自动停用（摘除入站凭据、订阅不下发节点），改日期续期自动恢复。IP 超限的新 IP 连接约 3 秒内会被断开；需要带 bandwidth-limiter 的内核。</div>
+        <div class="hint">到期日当天有效，次日自动停用（摘除入站凭据、订阅不下发节点），改日期续期自动恢复。IP 超限的新连接会被拒绝（旧内核约 3 秒内断开）；需要带 bandwidth-limiter 的内核。</div>
         <div class="urow" style="margin-top:10px">
           <span class="spacer"></span>
           <button class="danger" id="uexpdel">清除到期/IP</button>

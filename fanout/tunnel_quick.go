@@ -1600,6 +1600,8 @@ func enableCDN(cr *cfCreds, file, zoneName, prefix string) (string, string, erro
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
+	// CDN 已开：入站补 trusted_x_forwarded_for 还原真实 IP（新内核才下发）
+	syncTrustedXFF()
 	if len(steps) > 0 {
 		return domain, link, fmt.Errorf("CDN 部分步骤失败：%s（链接已更新，但可能不通）", strings.Join(steps, "；"))
 	}
@@ -1635,6 +1637,8 @@ func disableCDN(cr *cfCreds, file, domain string) error {
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
+	// CDN 已关：摘掉 XFF 采信开关，回到默认不信任
+	syncTrustedXFF()
 	return nil
 }
 
@@ -1717,5 +1721,7 @@ func enableFixedTunnel(cr *cfCreds, file, zoneName, prefix string) (string, stri
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
+	// 固定隧道已开：入站补 trusted_x_forwarded_for 还原真实 IP（新内核才下发）
+	syncTrustedXFF()
 	return hostname, link, nil
 }

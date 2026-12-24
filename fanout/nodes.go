@@ -272,6 +272,8 @@ type node struct {
 	CDNDomains    []string        `json:"cdn_domains"`              // 链接里带 _cdn 的域名
 	IPLimit       int             `json:"ip_limit,omitempty"`       // 每用户同时在线 IP 上限，0 = 不限
 	IPLimitBlock  string          `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
+	IPLimitWarn   string          `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
+	ConnIPLimit   bool            `json:"conn_ip_limit,omitempty"`  // 内核支持连接时拒绝（false = 3 秒轮询踢兜底）
 	PortOK        map[string]bool `json:"port_ok"`                  // tcp/udp 是否已放行
 	HopOn         bool            `json:"hop_on"`
 	HopRange      string          `json:"hop_range,omitempty"` // 端口跳跃区间 min-max
@@ -864,6 +866,8 @@ func fillNodeRuntime(nodes []*node) {
 		n.CDNDomains = nodeCDNDomains(n)
 		n.IPLimit = nodeIPLimitOf(n.File)
 		n.IPLimitBlock = nodeIPLimitBlockReason(n)
+		n.IPLimitWarn = nodeIPLimitWarn(n)
+		n.ConnIPLimit = connIPLimitReady()
 	}
 	// 有链接被纠正了路径，订阅文件也跟着重建一次。
 	if corrected {
