@@ -144,6 +144,8 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/nodes/hy2", handleNodeHy2)
 	mux.HandleFunc("/api/nodes/options", handleNodeOptions)
 	mux.HandleFunc("/api/nodes/ip-limit", apiNodeIPLimit)
+	mux.HandleFunc("/api/nodes/provinces", apiNodeProvinces)
+	mux.HandleFunc("/api/nodes/provinces/refresh", apiNodeProvincesRefresh)
 	mux.HandleFunc("/api/nodes/cdn", handleNodeCDN)
 	mux.HandleFunc("/api/nodes/tunnel", handleNodeTunnel)
 	mux.HandleFunc("/api/nodes/enc", handleNodeEnc)

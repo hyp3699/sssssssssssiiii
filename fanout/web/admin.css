@@ -838,3 +838,31 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 .certlogout{margin-top:4px}
 .certlogout>summary{cursor:pointer;font-size:11px;color:var(--dim)}
 .certlogout>pre{margin:5px 0 0;padding:7px 8px;border-radius:5px;background:#0a0d11;border:1px solid var(--line);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;max-height:180px;overflow-y:auto}
+
+/* v1.7.99：节点管理「修改端口 / 端口管理 / 连接限制」三按钮严格一行三等分不换行
+   （手机窄屏也不折行，字号与内边距随屏宽收紧） */
+.nactsec{margin-top:14px}
+.nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}
+.nact3>button{display:flex;align-items:center;justify-content:center;min-width:0;min-height:38px;padding:8px 4px;
+  font-size:13px;font-weight:500;white-space:nowrap;line-height:1.2;overflow:hidden;text-overflow:clip;letter-spacing:0}
+@media (max-width:380px){
+  .nact3{gap:6px}
+  .nact3>button{padding:8px 2px;font-size:12px}
+}
+/* 连接限制弹窗：34 省紧凑可换行多选按钮 + 离线库状态 */
+.provgrid{display:flex;flex-wrap:wrap;gap:6px}
+.provgrid .pchip{flex:0 0 auto;min-width:52px;min-height:34px;padding:5px 8px;font-size:12px;border-radius:999px;justify-content:center;white-space:nowrap}
+.provgrid .pchip.on{color:var(--accent);border-color:var(--accent);background:rgba(74,158,218,.16)}
+.modal#nodeport,.modal#nodefw,.modal#nodeprov{padding:20px;align-items:center;justify-content:center}
+#nodeport .sheet,#nodefw .sheet,#nodeprov .sheet{width:min(520px,calc(100vw - 32px));height:auto;max-height:86vh;max-height:86svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
+#nodeport .sheet .head,#nodefw .sheet .head,#nodeprov .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0;gap:8px;min-width:0}
+#nodeport .sheet .body,#nodefw .sheet .body,#nodeprov .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px}
+#nodeport .sheet .foot,#nodefw .sheet .foot,#nodeprov .sheet .foot{border-radius:0 0 10px 10px}
+@media (max-width:640px){
+  .modal#nodeport,.modal#nodefw,.modal#nodeprov{padding:10px}
+  #nodeport .sheet,#nodefw .sheet,#nodeprov .sheet{width:100%;max-height:92vh;max-height:92svh;border-radius:12px}
+  #nodeport .sheet .head,#nodefw .sheet .head,#nodeprov .sheet .head{border-radius:12px 12px 0 0}
+  #nodeport .sheet .body,#nodefw .sheet .body,#nodeprov .sheet .body{padding:10px}
+  #nodeport .sheet .foot,#nodefw .sheet .foot,#nodeprov .sheet .foot{border-radius:0 0 12px 12px}
+  .provgrid .pchip{min-height:38px;min-width:56px;font-size:12.5px}
+}

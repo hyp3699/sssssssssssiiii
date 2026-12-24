@@ -264,23 +264,26 @@ type node struct {
 	CertSPKISHA256  string `json:"cert_spki_sha256,omitempty"`  // 自签证书：SPKI Base64 SHA-256
 
 	// 运行态，读取时现查
-	Quick         bool            `json:"quick"`                    // 临时隧道专用入站
-	QuickUnit     string          `json:"quick_unit"`               // cf-quick-… 服务名
-	QuickOn       bool            `json:"quick_on"`                 // 隧道进程是否在跑
-	QuickDomain   string          `json:"quick_domain"`             // 当前 trycloudflare 域名
-	QuickLastFail string          `json:"quick_last_fail"`          // 最后一次启动失败的原因（.lastfail）；没有为空
-	CDNDomains    []string        `json:"cdn_domains"`              // 链接里带 _cdn 的域名
-	IPLimit       int             `json:"ip_limit,omitempty"`       // 节点总 IP 上限（全节点合计），0 = 不限
-	IPLimitBlock  string          `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
-	IPLimitWarn   string          `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
-	ConnIPLimit   bool            `json:"conn_ip_limit,omitempty"`  // 内核支持连接时拒绝（false = 3 秒轮询踢兜底）
-	PortOK        map[string]bool `json:"port_ok"`                  // tcp/udp 是否已放行
-	HopOn         bool            `json:"hop_on"`
-	HopRange      string          `json:"hop_range,omitempty"` // 端口跳跃区间 min-max
-	ObfsOn        bool            `json:"obfs_on"`
-	ObfsType      string          `json:"obfs_type,omitempty"` // salamander / gecko
-	Remark        string          `json:"remark,omitempty"`
-	Links         []string        `json:"links,omitempty"`
+	Quick         bool     `json:"quick"`                    // 临时隧道专用入站
+	QuickUnit     string   `json:"quick_unit"`               // cf-quick-… 服务名
+	QuickOn       bool     `json:"quick_on"`                 // 隧道进程是否在跑
+	QuickDomain   string   `json:"quick_domain"`             // 当前 trycloudflare 域名
+	QuickLastFail string   `json:"quick_last_fail"`          // 最后一次启动失败的原因（.lastfail）；没有为空
+	CDNDomains    []string `json:"cdn_domains"`              // 链接里带 _cdn 的域名
+	IPLimit       int      `json:"ip_limit,omitempty"`       // 节点总 IP 上限（全节点合计），0 = 不限
+	IPLimitBlock  string   `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
+	IPLimitWarn   string   `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
+	ConnIPLimit   bool     `json:"conn_ip_limit,omitempty"`  // 内核支持连接时拒绝（false = 3 秒轮询踢兜底）
+	// 连接限制（中国省份白名单，见 node_province.go）
+	AllowedProvinces   []string        `json:"allowed_provinces,omitempty"`    // 允许的中国省份简称，空 = 不限
+	ProvinceLimitBlock string          `json:"province_limit_block,omitempty"` // 不能设连接限制的原因，空 = 可以设
+	PortOK             map[string]bool `json:"port_ok"`                        // tcp/udp 是否已放行
+	HopOn              bool            `json:"hop_on"`
+	HopRange           string          `json:"hop_range,omitempty"` // 端口跳跃区间 min-max
+	ObfsOn             bool            `json:"obfs_on"`
+	ObfsType           string          `json:"obfs_type,omitempty"` // salamander / gecko
+	Remark             string          `json:"remark,omitempty"`
+	Links              []string        `json:"links,omitempty"`
 }
 
 // nodeRemarkEmoji 是链接备注前的国旗。取不到国家时用地球，
@@ -868,6 +871,8 @@ func fillNodeRuntime(nodes []*node) {
 		n.IPLimitBlock = nodeIPLimitBlockReason(n)
 		n.IPLimitWarn = nodeIPLimitWarn(n)
 		n.ConnIPLimit = connIPLimitReady()
+		n.AllowedProvinces = nodeAllowedProvincesOf(n.File)
+		n.ProvinceLimitBlock = nodeIPLimitBlockReason(n)
 	}
 	// 有链接被纠正了路径，订阅文件也跟着重建一次。
 	if corrected {

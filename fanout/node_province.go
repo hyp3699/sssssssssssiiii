@@ -1,0 +1,1215 @@
+package main
+
+// 节点「连接限制」：中国省份白名单（离线分省库为主 + 在线复核兜底）。
+//
+// 用户明确拍板只按中国省份限制，不动 nftables（端口放行仍走 /api/firewall）：
+//   - 离线库：从 lionsoul2014/ip2region 的 IPv4 xdb（v3，region 格式
+//     国家|省份|城市|ISP|iso-alpha2）里抽出 ISO=CN 的分省段（含港澳台），
+//     合并相邻同省段后落成本面板自己的紧凑二进制库（cn_province_db.bin，
+//     每个段 9 字节：起始 IP / 结束 IP / 省份下标，二分查找微秒级）。
+//     源地址（按顺序尝试）：
+//       https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
+//       https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb
+//       https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
+//     纯 Go 自己解析 xdb（不往 go.mod 加依赖）；下载后严格校验（魔数、CRC32、
+//     段数、省份覆盖数、段数骤降）才原子替换，坏数据 / 拉取失败保留旧文件。
+//   - 在线兜底：离线未命中（国外 IP、无省份归属的中国段、本地还没库、IPv6）时
+//     异步查免 Key 接口（ipwho.is UTF-8 JSON → ip-api.com UTF-8 JSON，超时 4s、
+//     响应体限 64KB），并发上限 8、in-flight 去重；成功缓存 24h、失败退避 5 分钟，
+//     最多 4096 条。当前轮先放行，下一轮命中缓存再判定（不阻塞 3 秒轮询）。
+//   - 判定：明确非 CN/HK/MO/TW → 踢；明确是 CN/HK/MO/TW 且规范化省份不在允许
+//     列表 → 踢；两边都查不到 → 放行（fail-open，绝不把自己锁死）。
+//   - 回环 / 私网 / 链路本地 / 未指定 / 组播 跳过不判定（来源 IP 已被剥掉或不是
+//     公网客户端，与节点 IP 限制同口径）。
+//   - 配置复用 user_limits.json 的 node_provinces 段（入站文件名 → 省份简称列表，
+//     空/缺失 = 不限），向后兼容；启用后 limiter 的 inbound 规则会把该节点流量
+//     送进 limiter（占位名单 + 空名占位），但不会写假的 inbound_ip_limits。
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"log"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// cnProvinces 是 34 个省级行政区规范简称，顺序固定（保存时按这个顺序排序，
+// 界面按钮也按这个顺序展示）。
+var cnProvinces = []string{
+	"北京", "天津", "河北", "山西", "内蒙古",
+	"辽宁", "吉林", "黑龙江",
+	"上海", "江苏", "浙江", "安徽", "福建", "江西", "山东",
+	"河南", "湖北", "湖南",
+	"广东", "广西", "海南",
+	"重庆", "四川", "贵州", "云南", "西藏",
+	"陕西", "甘肃", "青海", "宁夏", "新疆",
+	"香港", "澳门", "台湾",
+}
+
+var cnProvinceIndex = func() map[string]uint8 {
+	m := make(map[string]uint8, len(cnProvinces))
+	for i, p := range cnProvinces {
+		m[p] = uint8(i)
+	}
+	return m
+}()
+
+// 省份后缀，按长到短剥（先剥「维吾尔自治区」再剥「自治区」，免得留下「新疆维吾尔」）。
+var provinceSuffixes = []string{
+	"维吾尔自治区", "壮族自治区", "回族自治区", "特别行政区", "自治区", "省", "市",
+}
+
+// cnProvinceAlias 兼容繁体与常见英文名（小写键）。ip2region / 在线接口
+// 在港澳台或英文环境会给出各种写法。
+var cnProvinceAlias = map[string]string{
+	// 繁体
+	"廣東": "广东", "廣西": "广西", "內蒙古": "内蒙古", "遼寧": "辽宁", "黑龍江": "黑龙江",
+	"江蘇": "江苏", "山東": "山东", "陝西": "陕西", "甘肅": "甘肃", "寧夏": "宁夏",
+	"雲南": "云南", "貴州": "贵州", "重慶": "重庆", "澳門": "澳门", "台灣": "台湾", "臺灣": "台湾",
+	"香港": "香港", "北京": "北京", "天津": "天津", "上海": "上海", "重慶市": "重庆",
+	// 英文
+	"beijing": "北京", "tianjin": "天津", "hebei": "河北", "shanxi": "山西",
+	"shaanxi": "陕西", "inner mongolia": "内蒙古", "innermongolia": "内蒙古",
+	"neimenggu": "内蒙古", "nei mongol": "内蒙古", "liaoning": "辽宁", "jilin": "吉林",
+	"heilongjiang": "黑龙江", "shanghai": "上海", "jiangsu": "江苏", "zhejiang": "浙江",
+	"anhui": "安徽", "fujian": "福建", "jiangxi": "江西", "shandong": "山东",
+	"henan": "河南", "hubei": "湖北", "hunan": "湖南", "guangdong": "广东",
+	"guangxi": "广西", "hainan": "海南", "chongqing": "重庆", "sichuan": "四川",
+	"guizhou": "贵州", "yunnan": "云南", "tibet": "西藏", "xizang": "西藏",
+	"gansu": "甘肃", "qinghai": "青海", "ningxia": "宁夏", "xinjiang": "新疆",
+	"hong kong": "香港", "hongkong": "香港", "macao": "澳门", "macau": "澳门",
+	"taiwan": "台湾",
+}
+
+// normalizeCNProvince 把各种写法规范成 34 个简称之一；认不出返回空串。
+func normalizeCNProvince(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if v, ok := cnProvinceAlias[strings.ToLower(s)]; ok {
+		return v
+	}
+	s = strings.ReplaceAll(s, " ", "")
+	if v, ok := cnProvinceAlias[s]; ok {
+		return v
+	}
+	for _, suf := range provinceSuffixes {
+		if strings.HasSuffix(s, suf) {
+			s = strings.TrimSuffix(s, suf)
+			break
+		}
+	}
+	if v, ok := cnProvinceAlias[s]; ok {
+		return v
+	}
+	if _, ok := cnProvinceIndex[s]; ok {
+		return s
+	}
+	return ""
+}
+
+func sortProvinceNames(list []string) {
+	sort.SliceStable(list, func(i, j int) bool {
+		return cnProvinceIndex[list[i]] < cnProvinceIndex[list[j]]
+	})
+}
+
+// normalizeProvinceList 保存时用：严格校验（不认识的报错）、去重、按固定顺序排序。
+// 空数组表示关闭（返回 nil，不报错）。
+func normalizeProvinceList(in []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		p := normalizeCNProvince(s)
+		if p == "" {
+			return nil, fmt.Errorf("不认识的省份：%s", s)
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sortProvinceNames(out)
+	return out, nil
+}
+
+// cleanProvinceNames 读存储时用：忽略存坏的项、去重、排序（不报错，不让一条坏
+// 记录把整个限制弄失效）。
+func cleanProvinceNames(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range in {
+		p := normalizeCNProvince(raw)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sortProvinceNames(out)
+	return out
+}
+
+func equalProvinceList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- user_limits.json 里的 node_provinces ----
+
+// nodeAllowedProvinces 返回 入站文件名 → 允许省份列表（只含非空项）。
+func nodeAllowedProvinces() map[string][]string {
+	st := loadUserLimits()
+	if len(st.NodeProvinces) == 0 {
+		return nil
+	}
+	out := map[string][]string{}
+	for file, list := range st.NodeProvinces {
+		if p := cleanProvinceNames(list); len(p) > 0 {
+			out[file] = p
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// nodeAllowedProvincesOf 取一个节点允许的省份列表（空 = 不限）。
+func nodeAllowedProvincesOf(file string) []string {
+	return cleanProvinceNames(loadUserLimits().NodeProvinces[file])
+}
+
+// nodeProvincesByTag 把省份白名单（按入站文件名存）换算成按入站 tag 的映射
+// （轮询连接判定用，与 limiter 的 nodeProvincesByTagFor 同口径）；节点文件
+// 已删的跳过，WireGuard endpoint 不算（入口已禁用，与 nodeLimitsByTag 同款）。
+func nodeProvincesByTag() map[string][]string {
+	byFile := nodeAllowedProvinces()
+	if len(byFile) == 0 {
+		return nil
+	}
+	out := map[string][]string{}
+	for _, a := range scanAdopted(panelPaths().ConfDir) {
+		if a.Type == wgKind {
+			continue
+		}
+		if p := byFile[a.File]; len(p) > 0 {
+			out[a.Tag] = p
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// nodeProvincesByTagFor 按给定配置目录把 node_provinces 换算成按 tag 的映射
+// （limiter 生成用；规则按 tag 认节点）。
+func nodeProvincesByTagFor(confDir string) map[string][]string {
+	byFile := nodeAllowedProvinces()
+	if len(byFile) == 0 {
+		return nil
+	}
+	out := map[string][]string{}
+	for file, provs := range byFile {
+		var doc map[string]any
+		if readJSONFile(filepath.Join(confDir, file), &doc) != nil || doc == nil {
+			continue
+		}
+		for _, ib := range inboundsOf(doc) {
+			if tag := str(ib["tag"]); tag != "" {
+				out[tag] = provs
+			}
+		}
+	}
+	return out
+}
+
+// setNodeProvinces 设置节点的省份白名单（空数组 = 关闭）。启用时与 setNodeIPLimit
+// 同款校验（来源 IP 认不出真实客户端的节点禁用、需带 bandwidth-limiter 的新内核），
+// 写入后重建 limiter 并 reload；任何一步失败都回滚 user_limits.json。
+func setNodeProvinces(file string, provinces []string) error {
+	file = strings.TrimSpace(file)
+	norm, err := normalizeProvinceList(provinces)
+	if err != nil {
+		return err
+	}
+	n, _, err := loadNode(file)
+	if err != nil {
+		return err
+	}
+	if len(norm) > 0 {
+		if reason := nodeIPLimitBlockReason(n); reason != "" {
+			return fmt.Errorf("%s", reason)
+		}
+		if !speedReady() {
+			return fmt.Errorf("当前 sing-box 内核不支持连接限制，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
+		}
+		// CDN / 隧道 / SNI 节点先把真实 IP 还原形态对账到位再存限制，
+		// 免得限制先生效、来源 IP 还是边缘/回环地址，等下一轮分钟对账才认得准。
+		syncTrustedSource()
+		syncSelfStealProxyForm()
+	}
+	userLimitMu.Lock()
+	st := loadUserLimits()
+	if st.NodeProvinces == nil {
+		st.NodeProvinces = map[string][]string{}
+	}
+	old := cleanProvinceNames(st.NodeProvinces[file])
+	if len(norm) == 0 {
+		delete(st.NodeProvinces, file)
+	} else {
+		st.NodeProvinces[file] = norm
+	}
+	if err := saveUserLimits(st); err != nil {
+		userLimitMu.Unlock()
+		return err
+	}
+	userLimitMu.Unlock()
+	if equalProvinceList(old, norm) {
+		return nil
+	}
+	rollback := func(err error) error {
+		userLimitMu.Lock()
+		st2 := loadUserLimits()
+		if st2.NodeProvinces == nil {
+			st2.NodeProvinces = map[string][]string{}
+		}
+		if len(old) == 0 {
+			delete(st2.NodeProvinces, file)
+		} else {
+			st2.NodeProvinces[file] = old
+		}
+		_ = saveUserLimits(st2)
+		userLimitMu.Unlock()
+		_ = syncLimiterAndReload()
+		return err
+	}
+	// 已装的 speed_limit_sync.py 同步到新版，否则 ExecReload 时会抹掉
+	// 省份节点的 inbound 规则与占位名单。
+	if layoutOverride == nil {
+		_ = installSpeedHook()
+	}
+	if len(norm) > 0 {
+		if err := ensureClashAPI(); err != nil {
+			return rollback(fmt.Errorf("开启连接统计（clash_api）失败：%w", err))
+		}
+	}
+	if err := syncLimiterAndReload(); err != nil {
+		return rollback(err)
+	}
+	// 首次启用且本地没有离线库：后台异步拉取，不阻塞保存。
+	if len(norm) > 0 && !provinceDBCurrent().loaded {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			if _, err := refreshProvinceDB(ctx); err != nil {
+				log.Printf("离线分省库后台下载失败: %v", err)
+			}
+		}()
+	}
+	return nil
+}
+
+// ---- 离线分省库：文件格式与加载 ----
+
+const (
+	provinceDBFileName = "cn_province_db.bin"
+	provinceDBMagic    = "FCPDB1\n"
+	provinceDBHeadLen  = 7 + 8 + 8 + 4 + 4 // magic + updated + built + count + crc32 = 31
+	provinceEntrySize  = 9                 // start u32 + end u32 + prov u8
+	provinceDBMaxCount = 2000000
+)
+
+// provinceRange 是一条 IPv4 区间（含两端）及所属省份下标（cnProvinces）。
+type provinceRange struct {
+	start uint32
+	end   uint32
+	prov  uint8
+}
+
+func provinceDBPath() string {
+	return filepath.Join(panelPaths().UserManagerDir, provinceDBFileName)
+}
+
+// encodeProvinceDB 把区间表编码成二进制库（tiny endian 约定：头与段都用大端）。
+func encodeProvinceDB(updated, built time.Time, ranges []provinceRange) []byte {
+	entries := make([]byte, len(ranges)*provinceEntrySize)
+	for i, r := range ranges {
+		off := i * provinceEntrySize
+		binary.BigEndian.PutUint32(entries[off:], r.start)
+		binary.BigEndian.PutUint32(entries[off+4:], r.end)
+		entries[off+8] = r.prov
+	}
+	crc := crc32.ChecksumIEEE(entries)
+	out := make([]byte, 0, provinceDBHeadLen+len(entries))
+	out = append(out, provinceDBMagic...)
+	var b8 [8]byte
+	binary.BigEndian.PutUint64(b8[:], uint64(updated.Unix()))
+	out = append(out, b8[:]...)
+	binary.BigEndian.PutUint64(b8[:], uint64(built.Unix()))
+	out = append(out, b8[:]...)
+	var b4 [4]byte
+	binary.BigEndian.PutUint32(b4[:], uint32(len(ranges)))
+	out = append(out, b4[:]...)
+	binary.BigEndian.PutUint32(b4[:], crc)
+	out = append(out, b4[:]...)
+	out = append(out, entries...)
+	return out
+}
+
+// decodeProvinceDB 严格校验并解码离线库；任何一项不对都报错（坏文件不加载）。
+func decodeProvinceDB(blob []byte) (updated, built time.Time, ranges []provinceRange, err error) {
+	if len(blob) < provinceDBHeadLen || string(blob[:len(provinceDBMagic)]) != provinceDBMagic {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("不是离线分省库文件")
+	}
+	p := len(provinceDBMagic)
+	updated = time.Unix(int64(binary.BigEndian.Uint64(blob[p:p+8])), 0)
+	p += 8
+	built = time.Unix(int64(binary.BigEndian.Uint64(blob[p:p+8])), 0)
+	p += 8
+	count := int(binary.BigEndian.Uint32(blob[p : p+4]))
+	p += 4
+	crc := binary.BigEndian.Uint32(blob[p : p+4])
+	p += 4
+	if count <= 0 || count > provinceDBMaxCount {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库段数异常（%d）", count)
+	}
+	if len(blob) != provinceDBHeadLen+count*provinceEntrySize {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库长度不符")
+	}
+	entries := blob[provinceDBHeadLen:]
+	if crc32.ChecksumIEEE(entries) != crc {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库校验和不对")
+	}
+	ranges = make([]provinceRange, count)
+	var prevEnd uint32
+	for i := 0; i < count; i++ {
+		off := i * provinceEntrySize
+		s := binary.BigEndian.Uint32(entries[off:])
+		e := binary.BigEndian.Uint32(entries[off+4:])
+		prov := entries[off+8]
+		if s > e {
+			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段区间无效", i)
+		}
+		if i > 0 && s <= prevEnd {
+			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段与上一段重叠", i)
+		}
+		if int(prov) >= len(cnProvinces) {
+			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
+		}
+		ranges[i] = provinceRange{start: s, end: e, prov: prov}
+		prevEnd = e
+	}
+	return updated, built, ranges, nil
+}
+
+// provinceDBState 是当前已加载的离线库（只读快照）。
+type provinceDBState struct {
+	key     string // 路径 + 大小 + mtime；文件变了自动重读
+	loaded  bool
+	updated time.Time
+	built   time.Time
+	ranges  []provinceRange
+	loadErr string
+}
+
+var provinceDBCache struct {
+	mu    sync.RWMutex
+	state *provinceDBState
+}
+
+// provinceDBReloadGate 限制重新 stat 文件的频率：内存命中后不再每连接
+// 都走一次 stat，查表保持微秒级（文件被刷新时 refreshProvinceDB 会显式
+// 作废缓存；外部手改文件最多 30 秒内被重读）。
+var provinceDBReloadGate rateGate
+
+// invalidateProvinceDBCache 作废内存缓存并允许下一次立即重读。
+func invalidateProvinceDBCache() {
+	provinceDBCache.mu.Lock()
+	provinceDBCache.state = nil
+	provinceDBCache.mu.Unlock()
+	provinceDBReloadGate.mu.Lock()
+	provinceDBReloadGate.last = time.Time{}
+	provinceDBReloadGate.mu.Unlock()
+}
+
+// provinceDBCurrent 读磁盘上的离线库（按 mtime 缓存；损坏/缺失返回未加载状态）。
+func provinceDBCurrent() *provinceDBState {
+	provinceDBCache.mu.RLock()
+	st := provinceDBCache.state
+	provinceDBCache.mu.RUnlock()
+	if st != nil && !provinceDBReloadGate.allow(30*time.Second) {
+		return st
+	}
+	path := provinceDBPath()
+	key := path + "|missing"
+	var blob []byte
+	var loadErr error
+	if fi, err := os.Stat(path); err == nil {
+		key = fmt.Sprintf("%s|%d|%d", path, fi.Size(), fi.ModTime().UnixNano())
+		blob, loadErr = os.ReadFile(path)
+	} else {
+		loadErr = os.ErrNotExist
+	}
+	provinceDBCache.mu.RLock()
+	if cur := provinceDBCache.state; cur != nil && cur.key == key {
+		provinceDBCache.mu.RUnlock()
+		return cur
+	}
+	provinceDBCache.mu.RUnlock()
+
+	ns := &provinceDBState{key: key}
+	switch {
+	case loadErr == os.ErrNotExist:
+		ns.loadErr = "离线分省库未下载"
+	case loadErr != nil:
+		ns.loadErr = "读取离线分省库失败：" + loadErr.Error()
+	default:
+		updated, built, ranges, derr := decodeProvinceDB(blob)
+		if derr != nil {
+			ns.loadErr = derr.Error()
+		} else {
+			ns.loaded = true
+			ns.updated = updated
+			ns.built = built
+			ns.ranges = ranges
+		}
+	}
+	provinceDBCache.mu.Lock()
+	if cur := provinceDBCache.state; cur == nil || cur.key != key {
+		provinceDBCache.state = ns
+	}
+	st = provinceDBCache.state
+	provinceDBCache.mu.Unlock()
+	return st
+}
+
+// lookupProvinceOffline 离线匹配：命中返回 ("CN", 省份简称, true)；未命中/无库返回 ok=false。
+// 只覆盖 IPv4（IPv6 走在线兜底）。
+func lookupProvinceOffline(ip netip.Addr) (country, province string, ok bool) {
+	if !ip.IsValid() {
+		return "", "", false
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return "", "", false
+	}
+	db := provinceDBCurrent()
+	if db == nil || !db.loaded || len(db.ranges) == 0 {
+		return "", "", false
+	}
+	v := binary.BigEndian.Uint32(ip.AsSlice())
+	ranges := db.ranges
+	// 区间按 end 升序且不重叠：找到第一个 end >= v 的段再核对 start。
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
+	if i < len(ranges) && ranges[i].start <= v && int(ranges[i].prov) < len(cnProvinces) {
+		return "CN", cnProvinces[ranges[i].prov], true
+	}
+	return "", "", false
+}
+
+// ---- xdb 解析（lionsoul2014/ip2region IPv4 xdb） ----
+
+// parseIP2RegionXDB 解析 xdb：头 256 字节（version u16 / indexPolicy u16 /
+// created u32 / startIndexPtr u32 / endIndexPtr u32，均小端），偏移 256 起
+// 是 512KiB 向量索引，段索引从 startIndexPtr 到 endIndexPtr，每段 14 字节：
+// startIP u32、endIP u32、dataLen u16、dataPtr u32（均小端）。region 字符串
+// v3 格式为 国家|省份|城市|ISP|iso-alpha2-code。只留 code 为 CN/HK/MO/TW 且
+// 能规范出省份的段，相邻同省合并，返回按 start 升序且不重叠的区间表。
+func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, err error) {
+	if len(blob) < 256+512*1024 {
+		return nil, time.Time{}, fmt.Errorf("xdb 文件过小（%d 字节）", len(blob))
+	}
+	ver := binary.LittleEndian.Uint16(blob[0:2])
+	created := binary.LittleEndian.Uint32(blob[4:8])
+	startPtr := int(binary.LittleEndian.Uint32(blob[8:12]))
+	endPtr := int(binary.LittleEndian.Uint32(blob[12:16]))
+	if ver < 2 || ver > 3 {
+		return nil, time.Time{}, fmt.Errorf("不支持的 xdb 版本 %d", ver)
+	}
+	if startPtr < 256 || endPtr < startPtr || endPtr >= len(blob) || (endPtr-startPtr)%14 != 0 {
+		return nil, time.Time{}, fmt.Errorf("xdb 段索引越界或损坏")
+	}
+	count := (endPtr-startPtr)/14 + 1
+	if count <= 0 || count > provinceDBMaxCount {
+		return nil, time.Time{}, fmt.Errorf("xdb 段数异常（%d）", count)
+	}
+	built = time.Unix(int64(created), 0)
+	out := make([]provinceRange, 0, count/4)
+	var prevEnd uint32
+	havePrev := false
+	for i := 0; i < count; i++ {
+		off := startPtr + i*14
+		sip := binary.LittleEndian.Uint32(blob[off : off+4])
+		eip := binary.LittleEndian.Uint32(blob[off+4 : off+8])
+		dlen := int(binary.LittleEndian.Uint16(blob[off+8 : off+10]))
+		dptr := int(binary.LittleEndian.Uint32(blob[off+10 : off+14]))
+		if sip > eip || dlen <= 0 || dptr < 0 || dptr+dlen > len(blob) {
+			return nil, time.Time{}, fmt.Errorf("xdb 第 %d 段索引损坏", i)
+		}
+		// 正常 xdb 段按 startIP 升序、互不重叠；坏数据重叠时裁掉重叠部分。
+		if havePrev && sip <= prevEnd {
+			if eip <= prevEnd {
+				continue
+			}
+			sip = prevEnd + 1
+		}
+		prevEnd = eip
+		havePrev = true
+		prov, ok := provinceFromIP2Region(blob[dptr:dptr+dlen], ver)
+		if !ok {
+			continue
+		}
+		idx := cnProvinceIndex[prov]
+		if n := len(out); n > 0 && out[n-1].prov == idx && sip <= out[n-1].end+1 {
+			if eip > out[n-1].end {
+				out[n-1].end = eip
+			}
+			continue
+		}
+		out = append(out, provinceRange{start: sip, end: eip, prov: idx})
+	}
+	if len(out) == 0 {
+		return nil, time.Time{}, fmt.Errorf("xdb 里没有中国分省数据")
+	}
+	if !sort.SliceIsSorted(out, func(i, j int) bool { return out[i].start < out[j].start }) {
+		return nil, time.Time{}, fmt.Errorf("xdb 分省区间顺序异常")
+	}
+	return out, built, nil
+}
+
+// provinceFromIP2Region 从一条 region 字符串取规范省份：
+// v3：国家|省份|城市|ISP|iso（中国全中文，含港澳台，iso 都是 CN）；
+// v2（老库）：中国|区域|省份|城市|ISP。
+func provinceFromIP2Region(region []byte, ver uint16) (string, bool) {
+	parts := strings.Split(string(region), "|")
+	if len(parts) < 5 {
+		return "", false
+	}
+	var code, raw string
+	if ver >= 3 {
+		code = strings.ToUpper(strings.TrimSpace(parts[4]))
+		raw = parts[1]
+		if code == "" && strings.HasPrefix(parts[0], "中国") {
+			code = "CN"
+		}
+	} else {
+		if parts[0] != "中国" {
+			return "", false
+		}
+		code = "CN"
+		raw = parts[2]
+	}
+	switch code {
+	case "HK":
+		return "香港", true
+	case "MO":
+		return "澳门", true
+	case "TW":
+		return "台湾", true
+	case "CN":
+		if p := normalizeCNProvince(raw); p != "" {
+			return p, true
+		}
+		// 老库里港澳台可能标在中国、省份字段为空，按区域/城市兜底一次。
+		if ver < 3 {
+			if p := normalizeCNProvince(parts[3]); p != "" {
+				return p, true
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// ---- 离线库下载 / 刷新 ----
+
+// 真实拉取源（按顺序尝试，成功一个即停）。
+var provinceDBSources = []string{
+	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+}
+
+var (
+	// provinceFetch 可被单测替换成固定样本。
+	provinceFetch = defaultProvinceFetch
+	// 校验阈值：单测里会调小。
+	provinceDBMinRanges    = 5000
+	provinceDBMinProvinces = 30
+	// 新数据段数低于旧数据这个百分比时拒绝替换（防上游临时出错把库弄残）。
+	provinceDBMaxShrinkPct = 70
+	// 离线库多少天没更新算过期（后台自动刷新）。
+	provinceDBStaleAfter = 7 * 24 * time.Hour
+
+	provinceRefreshBusy atomic.Bool
+	provinceRefreshMu   sync.Mutex
+	provinceLastErr     struct {
+		mu  sync.Mutex
+		msg string
+	}
+)
+
+func setProvinceLastErr(msg string) {
+	provinceLastErr.mu.Lock()
+	provinceLastErr.msg = msg
+	provinceLastErr.mu.Unlock()
+}
+
+func getProvinceLastErr() string {
+	provinceLastErr.mu.Lock()
+	defer provinceLastErr.mu.Unlock()
+	return provinceLastErr.msg
+}
+
+// provinceDBStatus 是 /api/nodes 里的 province_db 状态摘要。
+type provinceDBStatus struct {
+	Loaded     bool   `json:"loaded"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+	Count      int    `json:"count"`
+	BuiltAt    string `json:"built_at,omitempty"`
+	Stale      bool   `json:"stale,omitempty"`
+	Refreshing bool   `json:"refreshing,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
+	LoadErr    string `json:"load_err,omitempty"`
+}
+
+func provinceDBStatusNow() provinceDBStatus {
+	st := provinceDBStatus{Refreshing: provinceRefreshBusy.Load(), LastError: getProvinceLastErr()}
+	db := provinceDBCurrent()
+	if db == nil {
+		return st
+	}
+	if db.loaded {
+		st.Loaded = true
+		st.Count = len(db.ranges)
+		st.UpdatedAt = db.updated.In(time.Local).Format(time.RFC3339)
+		if !db.built.IsZero() {
+			st.BuiltAt = db.built.In(time.Local).Format(time.RFC3339)
+		}
+		st.Stale = time.Since(db.updated) > provinceDBStaleAfter
+	} else {
+		st.LoadErr = db.loadErr
+	}
+	return st
+}
+
+func provinceSourceHost(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return raw
+}
+
+func defaultProvinceFetch(ctx context.Context, raw string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "fanout-province-db/1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	const maxSize = 32 << 20
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) > maxSize {
+		return nil, fmt.Errorf("离线库文件过大")
+	}
+	return blob, nil
+}
+
+func validateProvinceDBRanges(ranges []provinceRange, old *provinceDBState) error {
+	if len(ranges) < provinceDBMinRanges {
+		return fmt.Errorf("离线分省库数据段数过少（%d）", len(ranges))
+	}
+	seen := map[uint8]bool{}
+	for _, r := range ranges {
+		seen[r.prov] = true
+	}
+	if len(seen) < provinceDBMinProvinces {
+		return fmt.Errorf("离线分省库覆盖省份过少（%d 个）", len(seen))
+	}
+	if old != nil && old.loaded && len(old.ranges) > 0 && len(ranges)*100 < len(old.ranges)*provinceDBMaxShrinkPct {
+		return fmt.Errorf("离线分省库段数明显变少（%d → %d），保留旧数据", len(old.ranges), len(ranges))
+	}
+	return nil
+}
+
+// refreshProvinceDB 拉取最新 xdb、解析校验后原子替换离线库；失败保留旧文件。
+func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
+	if !provinceRefreshBusy.CompareAndSwap(false, true) {
+		return provinceDBStatusNow(), fmt.Errorf("离线分省库正在更新中，请稍候")
+	}
+	defer provinceRefreshBusy.Store(false)
+	provinceRefreshMu.Lock()
+	defer provinceRefreshMu.Unlock()
+
+	var lastErr error
+	for _, src := range provinceDBSources {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		blob, err := provinceFetch(ctx, src)
+		if err != nil {
+			lastErr = fmt.Errorf("%s 拉取失败：%v", provinceSourceHost(src), err)
+			continue
+		}
+		ranges, built, err := parseIP2RegionXDB(blob)
+		if err != nil {
+			lastErr = fmt.Errorf("%s 数据无效：%v", provinceSourceHost(src), err)
+			continue
+		}
+		if err := validateProvinceDBRanges(ranges, provinceDBCurrent()); err != nil {
+			lastErr = err
+			continue
+		}
+		updated := time.Now()
+		data := encodeProvinceDB(updated, built, ranges)
+		if err := writeFileAtomic(provinceDBPath(), data, 0600); err != nil {
+			lastErr = fmt.Errorf("写入离线分省库失败：%v", err)
+			continue
+		}
+		// 写成功立即作废内存缓存（同一 mtime 粒度下也能读到新库）。
+		invalidateProvinceDBCache()
+		setProvinceLastErr("")
+		return provinceDBStatusNow(), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("离线分省库更新失败")
+	}
+	setProvinceLastErr(lastErr.Error())
+	return provinceDBStatusNow(), lastErr
+}
+
+// provinceAutoRefreshGate 限频：自动刷新失败后最多每小时重试一次。
+var provinceAutoRefreshGate rateGate
+
+// maybeAutoRefreshProvinceDB 后台低频检查：有节点开了省份限制，且离线库没加载
+// 或超过 7 天没更新，就异步刷新（不阻塞轮询）。
+func maybeAutoRefreshProvinceDB() {
+	if len(nodeAllowedProvinces()) == 0 {
+		return
+	}
+	st := provinceDBStatusNow()
+	if st.Loaded && !st.Stale {
+		return
+	}
+	if st.Refreshing {
+		return
+	}
+	if !provinceAutoRefreshGate.allow(time.Hour) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		if _, err := refreshProvinceDB(ctx); err != nil {
+			log.Printf("离线分省库自动更新失败: %v", err)
+		}
+	}()
+}
+
+// purged 删除节点时清 node_provinces（与 purgeNodeIPLimit 一起调用）。
+func purgeNodeProvincesLocked(st *userLimitStore, file string) bool {
+	if _, ok := st.NodeProvinces[file]; !ok {
+		return false
+	}
+	delete(st.NodeProvinces, file)
+	return true
+}
+
+// ---- 在线兜底（异步 + 缓存） ----
+
+type onlineProvinceResult struct {
+	ok       bool   // 查询成功（false = 失败/无结果，按 fail-open 放行）
+	country  string // CN / HK / MO / TW / US ...
+	province string // 规范省份简称（CN 省份未知时为空）
+}
+
+type onlineProvCacheEntry struct {
+	res     onlineProvinceResult
+	expires time.Time
+}
+
+type provinceGeoProvider struct {
+	name  string
+	url   func(ip string) string
+	parse func([]byte) onlineProvinceResult
+}
+
+var (
+	// provinceNow 可被单测替换，验证 TTL 与退避。
+	provinceNow = time.Now
+	// provinceOnlineFetch 可被单测替换成固定响应（按 URL 区分）。
+	provinceOnlineFetch = defaultProvinceOnlineFetch
+)
+
+const (
+	provinceOnlineFailTTL = 5 * time.Minute
+	provinceOnlineMaxJobs = 512
+	provinceOnlineTimeout = 4 * time.Second
+	provinceOnlineMaxBody = 64 << 10
+	provinceOnlineWorkers = 8
+)
+
+// 成功缓存 TTL 与条数上限做成变量：单测里会调小/调短。
+var (
+	provinceOnlineCacheTTL = 24 * time.Hour
+	provinceOnlineCacheMax = 4096
+)
+
+// 在线源：优先 UTF-8 JSON、免 Key。pconline 返回 GBK（不引入 x/text，跳过）。
+var provinceOnlineProviders = []provinceGeoProvider{
+	{
+		name: "ipwho.is",
+		url:  func(ip string) string { return "https://ipwho.is/" + url.PathEscape(ip) + "?lang=zh-CN" },
+		parse: func(blob []byte) onlineProvinceResult {
+			var d struct {
+				Success     bool   `json:"success"`
+				CountryCode string `json:"country_code"`
+				Region      string `json:"region"`
+			}
+			if json.Unmarshal(blob, &d) != nil || !d.Success {
+				return onlineProvinceResult{}
+			}
+			return geoToProvinceResult(d.CountryCode, d.Region)
+		},
+	},
+	{
+		name: "ip-api.com",
+		url: func(ip string) string {
+			return "http://ip-api.com/json/" + url.PathEscape(ip) + "?lang=zh-CN&fields=status,countryCode,regionName"
+		},
+		parse: func(blob []byte) onlineProvinceResult {
+			var d struct {
+				Status      string `json:"status"`
+				CountryCode string `json:"countryCode"`
+				RegionName  string `json:"regionName"`
+			}
+			if json.Unmarshal(blob, &d) != nil || d.Status != "success" {
+				return onlineProvinceResult{}
+			}
+			return geoToProvinceResult(d.CountryCode, d.RegionName)
+		},
+	},
+}
+
+var provinceOnline struct {
+	mu       sync.Mutex
+	entries  map[string]*onlineProvCacheEntry
+	inflight map[string]bool
+}
+
+var (
+	provinceOnlineSem     = make(chan struct{}, provinceOnlineWorkers)
+	provinceOnlinePending atomic.Int32
+)
+
+func defaultProvinceOnlineFetch(ctx context.Context, raw string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, provinceOnlineTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, provinceOnlineMaxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(blob) > provinceOnlineMaxBody {
+		return nil, fmt.Errorf("响应过大")
+	}
+	return blob, nil
+}
+
+func geoToProvinceResult(countryCode, region string) onlineProvinceResult {
+	cc := strings.ToUpper(strings.TrimSpace(countryCode))
+	switch cc {
+	case "HK":
+		return onlineProvinceResult{ok: true, country: "HK", province: "香港"}
+	case "MO":
+		return onlineProvinceResult{ok: true, country: "MO", province: "澳门"}
+	case "TW":
+		return onlineProvinceResult{ok: true, country: "TW", province: "台湾"}
+	case "CN":
+		return onlineProvinceResult{ok: true, country: "CN", province: normalizeCNProvince(region)}
+	case "":
+		return onlineProvinceResult{}
+	default:
+		return onlineProvinceResult{ok: true, country: cc}
+	}
+}
+
+func fetchOnlineProvince(ctx context.Context, ip string) onlineProvinceResult {
+	for _, p := range provinceOnlineProviders {
+		if ctx.Err() != nil {
+			break
+		}
+		blob, err := provinceOnlineFetch(ctx, p.url(ip))
+		if err != nil {
+			continue
+		}
+		if res := p.parse(blob); res.ok {
+			return res
+		}
+	}
+	return onlineProvinceResult{}
+}
+
+func onlineCacheGet(ip string, now time.Time) (onlineProvinceResult, bool) {
+	provinceOnline.mu.Lock()
+	defer provinceOnline.mu.Unlock()
+	e := provinceOnline.entries[ip]
+	if e == nil || !now.Before(e.expires) {
+		return onlineProvinceResult{}, false
+	}
+	return e.res, true
+}
+
+func onlineCachePut(ip string, res onlineProvinceResult, now time.Time) {
+	provinceOnline.mu.Lock()
+	defer provinceOnline.mu.Unlock()
+	if provinceOnline.entries == nil {
+		provinceOnline.entries = map[string]*onlineProvCacheEntry{}
+	}
+	ttl := provinceOnlineCacheTTL
+	if !res.ok {
+		ttl = provinceOnlineFailTTL
+	}
+	if _, exists := provinceOnline.entries[ip]; !exists && len(provinceOnline.entries) >= provinceOnlineCacheMax {
+		for k, v := range provinceOnline.entries {
+			if !now.Before(v.expires) {
+				delete(provinceOnline.entries, k)
+			}
+		}
+		for len(provinceOnline.entries) >= provinceOnlineCacheMax {
+			var oldK string
+			var oldE time.Time
+			for k, v := range provinceOnline.entries {
+				if oldK == "" || v.expires.Before(oldE) {
+					oldK, oldE = k, v.expires
+				}
+			}
+			delete(provinceOnline.entries, oldK)
+		}
+	}
+	provinceOnline.entries[ip] = &onlineProvCacheEntry{res: res, expires: now.Add(ttl)}
+}
+
+// queueOnlineProvinceLookup 异步在线查询（in-flight 去重、并发上限 8、
+// 待处理任务上限防刷）。当前轮不等待，结果写缓存供下一轮判定。
+func queueOnlineProvinceLookup(ip string) {
+	provinceOnline.mu.Lock()
+	if provinceOnline.inflight == nil {
+		provinceOnline.inflight = map[string]bool{}
+	}
+	if provinceOnline.inflight[ip] || provinceOnlinePending.Load() >= provinceOnlineMaxJobs {
+		provinceOnline.mu.Unlock()
+		return
+	}
+	provinceOnline.inflight[ip] = true
+	provinceOnline.mu.Unlock()
+	provinceOnlinePending.Add(1)
+	go func() {
+		defer provinceOnlinePending.Add(-1)
+		defer func() {
+			provinceOnline.mu.Lock()
+			delete(provinceOnline.inflight, ip)
+			provinceOnline.mu.Unlock()
+		}()
+		provinceOnlineSem <- struct{}{}
+		defer func() { <-provinceOnlineSem }()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*provinceOnlineTimeout+time.Second)
+		defer cancel()
+		res := fetchOnlineProvince(ctx, ip)
+		onlineCachePut(ip, res, provinceNow())
+	}()
+}
+
+// ---- 判定 ----
+
+// skipProvinceCheck 这些来源不判定（直接放行）：无效、回环、私网、链路本地、
+// 未指定、组播（来源 IP 已被剥掉或不是公网客户端，与节点 IP 限制同口径）。
+func skipProvinceCheck(a netip.Addr) bool {
+	if !a.IsValid() {
+		return true
+	}
+	a = a.Unmap()
+	return a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+		a.IsUnspecified() || a.IsMulticast() || a.IsInterfaceLocalMulticast()
+}
+
+func provinceAllowed(prov string, allowed []string) bool {
+	for _, p := range allowed {
+		if p == prov {
+			return true
+		}
+	}
+	return false
+}
+
+// provinceVerdict 判断一个来源 IP 是否该踢。
+//   - 离线命中：省份在允许列表 → 放行，否则踢；
+//   - 离线未命中：查在线缓存。成功且非 CN/HK/MO/TW → 踢；成功且 CN/HK/MO/TW →
+//     省份未知放行，否则按允许列表判定；失败 → 放行（fail-open）；没缓存 →
+//     入队异步查询，当前轮放行。
+func provinceVerdict(ipStr string, allowed []string) (kick bool, reason string) {
+	if len(allowed) == 0 {
+		return false, ""
+	}
+	a, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil || skipProvinceCheck(a) {
+		return false, ""
+	}
+	a = a.Unmap()
+	if country, prov, ok := lookupProvinceOffline(a); ok {
+		if provinceAllowed(prov, allowed) {
+			return false, ""
+		}
+		return true, country + "/" + prov
+	}
+	key := a.String()
+	now := provinceNow()
+	if res, hit := onlineCacheGet(key, now); hit {
+		if !res.ok {
+			return false, ""
+		}
+		switch res.country {
+		case "CN", "HK", "MO", "TW":
+			if res.province == "" || provinceAllowed(res.province, allowed) {
+				return false, ""
+			}
+			return true, res.country + "/" + res.province
+		default:
+			return true, res.country
+		}
+	}
+	queueOnlineProvinceLookup(key)
+	return false, ""
+}
+
+// provinceLimitKicks 从一轮连接表里算出要踢的连接 ID（按节点 tag 对应允许省份）。
+func provinceLimitKicks(conns []clashConn, allowedByTag map[string][]string) []string {
+	if len(allowedByTag) == 0 {
+		return nil
+	}
+	kickSet := map[string]bool{}
+	for _, c := range conns {
+		allowed := allowedByTag[c.Node]
+		if len(allowed) == 0 || c.ID == "" || c.SourceIP == "" {
+			continue
+		}
+		if kick, _ := provinceVerdict(c.SourceIP, allowed); kick {
+			kickSet[c.ID] = true
+		}
+	}
+	if len(kickSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(kickSet))
+	for id := range kickSet {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ---- HTTP ----
+
+// apiNodeProvinces 设置节点的省份白名单（POST {file, provinces}）。
+func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var in struct {
+		File      string   `json:"file"`
+		Provinces []string `json:"provinces"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "province_db": provinceDBStatusNow()})
+		return
+	}
+	err := setNodeProvinces(in.File, in.Provinces)
+	detail := in.File
+	if err == nil {
+		if norm := nodeAllowedProvincesOf(in.File); len(norm) > 0 {
+			detail += " → " + strings.Join(norm, ",")
+		} else {
+			detail += " → 关闭"
+		}
+	}
+	recordOp("连接限制", detail, err)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": provinceDBStatusNow()})
+		return
+	}
+	resp := map[string]any{"ok": true, "province_db": provinceDBStatusNow()}
+	if n, _, nerr := loadNode(in.File); nerr == nil {
+		resp["node"] = n
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// apiNodeProvincesRefresh 手动更新离线分省库。
+func apiNodeProvincesRefresh(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	defer cancel()
+	st, err := refreshProvinceDB(ctx)
+	detail := fmt.Sprintf("%d 段", st.Count)
+	if err != nil {
+		detail = "失败：" + err.Error()
+	}
+	recordOp("更新离线省库", detail, err)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "province_db": st})
+}

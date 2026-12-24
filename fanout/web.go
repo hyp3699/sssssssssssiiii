@@ -729,6 +729,61 @@ const indexTemplate = `<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="nodeport">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="nodeporttitle">修改端口</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="nodeport" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body" id="nodeportbody"></div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="nodeport">取消</button>
+      <button class="primary" id="nPortNewSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="nodefw">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="nfwtitle">端口管理</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="nodefw" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body" id="nfwbody"></div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="nodefw">关闭</button>
+      <button class="primary" id="nfwSave">保存并放行</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="nodeprov">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="nodeprovtitle">连接限制</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="nodeprov" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body" id="nodeprovbody"></div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="nodeprov">取消</button>
+      <button id="nProvClear">清空</button>
+      <button class="primary" id="nProvSave">保存</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="cdnbox">
   <div class="sheet">
     <div class="head">

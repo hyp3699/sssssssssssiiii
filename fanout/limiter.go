@@ -88,12 +88,20 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 			speeds[n] = map[string]any{"speed": ipLimitPlaceholderSpeed, "mode": "bidirectional"}
 		}
 	}
-	// 节点总 IP 上限：受限节点的入站 tag（route 的 inbound 规则与
-	// 内核 inbound_ip_limits 都按 tag 认）。一个 tag 都解析不出来
-	// （节点文件已删等）就没有可送进 limiter 的流量，不生成占位。
+	// 节点级限制：节点总 IP 上限（inbound_ip_limits）与省份白名单
+	// （node_provinces，只进 inbound 规则与占位名单，不写假的
+	// inbound_ip_limits）都按入站 tag 送进 limiter。
 	nodeLimitsByTag := nodeIPLimitsByTag(confDir)
-	nodeTags := make([]string, 0, len(nodeLimitsByTag))
+	provByTag := nodeProvincesByTagFor(confDir)
+	tagSet := map[string]bool{}
 	for tag := range nodeLimitsByTag {
+		tagSet[tag] = true
+	}
+	for tag := range provByTag {
+		tagSet[tag] = true
+	}
+	nodeTags := make([]string, 0, len(tagSet))
+	for tag := range tagSet {
 		nodeTags = append(nodeTags, tag)
 	}
 	sort.Strings(nodeTags)
@@ -274,11 +282,18 @@ func nodeIPLimitsByTag(confDir string) map[string]int {
 	return out
 }
 
-// nodeLimitedNodeUsers 返回设了节点总 IP 上限的入站文件里的全部用户名
+// nodeLimitedNodeUsers 返回设了节点总 IP 上限或省份白名单的入站文件里的全部用户名
 // （占位进 limiter 的 users 策略名单用，见 buildLimiterDoc）。
 func nodeLimitedNodeUsers(confDir string) map[string]bool {
 	out := map[string]bool{}
+	files := map[string]bool{}
 	for file := range nodeIPLimits() {
+		files[file] = true
+	}
+	for file := range nodeAllowedProvinces() {
+		files[file] = true
+	}
+	for file := range files {
 		var doc map[string]any
 		if readJSONFile(filepath.Join(confDir, file), &doc) != nil || doc == nil {
 			continue

@@ -103,6 +103,9 @@ type userLimitStore struct {
 	Users map[string]*userLimitEntry `json:"users"`
 	// Nodes 是节点 IP 限制：入站文件名 → 整个节点同时在线 IP 总上限（0/缺失 = 不限）。
 	Nodes map[string]int `json:"nodes,omitempty"`
+	// NodeProvinces 是节点连接限制（中国省份白名单）：入站文件名 → 规范省份简称列表；
+	// 空/缺失 = 不限（见 node_province.go）。
+	NodeProvinces map[string][]string `json:"node_provinces,omitempty"`
 }
 
 // userLimitsPath 是到期/IP 限制存储（与限速/流量同在 user_manager 下）。
@@ -113,7 +116,7 @@ func userLimitsPath() string {
 var userLimitMu sync.Mutex
 
 func loadUserLimits() *userLimitStore {
-	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{}}
+	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{}, NodeProvinces: map[string][]string{}}
 	blob, err := os.ReadFile(userLimitsPath())
 	if err != nil {
 		return st
@@ -123,6 +126,9 @@ func loadUserLimits() *userLimitStore {
 	}
 	if st.Nodes == nil {
 		st.Nodes = map[string]int{}
+	}
+	if st.NodeProvinces == nil {
+		st.NodeProvinces = map[string][]string{}
 	}
 	return st
 }
@@ -324,12 +330,14 @@ func setNodeIPLimit(file string, limit int) error {
 	return nil
 }
 
-// purgeNodeIPLimit 删节点时清掉其 IP 限制记录，不留孤儿。
+// purgeNodeIPLimit 删节点时清掉其 IP 限制与连接限制（省份白名单）记录，不留孤儿。
 func purgeNodeIPLimit(file string) {
 	userLimitMu.Lock()
 	defer userLimitMu.Unlock()
 	st := loadUserLimits()
-	if _, ok := st.Nodes[file]; !ok {
+	_, hasNode := st.Nodes[file]
+	hasProv := purgeNodeProvincesLocked(st, file)
+	if !hasNode && !hasProv {
 		return
 	}
 	delete(st.Nodes, file)
@@ -1603,6 +1611,11 @@ func ipLimitsConfigured() bool {
 			return true
 		}
 	}
+	for _, provs := range st.NodeProvinces {
+		if len(cleanProvinceNames(provs)) > 0 {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1615,7 +1628,8 @@ func pollIPLimits() bool {
 	}
 	limits := ipLimitedUsers()
 	nodeLimits := nodeLimitsByTag()
-	if len(limits) == 0 && len(nodeLimits) == 0 {
+	provAllowed := nodeProvincesByTag()
+	if len(limits) == 0 && len(nodeLimits) == 0 && len(provAllowed) == 0 {
 		// 限制挂在已删的节点上等情形：配置还在，但没有可判定的
 		// 分组，不拉连接表。
 		return true
@@ -1641,7 +1655,25 @@ func pollIPLimits() bool {
 	if resp.StatusCode != http.StatusOK {
 		return true
 	}
-	kick, online := ipLimitKicksTracked(parseClashConns(blob), limits, nodeLimits, globalIPSlots, time.Now())
+	conns := parseClashConns(blob)
+	kick, online := ipLimitKicksTracked(conns, limits, nodeLimits, globalIPSlots, time.Now())
+	if len(provAllowed) > 0 {
+		if pk := provinceLimitKicks(conns, provAllowed); len(pk) > 0 {
+			// 省份白名单踢的连接与 IP 上限踢的连接去重合并，复用同一个 DELETE。
+			set := map[string]bool{}
+			for _, id := range kick {
+				set[id] = true
+			}
+			for _, id := range pk {
+				set[id] = true
+			}
+			kick = kick[:0]
+			for id := range set {
+				kick = append(kick, id)
+			}
+			sort.Strings(kick)
+		}
+	}
 	onlineIPsCache.Lock()
 	onlineIPsCache.ips = online
 	onlineIPsCache.at = time.Now()
@@ -1704,6 +1736,7 @@ func startUserLimitLoop() {
 					}
 					syncTrustedSource()
 					syncSelfStealProxyForm()
+					maybeAutoRefreshProvinceDB()
 				case <-poll.C:
 					pollIPLimits()
 				}

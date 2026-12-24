@@ -435,7 +435,8 @@ async function loadNodes(quiet){
       const n = (d.nodes || []).find(x => x.file === nodeCur.file);
       if(n) nodeCur = Object.assign(nodeCur, {quick_on: n.quick_on, quick_domain: n.quick_domain,
         quick_last_fail: n.quick_last_fail,
-        port_ok: n.port_ok, cdn_domains: n.cdn_domains, links: n.links, hop_on: n.hop_on, hop_range: n.hop_range, obfs_on: n.obfs_on, obfs_type: n.obfs_type});
+        port_ok: n.port_ok, cdn_domains: n.cdn_domains, links: n.links, hop_on: n.hop_on, hop_range: n.hop_range, obfs_on: n.obfs_on, obfs_type: n.obfs_type,
+        allowed_provinces: n.allowed_provinces, province_limit_block: n.province_limit_block});
       if(n && $('#nQuickDom')) $('#nQuickDom').textContent = n.quick_domain || '还没有分配域名';
       if(n && $('#nQuickFail')) $('#nQuickFail').textContent = n.quick_last_fail || '';
       if(n && $('#nLinks')) $('#nLinks').textContent = (n.links || []).join('\n') || '（还没有链接文件）';
@@ -467,6 +468,10 @@ function nodeBadges(n){
   if(n.quick) out.push(tag(n.quick_on ? 'ok' : '', n.quick_on ? '隧道运行中' : '隧道已停止'));
   if((n.cdn_domains || []).length) out.push(tag('acc', 'CDN'));
   if(n.ip_limit) out.push(tag('acc', '节点设备连接数量上限 ' + n.ip_limit));
+  if((n.allowed_provinces || []).length){
+    const pv = n.allowed_provinces;
+    out.push(tag('acc', '仅 ' + pv[0] + (pv.length > 1 ? '等' + pv.length + '省' : '')));
+  }
   if(n.enc_on) out.push(tag('acc', 'VLESS 加密'));
   if(n.hop_on) out.push(tag('acc', '端口跳跃' + (n.hop_range ? ' ' + n.hop_range : '')));
   if(n.obfs_on) out.push(tag('acc', hy2ObfsName(n.obfs_type) + ' 混淆'));
@@ -799,6 +804,7 @@ async function openNodeSheet(file){
   if(d.error){ closeModal('nodesheet'); if(d.gone) loadNodes(true); return toast(d.error, true); }
   nodeCur = d.node;
   nodeCur.obfs_password = d.obfs_password || '';
+  nodeCur.province_db = d.province_db || null;
   await Promise.all([usersP, refreshNodeCertOpts(file)]);
   if(my !== nodeSheetSeq) return;
   $('#nodetitle').textContent = nodeCur.tag;
@@ -1059,9 +1065,15 @@ function nodeSheetHTML(n, config){
         + '<button class="primary" id="nIPLimitSave">保存</button></div>')
     + '</div></div>'
 
-    + ((n.quick || n.self_steal_mode === 'sni') ? '' : (('<div class="sec"><h3>修改端口</h3><div class="fgrp">'
-      + '<div class="rowbtn"><input id="nPort" type="text" inputmode="numeric" value="' + n.port + '" style="flex:1;min-width:110px">'
-      + '<button class="primary" id="nPortSave">保存</button></div></div></div>')))
+    + (n.quick ? '' : ('<div class="sec nactsec"><div class="nact3">'
+      + (n.self_steal_mode === 'sni'
+        ? '<button id="nPortOpen" disabled title="SNI 分流的偷自己节点对外端口固定 443，不能在这里改">修改端口</button>'
+        : '<button id="nPortOpen">修改端口</button>')
+      + '<button id="nFwOpen">端口管理</button>'
+      + '<button id="nProvOpen">连接限制</button>'
+      + '</div>'
+      + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接</div>' : '')
+      + '</div>'))
 
     + (n.self_steal ? ('<div class="sec"><h3>偷自己伪装站</h3>'
       + '<div id="nSelfStealBox"></div></div>') : '')
@@ -1163,6 +1175,7 @@ function bindNodeSheet(n){
       if(fresh.node){
         nodeCur = fresh.node;
         nodeCur.obfs_password = fresh.obfs_password || '';
+        nodeCur.province_db = fresh.province_db || null;
         await refreshNodeCertOpts(file);
         $('#nodebody').innerHTML = nodeSheetHTML(nodeCur, fresh.config || '');
         dselSyncAll($('#nodebody')); // 同 openNodeSheet：重建后面板里可能有新 select，同步增强
@@ -1213,11 +1226,9 @@ function bindNodeSheet(n){
     if(fail) return toast(fail, true);
     toast('凭据已全部换新'); openNodeSheet(file); loadNodes(true);
   };
-  if($('#nPortSave')) $('#nPortSave').onclick = e => {
-    const p = Number($('#nPort').value);
-    if(!p) return toast('端口要填数字', true);
-    run('/api/nodes/port', {file: file, port: p}, '端口已改', (e && e.currentTarget));
-  };
+  if($('#nPortOpen')) $('#nPortOpen').onclick = () => openNodePortBox(n);
+  if($('#nFwOpen')) $('#nFwOpen').onclick = () => openNodeFwBox(n);
+  if($('#nProvOpen')) $('#nProvOpen').onclick = () => openNodeProvBox(n);
   const sniRun = async (btn, v) => {
     if(n.self_steal && !(await confirmBox('切回普通 Reality？'))) return;
     run('/api/nodes/reality', {file, sni: v}, 'Reality 域名已改', btn);
@@ -1316,6 +1327,229 @@ function bindNodeSheet(n){
   $('#nCopyLinks').onclick = () => copy($('#nLinks').textContent);
   $('#nShowConfig').onclick = () => showNodeConfig(file);
   $('#nDelete').onclick = () => { closeModal('nodesheet'); deleteNodeUI(file); };
+}
+
+// ================= 节点「修改端口 / 端口管理 / 连接限制」三个弹窗 =================
+// 节点管理页的「修改端口」区块改成一行三个按钮（手机窄屏也三等分不换行），
+// 每个按钮打开一个弹窗：修改端口（/api/nodes/port）、端口管理（复用 /api/firewall）、
+// 连接限制（中国省份白名单，/api/nodes/provinces 与 /api/nodes/provinces/refresh）。
+
+// 34 个省级行政区规范简称，顺序与后端 cnProvinces 一致。
+var CN_PROVINCES = ['北京','天津','河北','山西','内蒙古','辽宁','吉林','黑龙江','上海','江苏','浙江','安徽','福建','江西','山东','河南','湖北','湖南','广东','广西','海南','重庆','四川','贵州','云南','西藏','陕西','甘肃','青海','宁夏','新疆','香港','澳门','台湾'];
+
+var nodePortCur = null;
+var nodeFwCur = null;
+var nodeFwData = {};
+var nodeProvCur = null;
+var nodeProvSel = new Set();
+var nodeProvDB = null;
+
+// ---- 修改端口 ----
+function nodePortBoxHTML(n){
+  return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>监听端口</h3><div class="fgrp">'
+    + '<label class="field"><span>新端口（1-65535）</span><input id="nPortNew" type="text" inputmode="numeric" value="' + esc(n.port || '') + '"></label>'
+    + '<div class="hintline">保存后会同步更新链接与订阅，并自动放行新端口、清理旧端口放行规则。</div></div></div>';
+}
+
+function openNodePortBox(n){
+  nodePortCur = n;
+  $('#nodeporttitle').textContent = '修改端口 · ' + (n.tag || n.file);
+  $('#nodeportbody').innerHTML = nodePortBoxHTML(n);
+  $('#nPortNewSave').onclick = async e => {
+    const p = Number(($('#nPortNew').value || '').trim());
+    if(!p) return toast('端口要填数字', true);
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/nodes/port', {file: n.file, port: p}));
+    if(d.error){
+      toast(d.error, true);
+      if(d.gone){ closeModal('nodeport'); closeModal('nodesheet'); loadNodes(true); }
+      return;
+    }
+    toast('端口已改');
+    closeModal('nodeport');
+    openNodeSheet(n.file);
+    loadNodes(true);
+  };
+  openModal('nodeport');
+}
+
+// ---- 端口管理（复用 /api/firewall：放行 / 关闭 / 协议 / 来源 IP 限制） ----
+function nodeExposedPort(n){ return (n.public_port && n.public_port > 0) ? n.public_port : n.port; }
+function nodeFwProtos(n){
+  const need = (n.kind === 'hysteria2' || n.kind === 'tuic' || n.kind === 'wireguard' || n.transport === 'quic') ? 'udp'
+    : (n.kind === 'xhttp-udp-tls' || n.kind === 'naiveproxy') ? 'both' : 'tcp';
+  return need === 'both' ? ['tcp', 'udp'] : [need];
+}
+function nodeFwEntry(fw, port){
+  return ((fw && fw.allowed) || []).find(x => x.port === port) || null;
+}
+
+function nodeFwBoxHTML(n, fw){
+  const port = nodeExposedPort(n);
+  const p = nodeFwEntry(fw, port);
+  const protos = nodeFwProtos(n);
+  let proto = 'both';
+  if(p && p.tcp && p.udp) proto = 'both';
+  else if(p && p.tcp) proto = 'tcp';
+  else if(p && p.udp) proto = 'udp';
+  else proto = protos.length === 2 ? 'both' : protos[0];
+  const curIP = p ? ((proto === 'udp' ? p.udp_ip : p.tcp_ip) || {}) : {};
+  const ipMode = (curIP && curIP.mode) || 'none';
+  const ips = ipMode === 'custom' ? (curIP.detail || '') : '';
+  const cdns = ipMode === 'cdn' ? fwCDNVendorsFromDetail(curIP.detail) : ['cloudflare', 'gcore', 'aws'];
+  const statusText = p
+    ? ((p.tcp ? 'TCP 已放行' : 'TCP 未放行') + ' · ' + (p.udp ? 'UDP 已放行' : 'UDP 未放行') + ' · IP 限制：' + fwIPModeText(p))
+    : '端口 ' + port + ' 还没放行';
+  const closeBtns = [];
+  if(p && p.tcp && p.udp) closeBtns.push('<button class="danger" id="nfwCloseBoth">关闭放行</button>');
+  if(p && p.tcp) closeBtns.push('<button class="danger" id="nfwCloseTCP">关闭 TCP</button>');
+  if(p && p.udp) closeBtns.push('<button class="danger" id="nfwCloseUDP">关闭 UDP</button>');
+  return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>端口 ' + port + '</h3>'
+    + '<div class="dlist"><div class="drow"><span class="grow">' + esc(statusText) + '</span></div></div>'
+    + (fw && fw.available === false ? '<div class="hintline bad">没有检测到 nftables，端口放行/限制可能不生效。</div>' : '')
+    + '</div>'
+    + (closeBtns.length ? '<div class="sec"><h3>关闭放行</h3><div class="rowbtn">' + closeBtns.join('') + '</div><div class="hintline">关闭后该协议不再放行（规则删除并保存）。</div></div>' : '')
+    + '<div class="sec"><h3>放行设置</h3>'
+    + fwAllowFormHTML('nfw', proto, ipMode, ips, cdns)
+    + '</div>';
+}
+
+function renderNodeFwBox(n, fw){
+  nodeFwData = fw || {};
+  const port = nodeExposedPort(n);
+  $('#nfwtitle').textContent = '端口管理 · ' + port;
+  $('#nfwbody').innerHTML = nodeFwBoxHTML(n, nodeFwData);
+  dselSyncAll($('#nfwbody'));
+  fwBindIPModeForm('nfw');
+  fwSetCDNWarn('nfw', nodeFwData.cdn || {});
+  const reload = async () => {
+    const r = await api('/api/firewall').catch(() => null);
+    renderNodeFwBox(n, (r && r.firewall) || {});
+    // 刷新底下的节点弹窗数据（端口放行角标），但不调用 openNodeSheet——
+    // 那会把 #nodesheet 重新 append 到 body 末尾，叠到端口管理弹窗上面。
+    if($('#nodesheet').classList.contains('open')){
+      try{
+        const d = await api('/api/nodes/detail?file=' + encodeURIComponent(n.file));
+        if(d && d.node && nodeCur && nodeCur.file === n.file){
+          nodeCur = d.node;
+          nodeCur.obfs_password = d.obfs_password || '';
+          nodeCur.province_db = d.province_db || null;
+          $('#nodebody').innerHTML = nodeSheetHTML(nodeCur, d.config || '');
+          dselSyncAll($('#nodebody'));
+          bindNodeSheet(nodeCur);
+        }
+      }catch(e){}
+    }
+    loadNodes(true);
+  };
+  const closeOne = async (proto, btn) => {
+    const label = proto === 'both' ? 'TCP+UDP' : proto.toUpperCase();
+    if(!(await confirmBox('关闭端口 ' + port + ' 的 ' + label + ' 放行？'))) return;
+    const r = await withBusy(btn, () => postJSON('/api/firewall', {action: 'close', port, proto}));
+    if(r.error) return toast(r.error, true);
+    toast('已关闭 ' + port + '/' + label);
+    reload();
+  };
+  if($('#nfwCloseTCP')) $('#nfwCloseTCP').onclick = e => closeOne('tcp', e && e.currentTarget);
+  if($('#nfwCloseUDP')) $('#nfwCloseUDP').onclick = e => closeOne('udp', e && e.currentTarget);
+  if($('#nfwCloseBoth')) $('#nfwCloseBoth').onclick = e => closeOne('both', e && e.currentTarget);
+  if($('#nfwSave')) $('#nfwSave').onclick = async e => {
+    const f = fwReadIPModeForm('nfw');
+    if(f.ipMode === 'custom' && !f.ips) return toast('“特定 IP”请至少填一个 IP，留空等于放行全网；不限制请改回“不限制”', true);
+    const r = await withBusy(e && e.currentTarget, () => postJSON('/api/firewall', {action: 'allow', port, proto: f.proto, ip_mode: f.ipMode, ips: f.ips, cdn: f.cdn}));
+    if(r.error) return toast(r.error, true);
+    toast('端口 ' + port + ' 已放行并保存' + fwCDNSyncText(r));
+    reload();
+  };
+}
+
+async function openNodeFwBox(n){
+  nodeFwCur = n;
+  $('#nfwtitle').textContent = '端口管理 · ' + nodeExposedPort(n);
+  $('#nfwbody').innerHTML = '<div class="hintline">正在读取防火墙状态…</div>';
+  openModal('nodefw');
+  let d;
+  try{ d = await api('/api/firewall'); }catch(e){ d = {error: String((e && e.message) || e)}; }
+  if(nodeFwCur !== n) return; // 已切到别的节点
+  if(d.error){ $('#nfwbody').innerHTML = '<div class="errline">' + esc(d.error) + '</div>'; return; }
+  renderNodeFwBox(n, d.firewall || {});
+}
+
+// ---- 连接限制（中国省份白名单） ----
+function provinceDBLine(db){
+  if(!db || !db.loaded){
+    return '离线分省库未下载：未命中在线复核，查不到默认放行' + ((db && db.load_err) ? '（' + db.load_err + '）' : '');
+  }
+  const t = String(db.updated_at || '').replace('T', ' ').slice(0, 16);
+  return '离线分省库已加载：' + (db.count || 0) + ' 个 IP 段' + (t ? ' · 更新于 ' + t : '') + (db.stale ? '（已超过 7 天，建议更新）' : '');
+}
+
+function nodeProvBoxHTML(n, selected, db){
+  db = db || n.province_db || {};
+  const sel = new Set(selected || []);
+  const block = n.province_limit_block || '';
+  const chips = CN_PROVINCES.map(p => '<button class="pchip' + (sel.has(p) ? ' on' : '') + '" data-prov="' + p + '"'
+    + (block ? ' disabled' : '') + '>' + p + '</button>').join('');
+  return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
+    + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db)) + '</div>'
+    + '<div class="rowbtn" style="margin-top:8px"><button id="nProvDBRefresh">更新离线库</button></div></div></div>'
+    + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
+    + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
+    + '<div class="provgrid">' + chips + '</div>'
+    + '<div class="hintline">只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。离线未命中会异步在线复核（缓存 24 小时），两边都查不到时默认放行；明确是非中国 IP 会断开。</div></div>';
+}
+
+function bindNodeProvChips(){
+  document.querySelectorAll('#nodeprovbody [data-prov]').forEach(b => {
+    b.onclick = () => {
+      const p = b.dataset.prov;
+      if(nodeProvSel.has(p)) nodeProvSel.delete(p); else nodeProvSel.add(p);
+      renderNodeProvBox();
+    };
+  });
+  const ref = $('#nProvDBRefresh');
+  if(ref) ref.onclick = async e => {
+    const btn = (e && e.currentTarget) || ref;
+    const r = await withBusy(btn, () => postJSON('/api/nodes/provinces/refresh', {}));
+    if(r && r.province_db) nodeProvDB = r.province_db;
+    if(r && r.error){ toast('更新离线库失败：' + r.error, true); renderNodeProvBox(); return; }
+    toast('离线分省库已更新');
+    renderNodeProvBox();
+  };
+}
+
+function renderNodeProvBox(){
+  const n = nodeProvCur; if(!n) return;
+  $('#nodeprovbody').innerHTML = nodeProvBoxHTML(n, Array.from(nodeProvSel), nodeProvDB || n.province_db || {});
+  bindNodeProvChips();
+  const save = $('#nProvSave');
+  if(save){
+    const block = n.province_limit_block || '';
+    const curCnt = (n.allowed_provinces || []).length;
+    // 被拦（WG / CDN 旧内核等）不能新开，但存量限制可以清空关闭
+    save.disabled = !!block && !(nodeProvSel.size === 0 && curCnt > 0);
+  }
+}
+
+function openNodeProvBox(n){
+  nodeProvCur = n;
+  nodeProvSel = new Set(n.allowed_provinces || []);
+  nodeProvDB = n.province_db || (typeof nodesState !== 'undefined' && nodesState.province_db) || null;
+  $('#nodeprovtitle').textContent = '连接限制 · ' + (n.tag || n.file);
+  renderNodeProvBox();
+  $('#nProvClear').onclick = () => { nodeProvSel = new Set(); renderNodeProvBox(); };
+  $('#nProvSave').onclick = async e => {
+    const cur = nodeProvCur;
+    const list = CN_PROVINCES.filter(p => nodeProvSel.has(p));
+    const r = await withBusy(e && e.currentTarget, () => postJSON('/api/nodes/provinces', {file: cur.file, provinces: list}));
+    if(r.error){ toast(r.error, true); return; }
+    toast(list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭');
+    if(r.province_db) nodeProvDB = r.province_db;
+    if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
+    closeModal('nodeprov');
+    openNodeSheet(cur.file);
+    loadNodes(true);
+  };
+  openModal('nodeprov');
 }
 
 // CDN/隧道弹窗里的操作：成功后关弹窗、刷新节点面板。

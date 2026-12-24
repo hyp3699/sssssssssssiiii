@@ -56,9 +56,25 @@ def build():
     # inbound 规则进 limiter 后内核 users 策略按 auth_user 找策略，
     # 名单外用户会被直接断开（与面板 buildLimiterDoc 同口径）。
     node_limits = limits.get("nodes", {}) if isinstance(limits, dict) else {}
+    # 连接限制（省份白名单 node_provinces）：只进 inbound 规则与占位名单，
+    # 不写假的 inbound_ip_limits（与面板 buildLimiterDoc 同口径）。
+    node_provinces = limits.get("node_provinces", {}) if isinstance(limits, dict) else {}
+    inbound_ip_limits = {}
+    province_tags = set()
+
+    def add_node_users(doc):
+        for ib in doc.get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            for u in ib.get("users") or []:
+                if not isinstance(u, dict):
+                    continue
+                name = u.get("name") or u.get("username")
+                if name and name not in users:
+                    users[name] = {"speed": "10000MB", "mode": "bidirectional"}
+
     # 节点总量上限换算成入站 tag（内核 inbound_ip_limits 与 route
     # 的 inbound 规则都按 tag 认，不认文件名），与面板同口径。
-    inbound_ip_limits = {}
     if isinstance(node_limits, dict):
         for fname, limit in node_limits.items():
             if int(limit or 0) <= 0:
@@ -67,17 +83,22 @@ def build():
             if not isinstance(doc, dict):
                 continue
             for ib in doc.get("inbounds") or []:
-                if not isinstance(ib, dict):
-                    continue
-                if ib.get("tag"):
+                if isinstance(ib, dict) and ib.get("tag"):
                     inbound_ip_limits[ib["tag"]] = int(limit)
-                for u in ib.get("users") or []:
-                    if not isinstance(u, dict):
-                        continue
-                    name = u.get("name") or u.get("username")
-                    if name and name not in users:
-                        users[name] = {"speed": "10000MB", "mode": "bidirectional"}
-    if inbound_ip_limits and "" not in users:
+            add_node_users(doc)
+    if isinstance(node_provinces, dict):
+        for fname, provs in node_provinces.items():
+            if not isinstance(provs, list) or not any(str(p).strip() for p in provs):
+                continue
+            doc = load(os.path.join(CONF_DIR, fname))
+            if not isinstance(doc, dict):
+                continue
+            for ib in doc.get("inbounds") or []:
+                if isinstance(ib, dict) and ib.get("tag"):
+                    province_tags.add(ib["tag"])
+            add_node_users(doc)
+    node_tags = sorted(set(inbound_ip_limits) | province_tags)
+    if node_tags and "" not in users:
         # 无 auth_user 的流量（Snell / SS 单用户等共享密钥入站）
         # 用户名是空串，要有一条空名占位策略才能进 limiter；
         # 空名不进 route 的 auth_user 规则（见下方）。
@@ -144,7 +165,6 @@ def build():
     # 没有节点限制时不生成 inbound 规则，与旧版一致。sniff 先行，
     # 内部域名分流要靠嗅探到的域名。
     named = [n for n in names if n]
-    node_tags = sorted(inbound_ip_limits)
     route_rules = []
     if named:
         route_rules.append({"auth_user": named, "action": "sniff"})
