@@ -39,8 +39,9 @@ func TestKernelProbeMarkers(t *testing.T) {
 }
 
 // 连接时 IP 限制字段生成：新内核下发 users[].ip_limit（用户级）
-// 与 inbound_ip_limits（节点级，按入站 tag 不是文件名）；
-// 旧内核一律不下发（unknown field 会 FATAL），占位名单照常。
+// 与 inbound_ip_limits（节点总量，按入站 tag 不是文件名）；
+// 旧内核一律不下发（unknown field 会 FATAL），inbound 规则与
+// 占位名单照常（轮询踢兜底）。
 func TestLimiterDocConnIPLimitFields(t *testing.T) {
 	lp := setupExpiryUser(t)
 	st := &userLimitStore{
@@ -55,7 +56,8 @@ func TestLimiterDocConnIPLimitFields(t *testing.T) {
 	doc := buildLimiterDoc(lp.ConfDir, nil)
 	blob, _ := json.Marshal(doc)
 	s := string(blob)
-	for _, want := range []string{`"name":"alice"`, `"ip_limit":2`, `"inbound_ip_limits":{"vless-1":3}`} {
+	for _, want := range []string{`"name":"alice"`, `"ip_limit":2`, `"inbound_ip_limits":{"vless-1":3}`,
+		`"inbound":["vless-1"],"outbound":"limit-users"`, `"name":""`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("新内核 limiter 文档缺 %s: %s", want, s)
 		}
@@ -84,8 +86,9 @@ func TestLimiterDocConnIPLimitFields(t *testing.T) {
 	if strings.Contains(s, "ip_limit") || strings.Contains(s, "inbound_ip_limits") {
 		t.Errorf("旧内核不应下发连接时限制字段: %s", s)
 	}
-	if !strings.Contains(s, `"name":"alice"`) || !strings.Contains(s, `"name":"bob"`) {
-		t.Errorf("旧内核占位名单应照常生成（轮询踢兜底认连接）: %s", s)
+	if !strings.Contains(s, `"name":"alice"`) || !strings.Contains(s, `"name":"bob"`) ||
+		!strings.Contains(s, `"inbound":["vless-1"],"outbound":"limit-users"`) {
+		t.Errorf("旧内核占位名单与 inbound 规则应照常生成（轮询踢兜底）: %s", s)
 	}
 }
 
@@ -120,16 +123,17 @@ func TestPythonSyncConnIPLimitFields(t *testing.T) {
 	}
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
 	s := run()
-	if !strings.Contains(s, `"ip_limit": 2`) || !strings.Contains(s, `"inbound_ip_limits"`) || !strings.Contains(s, `"vless-1": 3`) {
-		t.Errorf("python 新内核应生成连接时限制字段: %s", s)
+	if !strings.Contains(s, `"ip_limit": 2`) || !strings.Contains(s, `"inbound_ip_limits"`) || !strings.Contains(s, `"vless-1": 3`) ||
+		!strings.Contains(s, `"inbound": [`) || !strings.Contains(s, `"name": ""`) {
+		t.Errorf("python 新内核应生成连接时限制字段与 inbound 规则: %s", s)
 	}
 	writeFakeKernel(t, lp, "bandwidth-limiter")
 	s = run()
 	if strings.Contains(s, "ip_limit") {
 		t.Errorf("python 旧内核不应下发连接时限制字段: %s", s)
 	}
-	if !strings.Contains(s, `"name": "alice"`) {
-		t.Errorf("python 旧内核占位名单应照常: %s", s)
+	if !strings.Contains(s, `"name": "alice"`) || !strings.Contains(s, `"inbound": [`) {
+		t.Errorf("python 旧内核占位名单与 inbound 规则应照常: %s", s)
 	}
 }
 

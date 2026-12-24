@@ -270,7 +270,7 @@ type node struct {
 	QuickDomain   string          `json:"quick_domain"`             // 当前 trycloudflare 域名
 	QuickLastFail string          `json:"quick_last_fail"`          // 最后一次启动失败的原因（.lastfail）；没有为空
 	CDNDomains    []string        `json:"cdn_domains"`              // 链接里带 _cdn 的域名
-	IPLimit       int             `json:"ip_limit,omitempty"`       // 每用户同时在线 IP 上限，0 = 不限
+	IPLimit       int             `json:"ip_limit,omitempty"`       // 节点总 IP 上限（全节点合计），0 = 不限
 	IPLimitBlock  string          `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
 	IPLimitWarn   string          `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
 	ConnIPLimit   bool            `json:"conn_ip_limit,omitempty"`  // 内核支持连接时拒绝（false = 3 秒轮询踢兜底）

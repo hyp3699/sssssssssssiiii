@@ -466,7 +466,7 @@ function nodeBadges(n){
   else out.push(okT ? tag('ok', 'TCP 已放行') : tag('bad', '端口未放行'));
   if(n.quick) out.push(tag(n.quick_on ? 'ok' : '', n.quick_on ? '隧道运行中' : '隧道已停止'));
   if((n.cdn_domains || []).length) out.push(tag('acc', 'CDN'));
-  if(n.ip_limit) out.push(tag('acc', '每用户 IP 上限 ' + n.ip_limit));
+  if(n.ip_limit) out.push(tag('acc', '节点总 IP 上限 ' + n.ip_limit));
   if(n.enc_on) out.push(tag('acc', 'VLESS 加密'));
   if(n.hop_on) out.push(tag('acc', '端口跳跃' + (n.hop_range ? ' ' + n.hop_range : '')));
   if(n.obfs_on) out.push(tag('acc', hy2ObfsName(n.obfs_type) + ' 混淆'));
@@ -1047,7 +1047,7 @@ function nodeSheetHTML(n, config){
       ? '<div class="hintline">' + esc(n.ip_limit_block) + '</div>'
         + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled style="flex:1;min-width:110px">'
         + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>'
-      : '<div class="hintline">该节点上每个用户同时在线 IP 上限（0 不限）。' + (n.conn_ip_limit ? '超限的新连接在建立时直接拒绝，已有连接不踢（名额释放有 90 秒宽限）；' : '检测到超限后约 3 秒内断开超限 IP 的连接；') + '与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN / 隧道进来的流量认不出真实 IP，不受此限制。</div>'
+      : '<div class="hintline">整个节点同时在线 IP 总上限（0 不限）：该节点全部用户合计不同来源 IP 不超过这个数。注意存量数值含义已变——以前这里是每个用户的上限，现在数值不变、改按全节点合计生效，原来填的数可能需要调大。' + (n.conn_ip_limit ? '超限的新连接在建立时直接拒绝，已有连接不踢（名额释放有 90 秒宽限）；' : '检测到超限后约 3 秒内断开超限 IP 的连接；') + '与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN / 隧道进来的流量认不出真实 IP，不受此限制。</div>'
         + (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
         + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限" style="flex:1;min-width:110px">'
         + '<button class="primary" id="nIPLimitSave">保存</button></div>')
@@ -1192,7 +1192,7 @@ function bindNodeSheet(n){
     const v = $('#nIPLimit').value.trim();
     const limit = v === '' ? 0 : Number(v);
     if(!Number.isInteger(limit) || limit < 0 || limit > 100) return toast('IP 上限填 0-100（0 不限）', true);
-    run('/api/nodes/ip-limit', {file, ip_limit: limit}, limit ? '节点 IP 上限已保存' : '节点 IP 限制已关闭', (e && e.currentTarget));
+    run('/api/nodes/ip-limit', {file, ip_limit: limit}, limit ? '节点总 IP 上限已保存' : '节点 IP 限制已关闭', (e && e.currentTarget));
   };
   const all = document.querySelector('#nodebody [data-credall]');
   if(all) all.onclick = async () => {

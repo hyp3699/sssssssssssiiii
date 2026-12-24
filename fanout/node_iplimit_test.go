@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-// 节点 IP 限制判定：按「节点+用户」分组，与用户级叠加取严。
+// 节点 IP 限制判定：整个节点合计不同来源 IP（不分用户），
+// 与用户级叠加取严。
 func TestNodeIPLimitKicks(t *testing.T) {
 	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.Local)
 	conns := []clashConn{
-		// alice 在 vless-1 上 3 个 IP（节点上限 2 → 踢第 3 个）
+		// alice 在 vless-1 上 3 个 IP
 		{ID: "a1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base},
 		{ID: "a2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(time.Minute)},
 		{ID: "a3", User: "alice", Node: "vless-1", SourceIP: "3.3.3.3", Start: base.Add(2 * time.Minute)},
@@ -23,29 +24,53 @@ func TestNodeIPLimitKicks(t *testing.T) {
 		{ID: "t1", User: "alice", Node: "tuic-1", SourceIP: "1.1.1.1", Start: base},
 		{ID: "t2", User: "alice", Node: "tuic-1", SourceIP: "2.2.2.2", Start: base},
 		{ID: "t3", User: "alice", Node: "tuic-1", SourceIP: "3.3.3.3", Start: base},
-		// bob 在 vless-1 上 2 个 IP，上限内不踢
+		// bob 在 vless-1 上 2 个 IP：与 alice 合计 5 个不同 IP，
+		// 节点总量上限 2 只留最早的两个（1.1.1.1、9.9.9.9）
 		{ID: "b1", User: "bob", Node: "vless-1", SourceIP: "9.9.9.9", Start: base},
 		{ID: "b2", User: "bob", Node: "vless-1", SourceIP: "8.8.8.8", Start: base.Add(time.Minute)},
 	}
 	kick, _ := ipLimitKicks(conns, nil, map[string]int{"vless-1": 2})
-	if strings.Join(kick, ",") != "a3" {
-		t.Fatalf("节点上限应只踢 a3，实际 %v", kick)
-	}
-	// 叠加用户级上限 1：alice 全节点合计 3 个 IP，第 2、3 个 IP 的连接全踢
-	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 1}, map[string]int{"vless-1": 2})
-	joined := strings.Join(kick, ",")
-	for _, want := range []string{"a2", "a3", "t2", "t3"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("叠加用户级上限应踢 %s，实际 %v", want, kick)
-		}
-	}
-	if strings.Contains(joined, "b") {
-		t.Fatalf("bob 不应被踢: %v", kick)
-	}
-	// 节点上限比用户级严：用户级 3、节点 1 → vless-1 上每用户只留 1 个 IP
-	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 3}, map[string]int{"vless-1": 1})
 	if strings.Join(kick, ",") != "a2,a3,b2" {
-		t.Fatalf("节点上限更严时应踢 a2,a3,b2，实际 %v", kick)
+		t.Fatalf("节点总量上限 2 应踢 a2,a3,b2（跨用户合计），实际 %v", kick)
+	}
+	// 叠加用户级上限 1：alice 全节点合计 3 个 IP，第 2、3 个 IP 的
+	// 连接全踢；bob 仍被节点总量踢掉 b2
+	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 1}, map[string]int{"vless-1": 2})
+	if strings.Join(kick, ",") != "a2,a3,b2,t2,t3" {
+		t.Fatalf("叠加用户级上限应踢 a2,a3,b2,t2,t3，实际 %v", kick)
+	}
+	// 节点总量 1：vless-1 全节点只留最早 1 个 IP，其余用户全踢
+	kick, _ = ipLimitKicks(conns, map[string]int{"alice": 3}, map[string]int{"vless-1": 1})
+	if strings.Join(kick, ",") != "a2,a3,b1,b2" {
+		t.Fatalf("节点总量 1 应踢 a2,a3,b1,b2，实际 %v", kick)
+	}
+	// 同一 IP 多个用户共用只算一个名额
+	shared := []clashConn{
+		{ID: "s1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base},
+		{ID: "s2", User: "bob", Node: "vless-1", SourceIP: "1.1.1.1", Start: base.Add(time.Minute)},
+	}
+	if kick, _ := ipLimitKicks(shared, nil, map[string]int{"vless-1": 1}); len(kick) != 0 {
+		t.Fatalf("同 IP 多用户只算一个名额，不应踢: %v", kick)
+	}
+}
+
+// 无 auth_user 的连接（Snell / SS 单用户等共享密钥入站）也计入
+// 节点总量：靠 metadata.type 的节点 tag 认，不需要用户名。
+// 回环来源（真实 IP 被剥）不计入，与内核连接时判定同口径。
+func TestNodeTotalKicksNoAuthUser(t *testing.T) {
+	base := time.Date(2026, 12, 24, 19, 0, 0, 0, time.Local)
+	conns := []clashConn{
+		{ID: "n1", Node: "snell-1", SourceIP: "1.1.1.1", Start: base},
+		{ID: "n2", Node: "snell-1", SourceIP: "2.2.2.2", Start: base.Add(time.Minute)},
+		{ID: "n3", Node: "snell-1", SourceIP: "127.0.0.1", Start: base.Add(2 * time.Minute)},
+		{ID: "n4", Node: "shadowsocks-1", SourceIP: "3.3.3.3", Start: base},
+	}
+	kick, online := ipLimitKicks(conns, nil, map[string]int{"snell-1": 1, "shadowsocks-1": 1})
+	if strings.Join(kick, ",") != "n2" {
+		t.Fatalf("无用户名连接应计入节点总量只踢 n2，实际 %v", kick)
+	}
+	if len(online) != 0 {
+		t.Fatalf("无用户名连接不进每用户在线统计: %v", online)
 	}
 }
 
@@ -65,7 +90,9 @@ func TestParseClashConnsNode(t *testing.T) {
 	}
 }
 
-// 受限节点上的全部用户进 limiter 占位名单（认连接用）。
+// 受限节点上的全部用户进 limiter 占位名单（users 策略名单），
+// 另有 inbound sniff + inbound→limiter 规则送全部流量进 limiter、
+// 空名占位接无 auth_user 流量；空名不进 auth_user 规则。
 func TestLimiterDocIncludesNodeLimitedUsers(t *testing.T) {
 	lp := setupExpiryUser(t)
 	st := &userLimitStore{
@@ -82,10 +109,14 @@ func TestLimiterDocIncludesNodeLimitedUsers(t *testing.T) {
 	blob, _ := json.Marshal(doc)
 	s := string(blob)
 	// vless-1 上的 alice、bob 都要进；tuic-1 只有 alice（已在）
-	for _, want := range []string{`"name":"alice"`, `"name":"bob"`, `"auth_user":["alice"]`, `"auth_user":["bob"]`} {
+	for _, want := range []string{`"name":"alice"`, `"name":"bob"`, `"auth_user":["alice"]`, `"auth_user":["bob"]`,
+		`"name":""`, `"action":"sniff","inbound":["vless-1"]`, `"inbound":["vless-1"],"outbound":"limit-users"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("limiter 文档缺 %s: %s", want, s)
 		}
+	}
+	if strings.Contains(s, `"auth_user":[""]`) || strings.Contains(s, `"auth_user":["alice","bob",""]`) {
+		t.Errorf("空名占位不应进 auth_user 规则: %s", s)
 	}
 	if got := nodeIPLimitOf("vless-1.json"); got != 2 {
 		t.Fatalf("节点上限读回不对: %d", got)
@@ -100,8 +131,63 @@ func TestLimiterDocIncludesNodeLimitedUsers(t *testing.T) {
 	}
 }
 
-// 设置拦截：WG / CDN / 隧道 / Snell / SS 单用户不存假限制；
-// 无 limiter 内核明确报错；范围校验。
+// 只有无用户节点（Snell / SS 单用户）设节点总量、没有任何限速/
+// 用户级限制时，limiter 文档也要生成：空名占位 + inbound 规则把
+// 流量送进 limiter；新内核下发 inbound_ip_limits，旧内核不下发
+// 字段但规则与占位照常（轮询踢兜底）。无节点限制时回到 nil。
+func TestLimiterDocNodeTotalNoAuthNodes(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "snell-1.json",
+		`{"inbounds":[{"type":"snell","tag":"snell-1","listen":"::","listen_port":23458,"psk":"test-psk","version":6}]}`)
+	writeTestNode(t, lp, "shadowsocks-1.json",
+		`{"inbounds":[{"type":"shadowsocks","tag":"shadowsocks-1","listen":"::","listen_port":23459,"method":"none"}]}`)
+	// 分流规则：inbound 规则进 limiter 后，内部 route 复制应保留
+	// 域名分流与 final，不被 inbound→limiter 规则吞掉。
+	writeTestNode(t, lp, "route-test.json",
+		`{"outbounds":[{"type":"direct","tag":"direct"}],`+
+			`"route":{"rules":[{"inbound":["snell-1"],"domain_suffix":["example.com"],"outbound":"direct"}],"final":"direct"}}`)
+	st := &userLimitStore{
+		Users: map[string]*userLimitEntry{},
+		Nodes: map[string]int{"snell-1.json": 2, "shadowsocks-1.json": 3},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	doc := buildLimiterDoc(lp.ConfDir, nil)
+	if doc == nil {
+		t.Fatal("只有无用户节点总量限制时 limiter 文档不应为空")
+	}
+	blob, _ := json.Marshal(doc)
+	s := string(blob)
+	for _, want := range []string{`"name":""`, `"inbound_ip_limits":{"shadowsocks-1":3,"snell-1":2}`,
+		`"inbound":["shadowsocks-1","snell-1"],"outbound":"limit-users"`,
+		`"domain_suffix":["example.com"]`, `"final":"direct"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("新内核 limiter 文档缺 %s: %s", want, s)
+		}
+	}
+	if strings.Contains(s, "auth_user") {
+		t.Errorf("无用户时不应生成 auth_user 规则: %s", s)
+	}
+	writeFakeKernel(t, lp, "bandwidth-limiter")
+	doc = buildLimiterDoc(lp.ConfDir, nil)
+	blob, _ = json.Marshal(doc)
+	s = string(blob)
+	if strings.Contains(s, "inbound_ip_limits") {
+		t.Errorf("旧内核不应下发 inbound_ip_limits: %s", s)
+	}
+	if !strings.Contains(s, `"name":""`) || !strings.Contains(s, `"inbound":["shadowsocks-1","snell-1"]`) {
+		t.Errorf("旧内核 inbound 规则与空名占位应照常（轮询踢兜底）: %s", s)
+	}
+	_ = os.Remove(userLimitsPath())
+	if doc := buildLimiterDoc(lp.ConfDir, nil); doc != nil {
+		t.Fatalf("无限制时应返回 nil: %v", doc)
+	}
+}
+
+// 设置拦截：WG / CDN / 隧道 / SNI 分流不存假限制，Snell / SS 单
+// 用户已解禁；无 limiter 内核明确报错；范围校验。
 func TestSetNodeIPLimitGuards(t *testing.T) {
 	lp := setupExpiryUser(t)
 	_ = lp
@@ -127,14 +213,14 @@ func TestSetNodeIPLimitGuards(t *testing.T) {
 		n    *node
 		want string
 	}{
-		{&node{Kind: wgKind}, "WireGuard"},
+		{&node{Kind: wgKind}, "隧道内地址"},
 		{&node{Kind: "vless-ws", Quick: true}, "cf 隧道"},
 		{&node{Kind: "vless-ws", CDNDomains: []string{"cdn.example.com"}}, "CDN"},
 		{&node{Kind: "vless-ws", Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}}, "固定隧道"},
 		{&node{Kind: "vless-reality", SelfSteal: true, SelfStealMode: selfStealModeSNI}, "SNI 分流"},
-		{&node{Kind: "snell"}, "Snell"},
-		{&node{Kind: "shadowsocks", Method: "none"}, "单用户"},
-		{&node{Kind: "shadowsocks", Method: "2022-blake3-chacha20-poly1305"}, "单用户"},
+		{&node{Kind: "snell"}, ""},
+		{&node{Kind: "shadowsocks", Method: "none"}, ""},
+		{&node{Kind: "shadowsocks", Method: "2022-blake3-chacha20-poly1305"}, ""},
 		{&node{Kind: "vless-reality"}, ""},
 		{&node{Kind: "hysteria2"}, ""},
 		{&node{Kind: "shadowsocks", Method: "aes-256-gcm"}, ""},
@@ -154,9 +240,24 @@ func TestSetNodeIPLimitGuards(t *testing.T) {
 	if err := setNodeIPLimit("wireguard-1.json", 2); err == nil || !strings.Contains(err.Error(), "WireGuard") {
 		t.Fatalf("WG 节点设上限应报错，实际 %v", err)
 	}
+	// Snell / SS 单用户走完整设置路径不再被拦：测试环境无 limiter
+	// 内核，报错应是内核不支持而不是协议不支持，且不落盘。
+	writeTestNode(t, lp, "snell-1.json",
+		`{"inbounds":[{"type":"snell","tag":"snell-1","listen":"::","listen_port":23458,"psk":"test-psk","version":6}]}`)
+	writeTestNode(t, lp, "shadowsocks-1.json",
+		`{"inbounds":[{"type":"shadowsocks","tag":"shadowsocks-1","listen":"::","listen_port":23459,"method":"2022-blake3-chacha20-poly1305","password":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}`)
+	for _, file := range []string{"snell-1.json", "shadowsocks-1.json"} {
+		if err := setNodeIPLimit(file, 2); err == nil || !strings.Contains(err.Error(), "bandwidth-limiter") {
+			t.Fatalf("%s 解禁后应只因无 limiter 内核报错，实际 %v", file, err)
+		}
+		if got := nodeIPLimitOf(file); got != 0 {
+			t.Fatalf("%s 报错后不应落盘，实际 %d", file, got)
+		}
+	}
 }
 
-// 名额粘性：先到 IP 看视频连接不断换新，后来 IP 挂一条长连接，
+// 名额粘性（节点总量口径，名额按整个节点记、不分用户）：先到
+// IP 看视频连接不断换新，后来 IP（另一个用户）挂一条长连接，
 // 不能因为长连接「当前连接更老」占走名额把先到者踢掉（2026-12-24
 // 实测 bug：限制=1，先连的手机看视频，后连的长下载 40 秒没被踢）。
 func TestIPLimitStickySlot(t *testing.T) {
@@ -176,7 +277,7 @@ func TestIPLimitStickySlot(t *testing.T) {
 	// 应踢后来者
 	conns = []clashConn{
 		{ID: "p2", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base.Add(30 * time.Second)},
-		{ID: "x1", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
+		{ID: "x1", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
 	}
 	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(30*time.Second))
 	if strings.Join(kick, ",") != "x1" {
@@ -184,7 +285,7 @@ func TestIPLimitStickySlot(t *testing.T) {
 	}
 	// 先到 IP 消失超过保留时长后名额释放，后来 IP 转正不踢
 	conns = []clashConn{
-		{ID: "x2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
+		{ID: "x2", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
 	}
 	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(30*time.Second+ipSlotGrace+time.Second))
 	if len(kick) != 0 {

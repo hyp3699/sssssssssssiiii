@@ -30,15 +30,21 @@ package main
 // secret）；已有 clash_api 配置时沿用现有的。经 CDN / SNI 分流
 // 且来源 IP 被剥成 127.0.0.1 的节点认不出真实 IP，限制对它不生效。
 //
-// 节点 IP 限制（每用户在该节点上限）：同一份 user_limits.json 的
-// nodes 段按入站文件名存上限。连接属于哪个节点从 clash_api 的
-// metadata.type 认（"vless/vless-1" 后半段是入站 tag，v1.14.7
-// 本地实测）；受限节点上的全部用户都进 limiter 占位名单，
-// 否则没设用户级限制的人 matched rule 里没有用户名、认不出来。
+// 节点 IP 限制（整个节点总 IP 上限，2026-12-24 huang 拍板由
+// 「每用户在该节点上限」改过来，存量数值不变、直接按新语义生效）：
+// 同一份 user_limits.json 的 nodes 段按入站文件名存上限，该节点
+// 全部用户、无用户身份的流量合计不同来源 IP 不超过上限。连接属于
+// 哪个节点从 clash_api 的 metadata.type 认（"vless/vless-1" 后半段
+// 是入站 tag，v1.14.7 本地实测）；limiter 的 route 另有一条
+// inbound 规则把受限节点全部流量送进 limiter（见 limiter.go），
+// 内核 inbound_ip_limits 按 tag 判定节点总量，不需要 auth_user，
+// 所以 Snell / SS 单用户方法这类共享密钥入站也能设。受限节点上
+// 的全部用户仍进 limiter 占位名单（内核 users 策略按 auth_user
+// 找策略，名单外会被断开），无 auth_user 流量靠空名占位。
 // 与用户级限制叠加：两边都判定，任一超限就踢（实际取更严的）。
-// WireGuard（无 auth_user）、cf 隧道 / CDN / 固定隧道（来源 IP 是
-// Cloudflare 边缘）、SNI 分流偷自己（来源 IP 被剥）、Snell 与 SS
-// 单用户方法（无 users 数组）不生效，设置入口禁用并报错，不存假限制。
+// WireGuard（来源地址是隧道内 /32、认不出真实客户端 IP）、
+// cf 隧道 / CDN / 固定隧道（来源 IP 是 Cloudflare 边缘）、SNI 分流
+// 偷自己（来源 IP 被剥）不生效，设置入口禁用并报错，不存假限制。
 
 import (
 	"crypto/rand"
@@ -47,6 +53,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -91,7 +98,7 @@ type savedInboundUser struct {
 
 type userLimitStore struct {
 	Users map[string]*userLimitEntry `json:"users"`
-	// Nodes 是节点 IP 限制：入站文件名 → 每用户同时在线 IP 上限（0/缺失 = 不限）。
+	// Nodes 是节点 IP 限制：入站文件名 → 整个节点同时在线 IP 总上限（0/缺失 = 不限）。
 	Nodes map[string]int `json:"nodes,omitempty"`
 }
 
@@ -187,7 +194,7 @@ func ipLimitedUsers() map[string]int {
 	return out
 }
 
-// nodeIPLimits 返回节点 IP 限制（入站文件名 → 每用户上限）。
+// nodeIPLimits 返回节点 IP 限制（入站文件名 → 节点总 IP 上限）。
 func nodeIPLimits() map[string]int {
 	out := map[string]int{}
 	for file, limit := range loadUserLimits().Nodes {
@@ -198,28 +205,32 @@ func nodeIPLimits() map[string]int {
 	return out
 }
 
-// nodeIPLimitOf 取一个节点的每用户 IP 上限（0 = 不限）。
+// nodeIPLimitOf 取一个节点的总 IP 上限（0 = 不限）。
 func nodeIPLimitOf(file string) int {
 	return loadUserLimits().Nodes[file]
 }
 
-// nodeIPLimitBlockReason 节点为什么不能设 IP 限制（空 = 可以设）。
-// 来源 IP 认不出真实客户端、或没有 auth_user 身份的节点设了也不生效，
-// 入口禁用并说明，不存假限制。
+// nodeIPLimitBlockReason 节点为什么不能设节点总 IP 上限（空 = 可以设）。
+// 节点总量口径不需要 auth_user：Snell / Shadowsocks 单用户方法等
+// 共享密钥入站是普通 inbounds[] 入站，来源 IP 是真实客户端地址，
+// route 的 inbound 规则能把流量送进 limiter、clash_api 的
+// metadata.type 能认出节点 tag，所以解禁。只有来源 IP 认不出真实
+// 客户端的节点设了也不生效，入口禁用并说明，不存假限制。
 func nodeIPLimitBlockReason(n *node) string {
 	switch {
 	case n.Kind == wgKind:
-		return "WireGuard 没有用户名身份（auth_user），IP 限制不支持"
+		// WG 是 endpoint，流量进 route 后来源地址是隧道内地址
+		// （每 peer 一个 /32，见 wireguard.go buildWGDoc），不是
+		// 客户端真实 IP：数不同来源地址数的是活跃 peer 数，
+		// 同一 peer 换真实 IP 仍算一个、多个 peer 各算一个，
+		// 与「节点总 IP 上限」不是一回事，不能拿来冒充。
+		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点总 IP 上限不支持"
 	case n.Quick:
 		return "cf 隧道进来的来源 IP 是 Cloudflare 边缘地址，认不出真实 IP，IP 限制不支持"
 	case len(n.CDNDomains) > 0:
 		return "该节点已开 CDN，来源 IP 是 Cloudflare 边缘地址，认不出真实 IP，IP 限制不支持；关掉 CDN 后可设"
 	case n.SelfStealMode == selfStealModeSNI:
 		return "SNI 分流的偷自己节点来源 IP 被剥成 127.0.0.1，认不出真实 IP，IP 限制不支持"
-	case n.Kind == "snell":
-		return "Snell 没有用户数组（共享密钥），分不清用户，IP 限制不支持"
-	case n.Kind == "shadowsocks" && (n.Method == "none" || n.Method == "2022-blake3-chacha20-poly1305"):
-		return "该 Shadowsocks 方法是单用户（没有用户数组），分不清用户，IP 限制不支持"
 	}
 	for _, l := range n.Links {
 		if strings.Contains(l, "Tunnel-") {
@@ -229,7 +240,7 @@ func nodeIPLimitBlockReason(n *node) string {
 	return ""
 }
 
-// setNodeIPLimit 设置节点每用户 IP 上限（0 = 关闭）。与用户级限制
+// setNodeIPLimit 设置节点总 IP 上限（0 = 关闭）。与用户级限制
 // 同一档：检测+踢超限，需 -xhttp-limiter 内核，不支持直接报错。
 func setNodeIPLimit(file string, limit int) error {
 	if limit < 0 || limit > 100 {
@@ -276,8 +287,9 @@ func setNodeIPLimit(file string, limit int) error {
 		_ = syncLimiterAndReload()
 		return err
 	}
-	// 受限节点上的用户要进 limiter 占位名单认连接；已装的
-	// speed_limit_sync.py 同步到新版，否则 ExecReload 时会抹掉。
+	// 受限节点的流量要经 inbound 规则进 limiter（占位名单一并
+	// 生成）；已装的 speed_limit_sync.py 同步到新版，否则
+	// ExecReload 时会抹掉。
 	if layoutOverride == nil {
 		_ = installSpeedHook()
 	}
@@ -1290,9 +1302,10 @@ type ipSlotEntry struct {
 	lastSeen time.Time
 }
 
-// ipSlotTracker 跨轮询记住每个分组（用户 / 节点+用户）IP 占名额的
+// ipSlotTracker 跨轮询记住每个分组（用户 / 节点）IP 占名额的
 // 先后：先到的 IP 占名额，ipSlotGrace 内没再出现才释放；后来 IP
-// 不管单条连接挂多久都算超限。
+// 不管单条连接挂多久都算超限。节点分组的名额按整个节点记，
+// 不分用户。
 type ipSlotTracker struct {
 	mu     sync.Mutex
 	groups map[string][]ipSlotEntry
@@ -1345,11 +1358,21 @@ func (t *ipSlotTracker) allowed(key string, present []string, limit int, now tim
 }
 
 // ipLimitKicks 判定要踢的连接：用户级限制按用户分组（全节点合计），
-// 节点级限制按「节点 tag + 用户」分组（nodeLimits 以入站 tag 为键），
-// 两边都判定、任一超限就踢。返回要踢的连接 ID 与每用户当前在线
-// IP（界面显示用）。
+// 节点级限制按节点 tag 分组、整个节点合计不同来源 IP（nodeLimits
+// 以入站 tag 为键，不分用户，无 auth_user 的连接也计入），两边都
+// 判定、任一超限就踢。返回要踢的连接 ID 与每用户当前在线 IP
+// （界面显示用）。
 func ipLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[string]int) (kick []string, online map[string][]string) {
 	return ipLimitKicksTracked(conns, limits, nodeLimits, nil, time.Now())
+}
+
+// nodeTotalSourceUsable 节点总量判定认不认这个来源 IP：回环 /
+// 未指定地址说明真实来源已被剥掉（CDN、SNI 分流、本机反代），
+// 全部客户端共用一个桶，计入会把所有人一起锁死；与内核连接时
+// 判定同一口径（iplimit.go acquire 跳过 loopback/unspecified）。
+func nodeTotalSourceUsable(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && !parsed.IsLoopback() && !parsed.IsUnspecified()
 }
 
 // ipLimitKicksTracked 同 ipLimitKicks，tracker 非空时名额按先到先得
@@ -1357,15 +1380,16 @@ func ipLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[strin
 func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits map[string]int, tracker *ipSlotTracker, now time.Time) (kick []string, online map[string][]string) {
 	online = map[string][]string{}
 	byUser := map[string][]clashConn{}
-	byNodeUser := map[string][]clashConn{}
+	byNode := map[string][]clashConn{}
 	for _, c := range conns {
-		if c.User == "" || c.SourceIP == "" {
+		if c.SourceIP == "" {
 			continue
 		}
-		byUser[c.User] = append(byUser[c.User], c)
-		if c.Node != "" && nodeLimits[c.Node] > 0 {
-			key := c.Node + "\x00" + c.User
-			byNodeUser[key] = append(byNodeUser[key], c)
+		if c.User != "" {
+			byUser[c.User] = append(byUser[c.User], c)
+		}
+		if c.Node != "" && nodeLimits[c.Node] > 0 && nodeTotalSourceUsable(c.SourceIP) {
+			byNode[c.Node] = append(byNode[c.Node], c)
 		}
 	}
 	kickSet := map[string]bool{}
@@ -1380,11 +1404,10 @@ func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits ma
 			kickSet[id] = true
 		}
 	}
-	for key, list := range byNodeUser {
-		tag := strings.SplitN(key, "\x00", 2)[0]
+	for tag, list := range byNode {
 		var allowed map[string]bool
 		if tracker != nil {
-			allowed = tracker.allowed("n\x00"+key, sortedConnIPs(list), nodeLimits[tag], now)
+			allowed = tracker.allowed("n\x00"+tag, sortedConnIPs(list), nodeLimits[tag], now)
 		}
 		for _, id := range excessConnIDs(list, nodeLimits[tag], allowed) {
 			kickSet[id] = true
@@ -1397,8 +1420,11 @@ func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits ma
 	return kick, online
 }
 
-// nodeLimitsByTag 把节点 IP 限制（按文件名存）换算成按入站 tag 的
-// 映射（连接判定用）；节点文件已删的跳过。
+// nodeLimitsByTag 把节点总 IP 上限（按文件名存）换算成按入站 tag 的
+// 映射（轮询连接判定用，与 limiter 的 nodeIPLimitsByTag 同口径）；
+// 节点文件已删的跳过。WireGuard endpoint 不算：入口已禁用，手改
+// 存量也不该按隧道内地址误踢（limiter 那边只认 inbounds[]，WG
+// 本来就进不了 inbound 规则，两边保持一致）。
 func nodeLimitsByTag() map[string]int {
 	byFile := nodeIPLimits()
 	if len(byFile) == 0 {
@@ -1406,6 +1432,9 @@ func nodeLimitsByTag() map[string]int {
 	}
 	out := map[string]int{}
 	for _, a := range scanAdopted(panelPaths().ConfDir) {
+		if a.Type == wgKind {
+			continue
+		}
 		if limit := byFile[a.File]; limit > 0 {
 			out[a.Tag] = limit
 		}
@@ -1574,7 +1603,7 @@ func apiUserLimit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// apiNodeIPLimit 设置节点每用户 IP 上限（节点管理弹窗）。
+// apiNodeIPLimit 设置节点总 IP 上限（节点管理弹窗）。
 func apiNodeIPLimit(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return

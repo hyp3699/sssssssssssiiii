@@ -73,6 +73,8 @@ const ipLimitPlaceholderSpeed = "10000MB"
 
 // buildLimiterDoc 按配置目录（不含 00-limiter.json）和限速用户生成 00-limiter.json 的内容。
 // IP 受限用户（user_limits.json）也并进来（占位速度，见上）。
+// 节点总 IP 上限（inbound_ip_limits）靠 route 的 inbound 规则把受限
+// 节点的全部流量送进 limiter（见下方 routeRules），与有没有用户无关。
 // 两边都没有时返回 nil（文件应当删除）。
 func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string]any {
 	speeds := map[string]map[string]any{}
@@ -86,11 +88,31 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 			speeds[n] = map[string]any{"speed": ipLimitPlaceholderSpeed, "mode": "bidirectional"}
 		}
 	}
-	// 节点 IP 限制：受限节点上的全部用户都要进占位名单，否则没设
-	// 用户级限制的人 matched rule 里没有用户名，节点级判定认不出来。
-	for n := range nodeLimitedNodeUsers(confDir) {
-		if _, ok := speeds[n]; !ok {
-			speeds[n] = map[string]any{"speed": ipLimitPlaceholderSpeed, "mode": "bidirectional"}
+	// 节点总 IP 上限：受限节点的入站 tag（route 的 inbound 规则与
+	// 内核 inbound_ip_limits 都按 tag 认）。一个 tag 都解析不出来
+	// （节点文件已删等）就没有可送进 limiter 的流量，不生成占位。
+	nodeLimitsByTag := nodeIPLimitsByTag(confDir)
+	nodeTags := make([]string, 0, len(nodeLimitsByTag))
+	for tag := range nodeLimitsByTag {
+		nodeTags = append(nodeTags, tag)
+	}
+	sort.Strings(nodeTags)
+	if len(nodeTags) > 0 {
+		// 受限节点上的全部用户仍要进占位名单：流量经 inbound 规则
+		// 进 limiter 后，内核 users 策略按 auth_user 找限速策略，
+		// 名单外用户会被直接断开（"user strategy not found"）。
+		// 占位速度实际不限速，用户级限制/限速照常叠加。
+		for n := range nodeLimitedNodeUsers(confDir) {
+			if _, ok := speeds[n]; !ok {
+				speeds[n] = map[string]any{"speed": ipLimitPlaceholderSpeed, "mode": "bidirectional"}
+			}
+		}
+		// 无 auth_user 的流量（Snell / Shadowsocks 单用户方法等共享
+		// 密钥入站）用户名是空串，同样要有一条占位策略才能进
+		// limiter 被连接时拒绝 / 轮询踢判定；空名只进 limiter 的
+		// users 名单，不进 route 的 auth_user 规则（见下方）。
+		if _, ok := speeds[""]; !ok {
+			speeds[""] = map[string]any{"speed": ipLimitPlaceholderSpeed, "mode": "bidirectional"}
 		}
 	}
 	names := make([]string, 0, len(speeds))
@@ -164,9 +186,10 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 		}
 	}
 	// 连接时 IP 限制字段（users[].ip_limit 用户级跨节点 +
-	// inbound_ip_limits 节点级每用户，宽限 90 秒、超限新连接拒绝）：
+	// inbound_ip_limits 节点总 IP 上限，宽限 90 秒、超限新连接拒绝）：
 	// 只有内核支持才下发，旧内核遇 unknown field 直接 FATAL，
-	// 那时继续靠面板 3 秒轮询踢兜底（占位名单照常生成认连接）。
+	// 那时继续靠面板 3 秒轮询踢兜底（inbound 规则与占位名单照常
+	// 生成，流量路径与新内核一致，轮询按 metadata.type 的 tag 判定）。
 	connLimit := connIPLimitReady()
 	userIPL := ipLimitedUsers()
 	lusers := make([]any, 0, len(names))
@@ -188,20 +211,41 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 		"users": lusers,
 		"route": map[string]any{"rules": rules, "final": final},
 	}
-	if connLimit {
-		if byTag := nodeIPLimitsByTag(confDir); len(byTag) > 0 {
-			limiter["inbound_ip_limits"] = byTag
+	if connLimit && len(nodeLimitsByTag) > 0 {
+		limiter["inbound_ip_limits"] = nodeLimitsByTag
+	}
+	// route 规则：每用户一条 auth_user（sniff 合并一条）：clash_api 的
+	// matched rule 会带出 "auth_user=<名> => route(limit-users)"，
+	// 用户级 IP 限制靠它认连接属于谁；合并成一条就只剩一串名字
+	// 认不出来。空名占位（无 auth_user 流量）不进 auth_user 规则。
+	// 节点总 IP 上限另加一条 inbound 规则：受限节点的全部流量
+	// （含无 auth_user 的 Snell / SS 单用户）都进 limiter，内核按
+	// inbound tag 判定节点总量，轮询按 metadata.type 的 tag 判定；
+	// 分流/出口规则已复制进 limiter 内部 route，进 limiter 后照常
+	// 执行，不被这条规则吞掉。没有节点限制时不生成 inbound 规则，
+	// 与旧版完全一致。sniff 先行：内部域名分流要靠嗅探到的域名，
+	// inbound 规则抢在外层 sniff 之前命中也不能跳过嗅探。
+	named := make([]string, 0, len(names))
+	for _, n := range names {
+		if n != "" {
+			named = append(named, n)
 		}
 	}
-	// route 规则每用户一条（sniff 合并一条）：clash_api 的 matched rule
-	// 会带出 "auth_user=<名> => route(limit-users)"，IP 限制靠它认连接
-	// 属于谁；合并成一条就只剩一串名字认不出来。
-	routeRules := []any{
-		map[string]any{"auth_user": toAnySlice(names), "action": "sniff"},
+	routeRules := []any{}
+	if len(named) > 0 {
+		routeRules = append(routeRules, map[string]any{"auth_user": toAnySlice(named), "action": "sniff"})
 	}
-	for _, n := range names {
+	if len(nodeTags) > 0 {
+		routeRules = append(routeRules, map[string]any{"inbound": toAnySlice(nodeTags), "action": "sniff"})
+	}
+	for _, n := range named {
 		routeRules = append(routeRules, map[string]any{
 			"auth_user": []any{n}, "outbound": limiterTag,
+		})
+	}
+	if len(nodeTags) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"inbound": toAnySlice(nodeTags), "outbound": limiterTag,
 		})
 	}
 	return map[string]any{
@@ -230,8 +274,8 @@ func nodeIPLimitsByTag(confDir string) map[string]int {
 	return out
 }
 
-// nodeLimitedNodeUsers 返回设了节点 IP 限制的入站文件里的全部用户名
-// （占位进 limiter 认连接用，见 buildLimiterDoc）。
+// nodeLimitedNodeUsers 返回设了节点总 IP 上限的入站文件里的全部用户名
+// （占位进 limiter 的 users 策略名单用，见 buildLimiterDoc）。
 func nodeLimitedNodeUsers(confDir string) map[string]bool {
 	out := map[string]bool{}
 	for file := range nodeIPLimits() {

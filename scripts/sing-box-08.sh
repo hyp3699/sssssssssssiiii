@@ -10812,11 +10812,12 @@ def build():
             user_ip_limits[k] = int(v["ip_limit"])
             if k not in users:
                 users[k] = {"speed": "10000MB", "mode": "bidirectional"}
-    # 节点 IP 限制：受限节点上的全部用户也要进占位名单，否则没设
-    # 用户级限制的人 matched rule 里没有用户名，节点级判定认不出来。
+    # 节点总 IP 上限：受限节点上的全部用户也要进占位名单，流量经
+    # inbound 规则进 limiter 后内核 users 策略按 auth_user 找策略，
+    # 名单外用户会被直接断开（与面板 buildLimiterDoc 同口径）。
     node_limits = limits.get("nodes", {}) if isinstance(limits, dict) else {}
-    # 节点级上限换算成入站 tag（内核 inbound_ip_limits 按 tag 认，
-    # 不认文件名），与面板 nodeIPLimitsByTag 同口径。
+    # 节点总量上限换算成入站 tag（内核 inbound_ip_limits 与 route
+    # 的 inbound 规则都按 tag 认，不认文件名），与面板同口径。
     inbound_ip_limits = {}
     if isinstance(node_limits, dict):
         for fname, limit in node_limits.items():
@@ -10836,6 +10837,11 @@ def build():
                     name = u.get("name") or u.get("username")
                     if name and name not in users:
                         users[name] = {"speed": "10000MB", "mode": "bidirectional"}
+    if inbound_ip_limits and "" not in users:
+        # 无 auth_user 的流量（Snell / SS 单用户等共享密钥入站）
+        # 用户名是空串，要有一条空名占位策略才能进 limiter；
+        # 空名不进 route 的 auth_user 规则（见下方）。
+        users[""] = {"speed": "10000MB", "mode": "bidirectional"}
     if not users:
         return None
     rules, final = [], ""
@@ -10891,12 +10897,25 @@ def build():
     }
     if conn_limit and inbound_ip_limits:
         limiter["inbound_ip_limits"] = inbound_ip_limits
+    # route 规则与面板 buildLimiterDoc 同口径：每用户一条 auth_user
+    # （matched rule 带出用户名，用户级 IP 限制靠它认连接）；节点
+    # 总量另加 inbound 规则把受限节点全部流量（含无 auth_user 的）
+    # 送进 limiter，分流规则已复制进 limiter 内部 route 照常执行。
+    # 没有节点限制时不生成 inbound 规则，与旧版一致。sniff 先行，
+    # 内部域名分流要靠嗅探到的域名。
+    named = [n for n in names if n]
+    node_tags = sorted(inbound_ip_limits)
+    route_rules = []
+    if named:
+        route_rules.append({"auth_user": named, "action": "sniff"})
+    if node_tags:
+        route_rules.append({"inbound": node_tags, "action": "sniff"})
+    route_rules += [{"auth_user": [n], "outbound": TAG} for n in named]
+    if node_tags:
+        route_rules.append({"inbound": node_tags, "outbound": TAG})
     return {
         "outbounds": [limiter],
-        # 每用户一条 route 规则：matched rule 带出用户名，IP 限制靠它认连接
-        "route": {"rules": [{"auth_user": names, "action": "sniff"}] + [
-            {"auth_user": [n], "outbound": TAG} for n in names
-        ]},
+        "route": {"rules": route_rules},
     }
 
 

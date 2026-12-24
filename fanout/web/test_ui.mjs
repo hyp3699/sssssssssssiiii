@@ -174,13 +174,14 @@ assert(wgSheet.includes('限速/流量不支持') && wgSheet.includes('disabled'
 assert(wgSheet.includes('>换密钥</button>') && !wgSheet.includes('>换 UUID</button>'), 'WireGuard 用户行是换密钥不是换 UUID');
 assert(wgSheet.includes('修改端口'), 'WireGuard 弹窗保留改端口');
 
-// ---- 节点 IP 限制（每用户在该节点上限）----
+// ---- 节点 IP 限制（整个节点总 IP 上限）----
 const ipSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 }), '{}');
 assert(ipSheet.includes('IP 限制') && ipSheet.includes('id="nIPLimit"') && ipSheet.includes('value="2"') && ipSheet.includes('id="nIPLimitSave"'), '节点弹窗有 IP 限制设置并回显上限');
-assert(ipSheet.includes('每用户') || ipSheet.includes('每个用户'), 'IP 限制说明每用户口径');
-assert(ctx.nodeBadges(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 })).includes('每用户 IP 上限 2'), '节点卡片显示 IP 上限标签');
-const ipBlockedSheet = ctx.nodeSheetHTML(Object.assign({}, wgNode, { ip_limit_block: 'WireGuard 没有用户名身份（auth_user），IP 限制不支持' }), '{}');
-assert(ipBlockedSheet.includes('IP 限制不支持') && ipBlockedSheet.includes('id="nIPLimitSave" disabled'), 'WG 节点 IP 限制入口禁用并说明');
+assert(ipSheet.includes('整个节点同时在线 IP 总上限') && ipSheet.includes('全部用户合计'), 'IP 限制说明节点总量口径');
+assert(ipSheet.includes('存量数值含义已变') && ipSheet.includes('以前这里是每个用户的上限'), 'IP 限制说明存量值含义已变');
+assert(ctx.nodeBadges(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 })).includes('节点总 IP 上限 2'), '节点卡片显示节点总 IP 上限标签');
+const ipBlockedSheet = ctx.nodeSheetHTML(Object.assign({}, wgNode, { ip_limit_block: 'WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点总 IP 上限不支持' }), '{}');
+assert(ipBlockedSheet.includes('节点总 IP 上限不支持') && ipBlockedSheet.includes('id="nIPLimitSave" disabled'), 'WG 节点 IP 限制入口禁用并说明');
 // 旧内核 XFF 警告：后端文案原样显示，入口仍可用（警告不是禁用）；
 // 说明文案按内核能力切换（连接时拒绝 vs 3 秒轮询踢）。
 const ipWarnText = '警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，IP 限制可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失';
