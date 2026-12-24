@@ -36,6 +36,13 @@ func (o Options) Validate() error {
 		}
 	}
 
+	if o.TrustedSourceHeader != "" && !httpguts.ValidHeaderFieldName(o.TrustedSourceHeader) {
+		return E.New("xhttp: invalid trusted_source_header: ", o.TrustedSourceHeader)
+	}
+	if _, err := parseTrustedSourcePeers(o.TrustedSourcePeers); err != nil {
+		return err
+	}
+
 	if o.GRPCFraming {
 		switch o.Mode {
 		case ModeStreamUp, ModeStreamOne, ModeAuto:

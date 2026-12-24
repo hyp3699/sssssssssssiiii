@@ -302,7 +302,9 @@ jobs:
           go test -count=1 ./protocol/vless/...
 
       # ============================================================
-      # Add trusted X-Forwarded-For (opt-in; default: source = TCP peer)
+      # Add trusted source handling: opt-in X-Forwarded-For /
+      # trusted_source_header (+ trusted_source_peers) and the revived
+      # PROXY protocol listen fields. Default: source = TCP peer.
       # Must run after xhttp apply: the xhttp options struct it patches
       # only exists once that has run.
       # ============================================================
@@ -317,22 +319,36 @@ jobs:
           gofmt -w \
             option/v2ray_transport.go \
             option/naive.go \
+            option/simple.go \
+            option/inbound.go \
             protocol/naive/inbound.go \
+            protocol/http/inbound.go \
+            protocol/mixed/inbound.go \
             transport/v2raygrpc/server.go \
             transport/v2raygrpclite/server.go \
             transport/v2raywebsocket/server.go \
             transport/v2rayhttpupgrade/server.go \
-            transport/v2rayhttp/server.go
+            transport/v2rayhttp/server.go \
+            common/listener/listener_tcp.go \
+            common/listener/proxy_protocol.go \
+            common/listener/proxy_protocol_test.go \
+            common/trustedsource
 
           test "$(grep -c 'trusted_x_forwarded_for' option/v2ray_transport.go)" -eq 5
-          test "$(grep -c 'trusted_x_forwarded_for' option/naive.go)" -eq 1
-          grep -q 'loaded && s.trustedXForwardedFor' transport/v2raygrpc/server.go
+          test "$(grep -c 'trusted_source_header' option/v2ray_transport.go)" -eq 5
+          test "$(grep -c 'trusted_source_peers' option/v2ray_transport.go)" -eq 5
+          test "$(grep -c 'trusted_source_header' option/naive.go)" -eq 1
+          test "$(grep -c 'trusted_source_header' option/simple.go)" -eq 1
+          grep -q 's.trustedSource.HeaderMode()' transport/v2raygrpc/server.go
           grep -q 'func (s \*Server) sourceAddress' transport/v2raygrpclite/server.go
           grep -q 'func (s \*Server) sourceAddress' transport/v2raywebsocket/server.go
           grep -q 'func (s \*Server) sourceAddress' transport/v2rayhttpupgrade/server.go
           grep -q 'func (s \*Server) sourceAddress' transport/v2rayhttp/server.go
           grep -q 'func (n \*Inbound) sourceAddress' protocol/naive/inbound.go
-          go vet ./option ./protocol/naive ./transport/v2raygrpc ./transport/v2raygrpclite ./transport/v2raywebsocket ./transport/v2rayhttpupgrade ./transport/v2rayhttp
+          grep -q 'wrapProxyProtocolListener' common/listener/listener_tcp.go
+          grep -q 'fanout_proxy_protocol_v1' common/listener/proxy_protocol.go
+          go vet ./option ./protocol/naive ./protocol/http ./protocol/mixed ./transport/v2raygrpc ./transport/v2raygrpclite ./transport/v2raywebsocket ./transport/v2rayhttpupgrade ./transport/v2rayhttp ./common/trustedsource ./common/listener
+          go test -count=1 ./common/trustedsource ./common/listener
 
       # ============================================================
       # Format

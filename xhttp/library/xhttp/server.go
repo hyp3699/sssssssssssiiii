@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/textproto"
 	"os"
 	"strconv"
 	"strings"
@@ -50,6 +52,7 @@ type Server struct {
 	maxBufferedPosts     int
 	streamUpServerSecs   Range
 	serverMaxHeaderBytes int
+	trustedSourcePeers   []netip.Prefix
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*httpSession
@@ -143,6 +146,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 	if maxHeaderBytes <= 0 {
 		maxHeaderBytes = 8192
 	}
+	trustedSourcePeers, err := parseTrustedSourcePeers(options.TrustedSourcePeers)
+	if err != nil {
+		return nil, err
+	}
 	md := defaultsForMode(options.Mode)
 	s := &Server{
 		ctx:                  ctx,
@@ -160,6 +167,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 		maxBufferedPosts:     intOr(options.ScMaxBufferedPosts, int(md.maxBufferedPosts)),
 		streamUpServerSecs:   options.ScStreamUpServerSecs.orModeDefault(md.streamUpServerSecs),
 		serverMaxHeaderBytes: maxHeaderBytes,
+		trustedSourcePeers:   trustedSourcePeers,
 		sessions:             make(map[string]*httpSession),
 	}
 	s.httpServer = &http.Server{
@@ -807,14 +815,80 @@ func (s *Server) invalid(w http.ResponseWriter, r *http.Request, code int, err e
 	}
 }
 
+// parseTrustedSourcePeers parses trusted_source_peers entries (CIDRs
+// or single IPs). An invalid entry is a config error.
+func parseTrustedSourcePeers(peers []string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, peer := range peers {
+		peer = strings.TrimSpace(peer)
+		if peer == "" {
+			continue
+		}
+		if strings.Contains(peer, "/") {
+			prefix, err := netip.ParsePrefix(peer)
+			if err != nil {
+				return nil, E.New("xhttp: trusted_source_peers: invalid CIDR: ", peer)
+			}
+			prefixes = append(prefixes, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()).Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(peer)
+		if err != nil {
+			return nil, E.New("xhttp: trusted_source_peers: invalid IP address: ", peer)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
+}
+
+// trustedHeaderSource applies trusted_source_header: when the header
+// is configured, the TCP peer is allowed to assert it (empty
+// trusted_source_peers allows any peer), and its value is a single
+// valid IP, that IP is the source. ok=false means fall back to the
+// TCP peer; X-Forwarded-For is never consulted in this mode.
+func (s *Server) trustedHeaderSource(r *http.Request) (addr netip.Addr, ok bool) {
+	if s.opts.TrustedSourceHeader == "" {
+		return netip.Addr{}, false
+	}
+	if len(s.trustedSourcePeers) > 0 {
+		peer := M.ParseSocksaddr(r.RemoteAddr).Addr.Unmap()
+		allowed := false
+		for _, prefix := range s.trustedSourcePeers {
+			if peer.IsValid() && prefix.Contains(peer) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return netip.Addr{}, false
+		}
+	}
+	value := r.Header.Get(textproto.CanonicalMIMEHeaderKey(s.opts.TrustedSourceHeader))
+	parsed, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return parsed.Unmap().WithZone(""), true
+}
+
 // sourceAddress returns the connection source: the TCP peer, unless
-// trusted_x_forwarded_for is set, in which case X-Forwarded-For is
-// honoured exactly as stock sing-box does (sHttp.SourceAddress).
+// trusted_source_header asserts one, or trusted_x_forwarded_for is
+// set, in which case X-Forwarded-For is honoured exactly as stock
+// sing-box does (sHttp.SourceAddress).
 func (s *Server) sourceAddress(r *http.Request) M.Socksaddr {
+	peer := M.ParseSocksaddr(r.RemoteAddr).Unwrap()
+	if s.opts.TrustedSourceHeader != "" {
+		if addr, ok := s.trustedHeaderSource(r); ok {
+			peer.Addr = addr
+			return peer.Unwrap()
+		}
+		return peer
+	}
 	if s.opts.TrustedXForwardedFor {
 		return sHttp.SourceAddress(r)
 	}
-	return M.ParseSocksaddr(r.RemoteAddr).Unwrap()
+	return peer
 }
 
 func (s *Server) parseRemote(r *http.Request) net.Addr {
@@ -822,7 +896,11 @@ func (s *Server) parseRemote(r *http.Request) net.Addr {
 	// proxies) only when trusted_x_forwarded_for is set; otherwise a direct
 	// client could spoof its source IP. The first entry is the originating
 	// client.
-	if xff := r.Header.Get("X-Forwarded-For"); s.opts.TrustedXForwardedFor && xff != "" {
+	if s.opts.TrustedSourceHeader != "" {
+		if addr, ok := s.trustedHeaderSource(r); ok {
+			return &net.TCPAddr{IP: addr.AsSlice(), Port: 0}
+		}
+	} else if xff := r.Header.Get("X-Forwarded-For"); s.opts.TrustedXForwardedFor && xff != "" {
 		first := xff
 		if i := strings.IndexByte(xff, ','); i >= 0 {
 			first = xff[:i]

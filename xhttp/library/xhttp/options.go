@@ -118,6 +118,17 @@ type Options struct {
 	// and the trusted-xff patch for the other sing-box transports).
 	TrustedXForwardedFor bool `json:"trusted_x_forwarded_for,omitempty"`
 
+	// TrustedSourceHeader (server only): when non-empty, only this
+	// header's value (a single valid IP, e.g. CF-Connecting-IP) is
+	// honoured for the connection source address; X-Forwarded-For is
+	// never consulted, and a missing/invalid value falls back to the
+	// TCP peer. Takes precedence over TrustedXForwardedFor.
+	TrustedSourceHeader string `json:"trusted_source_header,omitempty"`
+
+	// TrustedSourcePeers (server only): CIDRs or single IPs allowed to
+	// assert TrustedSourceHeader. Empty means any TCP peer may.
+	TrustedSourcePeers []string `json:"trusted_source_peers,omitempty"`
+
 	// DownloadSettings overrides the separate GET used by packet-up, stream-up
 	// and stream-down. For a different dialer, destination or TLS configuration,
 	// use NewClientWithDownload.
