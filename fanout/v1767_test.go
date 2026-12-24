@@ -189,7 +189,7 @@ func TestV1767ExpireSnellAndSSSingleRestore(t *testing.T) {
 	if err := setUserTraffic("shadowsocks-user1", "2", "none"); err == nil || !strings.Contains(err.Error(), "单用户") {
 		t.Fatalf("SS 单用户流量上限应拦截，实际 %v", err)
 	}
-	if err := setUserLimit("snell-user1", "", 2); err == nil || !strings.Contains(err.Error(), "IP 限制") {
+	if err := setUserLimit("snell-user1", "", 2); err == nil || !strings.Contains(err.Error(), "设备连接数量") {
 		t.Fatalf("Snell IP 限制应拦截，实际 %v", err)
 	}
 

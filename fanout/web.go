@@ -435,17 +435,17 @@ const indexTemplate = `<!DOCTYPE html>
         </div>
       </div>
       <div class="usec" style="margin-top:18px">
-        <h3>到期时间 / IP 限制</h3>
+        <h3>到期时间 / 设备连接数量</h3>
         <div class="hint" id="uexpcur" style="margin-bottom:8px"></div>
         <div class="urow">
           <input id="uexpire" type="date" title="到期日期，留空不限期">
-          <input id="uiplimit" type="number" min="0" max="100" step="1" placeholder="同时在线 IP 上限，0 不限">
+          <input id="uiplimit" type="number" min="0" max="100" step="1" placeholder="设备连接数量上限，0 不限">
         </div>
-        <div class="hint">到期日当天有效，次日自动停用（摘除入站凭据、订阅不下发节点），改日期续期自动恢复。IP 超限的新连接会被拒绝（旧内核约 3 秒内断开）；需要带 bandwidth-limiter 的内核。</div>
+        <div class="hint">到期日当天有效，次日自动停用（摘除入站凭据、订阅不下发节点），改日期续期自动恢复。设备连接数量超限的新连接会被拒绝（旧内核约 3 秒内断开）；需要带 bandwidth-limiter 的内核。</div>
         <div class="urow" style="margin-top:10px">
           <span class="spacer"></span>
-          <button class="danger" id="uexpdel">清除到期/IP</button>
-          <button class="primary" id="uexpsave">保存到期/IP</button>
+          <button class="danger" id="uexpdel">清除到期/设备连接数量</button>
+          <button class="primary" id="uexpsave">保存到期/设备连接数量</button>
         </div>
       </div>
     </div>

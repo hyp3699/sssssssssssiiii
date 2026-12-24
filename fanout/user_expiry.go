@@ -226,7 +226,7 @@ func nodeIPLimitBlockReason(n *node) string {
 		// 客户端真实 IP：数不同来源地址数的是活跃 peer 数，
 		// 同一 peer 换真实 IP 仍算一个、多个 peer 各算一个，
 		// 与「节点总 IP 上限」不是一回事，不能拿来冒充。
-		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点总 IP 上限不支持"
+		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点设备连接数量上限不支持"
 	}
 	var reasons []string
 	if nodeBehindProxy(n) {
@@ -239,9 +239,9 @@ func nodeIPLimitBlockReason(n *node) string {
 		kinds := strings.Join(nodeProxyKinds(n), " / ")
 		switch {
 		case !nodeTrustedSourceCapable(n):
-			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，IP 限制不支持")
+			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，设备连接数量不支持")
 		case !trustedSourceReady():
-			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
+			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，设备连接数量暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 		}
 	}
 	if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
@@ -249,7 +249,7 @@ func nodeIPLimitBlockReason(n *node) string {
 		// 解禁（stream 改直指 Reality 入站，见
 		// syncSelfStealProxyForm）；旧内核只能剥头中转、来源
 		// 恒为 127.0.0.1，保持禁用。
-		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，IP 限制暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
+		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，设备连接数量暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 	}
 	return strings.Join(reasons, "；")
 }
@@ -258,7 +258,7 @@ func nodeIPLimitBlockReason(n *node) string {
 // 同一档：检测+踢超限，需 -xhttp-limiter 内核，不支持直接报错。
 func setNodeIPLimit(file string, limit int) error {
 	if limit < 0 || limit > 100 {
-		return fmt.Errorf("IP 上限填 0–100（0 = 不限）")
+		return fmt.Errorf("设备连接数量填 0–100（0 = 不限）")
 	}
 	n, _, err := loadNode(file)
 	if err != nil {
@@ -269,7 +269,7 @@ func setNodeIPLimit(file string, limit int) error {
 			return fmt.Errorf("%s", reason)
 		}
 		if !speedReady() {
-			return fmt.Errorf("当前 sing-box 内核不支持 IP 限制，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
+			return fmt.Errorf("当前 sing-box 内核不支持设备连接数量，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
 		}
 		// CDN/隧道/SNI 节点先把真实 IP 还原形态对账到位再存
 		// 限制，免得限制先生效、来源 IP 还是边缘/回环地址，
@@ -415,9 +415,9 @@ func singleUserLimitBlockReason(name string) string {
 			continue
 		}
 		if kind == "snell" {
-			return "Snell 只有一个共享密钥（没有用户数组），无法按用户统计流量、限速或做 IP 限制"
+			return "Snell 只有一个共享密钥（没有用户数组），无法按用户统计流量、限速或限制设备连接数量"
 		}
-		return "该 Shadowsocks 方法是单用户（没有用户数组），无法按用户统计流量、限速或做 IP 限制"
+		return "该 Shadowsocks 方法是单用户（没有用户数组），无法按用户统计流量、限速或限制设备连接数量"
 	}
 	return ""
 }
@@ -1060,20 +1060,20 @@ func setUserLimit(name, expireAt string, ipLimit int) error {
 		}
 	}
 	if ipLimit < 0 || ipLimit > 100 {
-		return fmt.Errorf("IP 上限填 0–100（0 = 不限）")
+		return fmt.Errorf("设备连接数量填 0–100（0 = 不限）")
 	}
 	if ipLimit > 0 && userWGOnly(name) {
 		// WG 没有 auth_user，IP 限制对只挂 WG 的用户永远不生效：
 		// 直接报错，不存一个假限制（界面同步禁用输入框）。
-		return fmt.Errorf("该用户只挂在 WireGuard 节点上，WireGuard 没有用户名身份，IP 限制不支持")
+		return fmt.Errorf("该用户只挂在 WireGuard 节点上，WireGuard 没有用户名身份，设备连接数量不支持")
 	}
 	if ipLimit > 0 {
 		if reason := singleUserLimitBlockReason(name); reason != "" {
-			return fmt.Errorf("%s，IP 限制不支持", reason)
+			return fmt.Errorf("%s，设备连接数量不支持", reason)
 		}
 	}
 	if ipLimit > 0 && !speedReady() {
-		return fmt.Errorf("当前 sing-box 内核不支持 IP 限制，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
+		return fmt.Errorf("当前 sing-box 内核不支持设备连接数量，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
 	}
 	if ipLimit > 0 {
 		// 同节点级：CDN/隧道/SNI 节点先对账真实 IP 还原形态。
@@ -1231,6 +1231,11 @@ type clashConn struct {
 	Node     string // 入站 tag（metadata.type 后半段），认不出为空
 	SourceIP string
 	Start    time.Time
+	// Upload/Download 是这条连接累计上下行字节（clash_api 原样给）。
+	// 名额粘性靠它判「有没有流量」：字节不变的空闲半开连接不刷新
+	// 名额，90 秒后释放（见 ipSlotTracker）。
+	Upload   int64
+	Download int64
 }
 
 // parseClashConns 解析 /connections 返回；用户名从 matched rule 里认
@@ -1242,6 +1247,8 @@ func parseClashConns(blob []byte) []clashConn {
 			ID       string `json:"id"`
 			Rule     string `json:"rule"`
 			Start    string `json:"start"`
+			Upload   int64  `json:"upload"`
+			Download int64  `json:"download"`
 			Metadata struct {
 				SourceIP string `json:"sourceIP"`
 				Type     string `json:"type"`
@@ -1265,7 +1272,7 @@ func parseClashConns(blob []byte) []clashConn {
 			node = c.Metadata.Type[i+1:]
 		}
 		start, _ := time.Parse(time.RFC3339Nano, c.Start)
-		out = append(out, clashConn{ID: c.ID, User: user, Node: node, SourceIP: c.Metadata.SourceIP, Start: start})
+		out = append(out, clashConn{ID: c.ID, User: user, Node: node, SourceIP: c.Metadata.SourceIP, Start: start, Upload: c.Upload, Download: c.Download})
 	}
 	return out
 }
@@ -1319,18 +1326,69 @@ func excessConnIDs(list []clashConn, limit int, allowed map[string]bool) []strin
 
 // ipSlotGrace 名额保留时长：占名额的 IP 短暂没有活跃连接（看视频
 // 连接不断换新、轮询间隙断开）时不立刻释放，否则后来者的长连接
-// 会因为「当前连接更老」反客为主占走名额，先到者反而被踢。
+// 会因为「当前连接更老」反客为主占走名额，先到者反而被踢。与内核
+// limiter 的宽限同为 90 秒，两边大致同时释放。
 const ipSlotGrace = 90 * time.Second
 
 type ipSlotEntry struct {
-	ip       string
+	ip string
+	// lastSeen 是这个 IP 最后一次「有活动」的轮询时刻：总字节变化
+	// 或出现新连接才刷新。只是挂在连接表里（空闲半开连接，手机切
+	// 节点/切网后没关干净）不算活动，否则面板名额永不释放，内核
+	// 按活动过期放行新 IP 后，面板轮询又会把新 IP 踢掉（2026-12-24
+	// 实测：旧 IP 断开 3 分钟后新 IP 仍连不上）。
 	lastSeen time.Time
+	// lastBytes 是上次刷新时该 IP 在本分组的总字节（upload+download
+	// 合计）；与本轮总字节不同即有流量（连接关闭导致总数变小也算
+	// 活动，之后字节稳定下来仍会按时过期）。
+	lastBytes int64
+}
+
+// ipPresence 是一轮轮询里一个 IP 在某分组的出现情况：总字节与最
+// 新连接的开始时间，名额粘性靠它判活动。
+type ipPresence struct {
+	ip          string
+	bytes       int64
+	latestStart time.Time
+}
+
+// connIPPresence 把一组连接按来源 IP 聚合成 ipPresence，按各 IP 最
+// 早连接时间排序（与 sortedConnIPs 同序，先到者在前）。
+func connIPPresence(list []clashConn) []ipPresence {
+	byIP := map[string]*ipPresence{}
+	firstSeen := map[string]time.Time{}
+	for _, c := range list {
+		p := byIP[c.SourceIP]
+		if p == nil {
+			p = &ipPresence{ip: c.SourceIP}
+			byIP[c.SourceIP] = p
+			firstSeen[c.SourceIP] = c.Start
+		}
+		p.bytes += c.Upload + c.Download
+		if c.Start.After(p.latestStart) {
+			p.latestStart = c.Start
+		}
+		if c.Start.Before(firstSeen[c.SourceIP]) {
+			firstSeen[c.SourceIP] = c.Start
+		}
+	}
+	out := make([]ipPresence, 0, len(byIP))
+	for _, p := range byIP {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !firstSeen[out[i].ip].Equal(firstSeen[out[j].ip]) {
+			return firstSeen[out[i].ip].Before(firstSeen[out[j].ip])
+		}
+		return out[i].ip < out[j].ip
+	})
+	return out
 }
 
 // ipSlotTracker 跨轮询记住每个分组（用户 / 节点）IP 占名额的
-// 先后：先到的 IP 占名额，ipSlotGrace 内没再出现才释放；后来 IP
-// 不管单条连接挂多久都算超限。节点分组的名额按整个节点记，
-// 不分用户。
+// 先后：先到的 IP 占名额，最后活动（流量 / 新连接）超过
+// ipSlotGrace 才释放——空闲半开连接挂在表里不续命；后来 IP 不管
+// 单条连接挂多久都算超限。节点分组的名额按整个节点记，不分用户。
 type ipSlotTracker struct {
 	mu     sync.Mutex
 	groups map[string][]ipSlotEntry
@@ -1340,44 +1398,71 @@ var globalIPSlots = &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
 
 // allowed 登记本轮出现的 IP（present 按最早连接时间排序），返回
 // 占到名额的 IP 集合。limit<=0 返回 nil（不限）。
-func (t *ipSlotTracker) allowed(key string, present []string, limit int, now time.Time) map[string]bool {
+//
+// 名额按条目先后给未过期的 IP；已过期但仍挂着空闲连接的 IP 移到
+// 队尾、保留旧 lastSeen，不挡新 IP（新 IP 占名额后它的空闲连接算
+// 超限被踢，与内核「旧 IP 要等新 IP 过期」同口径），但没有竞争时
+// 仍补位放行——存量空闲连接不因单纯空闲被踢。
+func (t *ipSlotTracker) allowed(key string, present []ipPresence, limit int, now time.Time) map[string]bool {
 	if limit <= 0 {
 		return nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	presentSet := map[string]bool{}
-	for _, ip := range present {
-		presentSet[ip] = true
+	presentByIP := map[string]ipPresence{}
+	for _, p := range present {
+		presentByIP[p.ip] = p
 	}
 	var entries []ipSlotEntry
-	seen := map[string]bool{}
+	var expiredPresent []ipSlotEntry
+	kept := map[string]bool{}
 	for _, e := range t.groups[key] {
-		if presentSet[e.ip] {
+		p, isPresent := presentByIP[e.ip]
+		if isPresent && (p.bytes != e.lastBytes || p.latestStart.After(e.lastSeen)) {
 			e.lastSeen = now
-		} else if now.Sub(e.lastSeen) > ipSlotGrace {
-			continue // 太久没出现，释放名额
+			e.lastBytes = p.bytes
 		}
-		entries = append(entries, e)
-		seen[e.ip] = true
+		switch {
+		case now.Sub(e.lastSeen) <= ipSlotGrace:
+			entries = append(entries, e)
+			kept[e.ip] = true
+		case isPresent:
+			// 空闲半开：名额已释放。移到队尾且不刷新，之后真有
+			// 流量也排在现任名额持有者后面，不会反抢把新 IP 踢掉。
+			expiredPresent = append(expiredPresent, e)
+			kept[e.ip] = true
+		}
+		// 不出现且已过期：条目删除，名额彻底释放。
 	}
-	for _, ip := range present {
-		if !seen[ip] {
-			entries = append(entries, ipSlotEntry{ip: ip, lastSeen: now})
-			seen[ip] = true
+	for _, p := range present {
+		if !kept[p.ip] {
+			entries = append(entries, ipSlotEntry{ip: p.ip, lastSeen: now, lastBytes: p.bytes})
+			kept[p.ip] = true
 		}
 	}
+	entries = append(entries, expiredPresent...)
 	if len(entries) == 0 {
 		delete(t.groups, key)
 	} else {
 		t.groups[key] = entries
 	}
 	allowed := map[string]bool{}
-	for i, e := range entries {
-		if i >= limit {
+	for _, e := range entries {
+		if len(allowed) >= limit {
 			break
 		}
-		allowed[e.ip] = true
+		if now.Sub(e.lastSeen) <= ipSlotGrace {
+			allowed[e.ip] = true
+		}
+	}
+	// 名额有空余时，已过期但仍挂着连接的 IP 补位放行（不踢存量）。
+	for _, e := range entries {
+		if len(allowed) >= limit {
+			break
+		}
+		if _, isPresent := presentByIP[e.ip]; isPresent {
+			allowed[e.ip] = true
+		}
 	}
 	return allowed
 }
@@ -1423,7 +1508,7 @@ func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits ma
 		online[user] = ips
 		var allowed map[string]bool
 		if tracker != nil {
-			allowed = tracker.allowed("u\x00"+user, ips, limits[user], now)
+			allowed = tracker.allowed("u\x00"+user, connIPPresence(list), limits[user], now)
 		}
 		for _, id := range excessConnIDs(list, limits[user], allowed) {
 			kickSet[id] = true
@@ -1432,7 +1517,7 @@ func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits ma
 	for tag, list := range byNode {
 		var allowed map[string]bool
 		if tracker != nil {
-			allowed = tracker.allowed("n\x00"+tag, sortedConnIPs(list), nodeLimits[tag], now)
+			allowed = tracker.allowed("n\x00"+tag, connIPPresence(list), nodeLimits[tag], now)
 		}
 		for _, id := range excessConnIDs(list, nodeLimits[tag], allowed) {
 			kickSet[id] = true

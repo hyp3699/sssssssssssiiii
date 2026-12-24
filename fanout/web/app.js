@@ -287,7 +287,7 @@ function renderUsers(){
       + '<span class="uinfo">限速 ' + esc(sp) + '</span>'
       + (u.expired ? '<span class="uinfo bad">已过期（' + esc(u.expire_at) + '）</span>'
         : (u.expire_at ? '<span class="uinfo">到期 ' + esc(u.expire_at) + '（剩余 ' + u.days_left + ' 天）</span>' : ''))
-      + (u.ip_limit ? '<span class="uinfo">IP 上限 ' + u.ip_limit + ((u.online_ips || []).length ? ' · 在线 ' + u.online_ips.length + ' 个 IP' : '') + '</span>' : '')
+      + (u.ip_limit ? '<span class="uinfo">设备连接数量上限 ' + u.ip_limit + ((u.online_ips || []).length ? ' · 在线 ' + u.online_ips.length + ' 个 IP' : '') + '</span>' : '')
       + '<span class="acts"><button class="icon" data-ulimit="' + esc(u.name) + '" title="限速 / 流量限制">'
       +   '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button></span>'
       + '</div>';
@@ -311,10 +311,10 @@ function fillUser(){
   // 混挂普通入站时限速只对普通入站那部分流量生效，WG 部分不限。
   const singleUser = !!u.single_user;
   const wgNote = u.wg_only
-    ? '该用户只挂在 WireGuard 节点上：WireGuard 没有用户名身份（auth_user），限速、流量统计、到量停用、IP 限制都不支持，下面限速/流量入口已禁用；到期时间对 WireGuard 生效（到期摘 peer）。'
+    ? '该用户只挂在 WireGuard 节点上：WireGuard 没有用户名身份（auth_user），限速、流量统计、到量停用、设备连接数量都不支持，下面限速/流量入口已禁用；到期时间对 WireGuard 生效（到期摘 peer）。'
     : (singleUser
-      ? '这是 Snell / Shadowsocks 单用户方法节点的主用户：没有用户数组（auth_user），限速、流量统计、IP 限制都不支持，下面限速/流量/IP 入口已禁用；到期时间完整支持（到期替换共享密钥，续期或取消到期后自动恢复节点）。'
-      : (u.has_wg ? '该用户也挂在 WireGuard 节点上：限速/流量/IP 限制只对普通入站的流量生效，WireGuard 部分不限、也不计入统计；到期停用对 WireGuard 生效。' : ''));
+      ? '这是 Snell / Shadowsocks 单用户方法节点的主用户：没有用户数组（auth_user），限速、流量统计、设备连接数量都不支持，下面限速/流量/设备连接数量入口已禁用；到期时间完整支持（到期替换共享密钥，续期或取消到期后自动恢复节点）。'
+      : (u.has_wg ? '该用户也挂在 WireGuard 节点上：限速/流量/设备连接数量只对普通入站的流量生效，WireGuard 部分不限、也不计入统计；到期停用对 WireGuard 生效。' : ''));
   $('#uspeedcur').textContent = (wgNote ? wgNote + '　｜　' : '')
     + '当前限速：' + (u.speed ? u.speed.text + ' ' + (MODE[u.speed.mode] || '') : '未设置')
     + (u.rules ? '　｜　该用户有 ' + u.rules + ' 条分流规则，限速后照常生效' : '')
@@ -334,9 +334,9 @@ function fillUser(){
       ? '已过期（到期日 ' + u.expire_at + '），已停用；改到未来日期保存即恢复'
       : (u.expire_at ? '到期 ' + u.expire_at + '（剩余 ' + u.days_left + ' 天）' : '不限期'))
     + '　｜　' + (u.ip_limit
-      ? 'IP 上限 ' + u.ip_limit + ((u.online_ips || []).length ? '，当前在线 ' + u.online_ips.join('、') : '')
-      : 'IP 不限')
-    + (users.speed_ready ? '' : '　｜　当前内核不支持 IP 限制，需要 -xhttp-limiter 版 sing-box');
+      ? '设备连接数量上限 ' + u.ip_limit + ((u.online_ips || []).length ? '，当前在线 ' + u.online_ips.join('、') : '')
+      : '设备连接数量不限')
+    + (users.speed_ready ? '' : '　｜　当前内核不支持设备连接数量，需要 -xhttp-limiter 版 sing-box');
   $('#uexpdel').disabled = !u.expire_at && !u.ip_limit;
 }
 
@@ -404,13 +404,13 @@ $('#uexpsave').onclick = e => {
   // WG-only 时 IP 输入框禁用，按 0 保存（后端也会拦截 ip_limit>0）。
   const ip = $('#uiplimit').disabled ? '' : $('#uiplimit').value.trim();
   const n = ip === '' ? 0 : Number(ip);
-  if(!Number.isInteger(n) || n < 0 || n > 100){ toast('IP 上限填 0–100 的整数（0 不限）', true); return; }
-  userPost('/api/users/limit', {name: curUser, expire_at: $('#uexpire').value, ip_limit: n}, e.target, '到期/IP 已保存');
+  if(!Number.isInteger(n) || n < 0 || n > 100){ toast('设备连接数量填 0–100 的整数（0 不限）', true); return; }
+  userPost('/api/users/limit', {name: curUser, expire_at: $('#uexpire').value, ip_limit: n}, e.target, '到期/设备连接数量已保存');
 };
 $('#uexpdel').onclick = async e => {
-  if(!(await confirmBox('清除 ' + curUser + ' 的到期时间与 IP 限制？'))) return;
+  if(!(await confirmBox('清除 ' + curUser + ' 的到期时间与设备连接数量？'))) return;
   $('#uexpire').value = ''; $('#uiplimit').value = '';
-  userPost('/api/users/limit', {name: curUser, expire_at: '', ip_limit: 0}, e.target, '已清除到期/IP');
+  userPost('/api/users/limit', {name: curUser, expire_at: '', ip_limit: 0}, e.target, '已清除到期/设备连接数量');
 };
 
 // ---- 入站（只读） ----

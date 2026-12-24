@@ -361,6 +361,118 @@ func TestIPLimitStickySlot(t *testing.T) {
 	}
 }
 
+// 名额粘性按活动过期（2026-12-24 实测 bug 的面板侧）：旧 IP 切走后
+// 留一条空闲半开连接挂在连接表里（字节不变、不关），旧判定只要它
+// 出现就刷新 lastSeen，名额永不释放；内核按活动过期放行新 IP 后，
+// 面板轮询又会把新 IP 踢掉。新判定：字节不变且无新连接不算活动，
+// 90 秒后名额释放给新 IP，空闲连接转超限。
+func TestIPLimitIdleHalfOpenReleasesPanelSlot(t *testing.T) {
+	base := time.Date(2026, 12, 24, 20, 56, 0, 0, time.Local)
+	tracker := &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+	limits := map[string]int{"vless-1": 1}
+	idle := clashConn{ID: "idle1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base, Upload: 100, Download: 900}
+	// 第一轮：旧 IP 在线占名额。
+	kick, _ := ipLimitKicksTracked([]clashConn{idle}, nil, limits, tracker, base)
+	if len(kick) != 0 {
+		t.Fatalf("单 IP 不应踢: %v", kick)
+	}
+	// 30 秒、80 秒后：旧 IP 只剩空闲半开连接（字节不变），新 IP
+	// 尝试连接——宽限内仍踢新 IP。
+	for _, at := range []time.Duration{30 * time.Second, 80 * time.Second} {
+		conns := []clashConn{
+			idle,
+			{ID: "new1", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(at), Upload: 10, Download: 10},
+		}
+		kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(at))
+		if strings.Join(kick, ",") != "new1" {
+			t.Fatalf("%v 时宽限内应踢新 IP，实际 %v", at, kick)
+		}
+	}
+	// 91 秒后：旧 IP 最后活动已超宽限，新 IP 占名额，空闲半开
+	// 连接转超限被踢，新 IP 不踢。
+	conns := []clashConn{
+		idle,
+		{ID: "new2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(91 * time.Second), Upload: 10, Download: 10},
+	}
+	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(91*time.Second))
+	if strings.Join(kick, ",") != "idle1" {
+		t.Fatalf("宽限后应踢空闲旧连接、放行新 IP，实际 %v", kick)
+	}
+	// 旧 IP 的空闲连接之后真有流量也不能反抢：排在新 IP 后面，
+	// 仍超限（与内核口径一致，要等新 IP 过期）。
+	idleBusy := idle
+	idleBusy.Download = 5000
+	conns = []clashConn{
+		idleBusy,
+		{ID: "new2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(91 * time.Second), Upload: 20, Download: 20},
+	}
+	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(100*time.Second))
+	if strings.Join(kick, ",") != "idle1" {
+		t.Fatalf("旧 IP 恢复流量不应反抢名额，实际踢 %v", kick)
+	}
+}
+
+// 持续有流量的 IP 名额不释放：字节每轮变化就刷新，挂多久都占着；
+// 流量停了之后 90 秒才释放给后来 IP。
+func TestIPLimitActiveTrafficKeepsPanelSlot(t *testing.T) {
+	base := time.Date(2026, 12, 24, 20, 0, 0, 0, time.Local)
+	tracker := &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+	limits := map[string]int{"vless-1": 1}
+	for i := 0; i <= 10; i++ {
+		at := base.Add(time.Duration(i) * 60 * time.Second)
+		conns := []clashConn{
+			{ID: "a1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base, Download: int64(1000 * (i + 1))},
+			{ID: "b1", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(time.Minute), Download: 10},
+		}
+		kick, _ := ipLimitKicksTracked(conns, nil, limits, tracker, at)
+		if strings.Join(kick, ",") != "b1" {
+			t.Fatalf("第 %d 轮有流量应保名额踢后来者，实际 %v", i, kick)
+		}
+	}
+	// 流量停在第 10 轮（base+600s，Download=11000）；89 秒后仍占，
+	// 91 秒后释放，后来 IP（新连接）转正。
+	for _, tc := range []struct {
+		at   time.Duration
+		want string
+	}{
+		{689 * time.Second, "b2"},
+		{691 * time.Second, "a1"},
+	} {
+		conns := []clashConn{
+			{ID: "a1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base, Download: 11000},
+			{ID: "b2", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(tc.at), Download: 10},
+		}
+		kick, _ := ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(tc.at))
+		if strings.Join(kick, ",") != tc.want {
+			t.Fatalf("%v 时应踢 %s，实际 %v", tc.at, tc.want, kick)
+		}
+	}
+}
+
+// 单独空闲不踢：没有竞争时，空闲超过宽限的存量连接仍补位放行，
+// 名额释放只是不再挡新 IP，不主动断存量连接。
+func TestIPLimitIdleOnlyNotKicked(t *testing.T) {
+	base := time.Date(2026, 12, 24, 20, 0, 0, 0, time.Local)
+	tracker := &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+	limits := map[string]int{"vless-1": 1}
+	idle := clashConn{ID: "idle1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base, Download: 900}
+	for _, at := range []time.Duration{0, 100 * time.Second, 200 * time.Second, 1000 * time.Second} {
+		kick, _ := ipLimitKicksTracked([]clashConn{idle}, nil, limits, tracker, base.Add(at))
+		if len(kick) != 0 {
+			t.Fatalf("%v 时单独空闲连接不应被踢，实际 %v", at, kick)
+		}
+	}
+}
+
+// parseClashConns 解析 upload/download 字节（名额活动判定要用）。
+func TestParseClashConnsBytes(t *testing.T) {
+	blob := []byte(`{"connections":[{"id":"c1","rule":"auth_user=alice => route(limit-users)","start":"2026-12-24T20:56:00+08:00","upload":123,"download":4567,"metadata":{"sourceIP":"1.1.1.1","type":"vless/vless-1"}}]}`)
+	conns := parseClashConns(blob)
+	if len(conns) != 1 || conns[0].Upload != 123 || conns[0].Download != 4567 {
+		t.Fatalf("upload/download 解析错: %+v", conns)
+	}
+}
+
 // 删节点清掉节点 IP 限制记录。
 func TestDeleteNodePurgesNodeIPLimit(t *testing.T) {
 	lp := setupExpiryUser(t)

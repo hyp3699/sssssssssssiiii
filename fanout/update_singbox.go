@@ -31,15 +31,17 @@ import (
 // 2026-12-19 已核对 v1.14.10-xhttp-limiter：Release checksums.txt 与
 // GitHub API 资产 digest 一致。
 // 2026-12-24 v1.14.11-xhttp-limiter 同版本重打（连接时 IP 限制+trusted-xff），
-// 同日再重打（节点 IP 限制改整个节点总上限）：
-// Release checksums.txt 与 GitHub API 资产 digest 一致。
+// 同日再重打（节点 IP 限制改整个节点总上限），同日晚再重打
+// （IP 限制名额按最后流量活动过期，空闲半开连接不再永占名额）：
+// Release checksums.txt 与 GitHub API 资产 digest 一致，amd64 包
+// 已下载实算 SHA256 一致。
 var singboxPinnedHashes = map[string]string{
 	"v1.14.8-xhttp-limiter/linux-amd64":  "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
 	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
 	"v1.14.10-xhttp-limiter/linux-amd64": "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
 	"v1.14.10-xhttp-limiter/linux-arm64": "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
-	"v1.14.11-xhttp-limiter/linux-amd64": "88c332d64afcc08ce48e2d1f363b79d9456d06eedb686c8e71f4215b6439912f",
-	"v1.14.11-xhttp-limiter/linux-arm64": "832b27d165420d0458f68c14f4341c8e1eb53c1e5d65456e47e95750c3156e07",
+	"v1.14.11-xhttp-limiter/linux-amd64": "0809855d8a879e647933416821471329ed9fb1840961a3dd03bf09a730332517",
+	"v1.14.11-xhttp-limiter/linux-arm64": "ee58aa5195cec0bcd8c1675aea8c59ffee6db99a776eb828627cd79255972a31",
 }
 
 // verifySingboxTarball 校验下载的 tarball（S5），来源顺序：

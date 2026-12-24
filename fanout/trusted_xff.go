@@ -318,12 +318,12 @@ func nodeTrustedSourceCapable(n *node) bool {
 func nodeIPLimitWarn(n *node) string {
 	if n.IPLimit > 0 {
 		if nodeBehindProxy(n) && !trustedSourceReady() {
-			return "警告：该节点已设 IP 上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 " +
+			return "警告：该节点已设设备连接数量上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 " +
 				strings.Join(nodeProxyKinds(n), " / ") +
 				" 进来的流量认不出真实 IP、限制暂时不生效；在系统页更新 sing-box 内核后对账自动恢复（同版本号也要重装最新包）"
 		}
 		if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
-			return "警告：该节点已设 IP 上限，但当前内核不支持 PROXY protocol 还原真实 IP，SNI 分流进来的流量认不出真实 IP、限制暂时不生效；在系统页更新 sing-box 内核后对账自动恢复（同版本号也要重装最新包）"
+			return "警告：该节点已设设备连接数量上限，但当前内核不支持 PROXY protocol 还原真实 IP，SNI 分流进来的流量认不出真实 IP、限制暂时不生效；在系统页更新 sing-box 内核后对账自动恢复（同版本号也要重装最新包）"
 		}
 	}
 	if trustedXFFReady() || !nodeHTTPTransport(n) {
@@ -332,5 +332,5 @@ func nodeIPLimitWarn(n *node) string {
 	if nodeIPLimitBlockReason(n) != "" {
 		return ""
 	}
-	return "警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，IP 限制可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失"
+	return "警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，设备连接数量可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失"
 }

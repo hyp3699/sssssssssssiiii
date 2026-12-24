@@ -174,40 +174,41 @@ assert(wgSheet.includes('限速/流量不支持') && wgSheet.includes('disabled'
 assert(wgSheet.includes('>换密钥</button>') && !wgSheet.includes('>换 UUID</button>'), 'WireGuard 用户行是换密钥不是换 UUID');
 assert(wgSheet.includes('修改端口'), 'WireGuard 弹窗保留改端口');
 
-// ---- 节点 IP 限制（整个节点总 IP 上限）----
+// ---- 节点设备连接数量（整个节点合计，仍按不同来源 IP 计）----
 const ipSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 }), '{}');
-assert(ipSheet.includes('IP 限制') && ipSheet.includes('id="nIPLimit"') && ipSheet.includes('value="2"') && ipSheet.includes('id="nIPLimitSave"'), '节点弹窗有 IP 限制设置并回显上限');
-assert(ipSheet.includes('整个节点同时在线 IP 总上限') && ipSheet.includes('全部用户合计'), 'IP 限制说明节点总量口径');
-assert(ipSheet.includes('存量数值含义已变') && ipSheet.includes('以前这里是每个用户的上限'), 'IP 限制说明存量值含义已变');
-assert(ctx.nodeBadges(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 })).includes('节点总 IP 上限 2'), '节点卡片显示节点总 IP 上限标签');
-const ipBlockedSheet = ctx.nodeSheetHTML(Object.assign({}, wgNode, { ip_limit_block: 'WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点总 IP 上限不支持' }), '{}');
-assert(ipBlockedSheet.includes('节点总 IP 上限不支持') && ipBlockedSheet.includes('id="nIPLimitSave" disabled'), 'WG 节点 IP 限制入口禁用并说明');
-// 旧内核 XFF 警告：后端文案原样显示，入口仍可用（警告不是禁用）；
-// 说明文案按内核能力切换（连接时拒绝 vs 3 秒轮询踢）。
-const ipWarnText = '警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，IP 限制可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失';
+assert(ipSheet.includes('设备连接数量') && !ipSheet.includes('IP 限制') && ipSheet.includes('id="nIPLimit"') && ipSheet.includes('value="2"') && ipSheet.includes('id="nIPLimitSave"'), '节点弹窗有设备连接数量设置并回显上限');
+// 节点 IP 限制长说明文案已整段删除（2026-12-24 huang 要求），不留缩短版。
+assert(!ipSheet.includes('整个节点同时在线 IP 总上限') && !ipSheet.includes('全部用户合计') &&
+  !ipSheet.includes('存量数值含义已变') && !ipSheet.includes('以前这里是每个用户的上限'),
+  '节点设备连接数量长说明文案已删除');
+assert(ctx.nodeBadges(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2 })).includes('节点设备连接数量上限 2'), '节点卡片显示节点设备连接数量上限标签');
+const ipBlockedSheet = ctx.nodeSheetHTML(Object.assign({}, wgNode, { ip_limit_block: 'WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点设备连接数量上限不支持' }), '{}');
+assert(ipBlockedSheet.includes('节点设备连接数量上限不支持') && ipBlockedSheet.includes('id="nIPLimitSave" disabled'), 'WG 节点设备连接数量入口禁用并说明');
+// 旧内核 XFF 警告：后端文案原样显示，入口仍可用（警告不是禁用）。
+const ipWarnText = '警告：当前内核版本旧，会采信客户端自带的 X-Forwarded-For，这类 HTTP 传输的来源 IP 可被伪造，设备连接数量可被绕过；换成新版 -xhttp-limiter 内核后默认不采信，警告自动消失';
 const ipWarnSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2, ip_limit_warn: ipWarnText }), '{}');
 assert(ipWarnSheet.includes('X-Forwarded-For') && ipWarnSheet.includes('可被绕过'), '旧内核节点弹窗显示 XFF 伪造警告');
-assert(ipWarnSheet.includes('id="nIPLimitSave"') && !ipWarnSheet.includes('id="nIPLimitSave" disabled'), '警告不禁用 IP 限制入口');
-assert(ipWarnSheet.includes('约 3 秒内断开'), '旧内核说明是轮询踢口径');
+assert(ipWarnSheet.includes('id="nIPLimitSave"') && !ipWarnSheet.includes('id="nIPLimitSave" disabled'), '警告不禁用设备连接数量入口');
+assert(!ipWarnSheet.includes('约 3 秒内断开'), '长说明里的轮询踢文案已删');
 const ipConnSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2, conn_ip_limit: true }), '{}');
-assert(ipConnSheet.includes('建立时直接拒绝') && ipConnSheet.includes('90 秒宽限'), '新内核说明是连接时拒绝口径');
+assert(!ipConnSheet.includes('建立时直接拒绝') && !ipConnSheet.includes('90 秒宽限'), '长说明里的连接时拒绝文案已删');
 assert(!ipConnSheet.includes('X-Forwarded-For'), '新内核无 XFF 警告');
-// CDN/隧道/SNI 解禁说明：还原真实 IP 后同样受限制，CDN 直连
-// 流量按直连真实 IP 计；旧内核禁用原因由后端文案说明。
-assert(ipSheet.includes('还原真实 IP') && ipSheet.includes('同样受此限制') &&
-  ipSheet.includes('CDN 节点直连') && ipSheet.includes('按直连的真实 IP 计'),
-  'IP 限制说明 CDN/隧道/SNI 还原后受限制、直连按真实 IP 计');
+// 长说明里的 CDN/隧道/SNI 解禁文案一并删除；旧内核禁用原因仍由
+// 后端 ip_limit_block 文案说明（见下）。
+assert(!ipSheet.includes('还原真实 IP') && !ipSheet.includes('同样受此限制') &&
+  !ipSheet.includes('CDN 节点直连') && !ipSheet.includes('按直连的真实 IP 计'),
+  '长说明里的 CDN/隧道/SNI 文案已删');
 assert(!ipSheet.includes('不受此限制'), '旧文案「经 CDN 不受此限制」应删掉');
 const ipOldCDNSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], {
-  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设',
+  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，设备连接数量暂不支持；更新到新版 -xhttp-limiter 内核后可设',
 }), '{}');
 assert(ipOldCDNSheet.includes('trusted_source_header') && ipOldCDNSheet.includes('更新到新版') &&
   ipOldCDNSheet.includes('id="nIPLimitSave" disabled'), '旧内核 CDN 节点禁用并说明需更新内核');
 // 存量已设上限 + 旧内核禁用：回显存量值、警告不生效、可填 0 关闭。
 const ipStaleSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], {
   ip_limit: 3,
-  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设',
-  ip_limit_warn: '警告：该节点已设 IP 上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 CDN 进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复',
+  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，设备连接数量暂不支持；更新到新版 -xhttp-limiter 内核后可设',
+  ip_limit_warn: '警告：该节点已设设备连接数量上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 CDN 进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复',
 }), '{}');
 assert(ipStaleSheet.includes('存量上限 3 当前不生效') && ipStaleSheet.includes('可填 0 关闭') &&
   ipStaleSheet.includes('value="3"') && !ipStaleSheet.includes('id="nIPLimitSave" disabled'),
@@ -6275,7 +6276,7 @@ assert(el('#users').innerHTML.includes('WireGuard 不支持'), '限速页 WG-onl
 assert(el('#uspeedcur').textContent.includes('已禁用'), '限速弹窗说明 WG-only 入口已禁用');
 assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').disabled,
   '限速弹窗 WG-only 保存入口禁用');
-// ---- 到期时间 / IP 限制 ----
+// ---- 到期时间 / 设备连接数量 ----
 {
   ctx.subsState = { subs: [{
     name: 'carol', uuid: 'u-3', path: '/ghi', sub_url: 'https://sub.example.com/ghi',
@@ -6291,7 +6292,7 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.renderSubs();
   const h = el('#subs').innerHTML;
   assert(h.includes('已过期'), '过期用户卡片标已过期');
-  assert(h.includes('IP 上限 2'), '用户卡片显示 IP 上限');
+  assert(h.includes('设备连接数量上限 2') && !h.includes('IP 上限'), '用户卡片显示设备连接数量上限');
   assert(h.includes('到期 2027-01-31') && h.includes('剩余 44 天'), '用户卡片显示到期日与剩余天数');
 
   vm.runInContext('users = ' + JSON.stringify({ users: [{
@@ -6301,19 +6302,19 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.renderUsers();
   const uh = el('#users').innerHTML;
   assert(uh.includes('已过期（2026-12-01）'), '用户列表标已过期');
-  assert(uh.includes('IP 上限 2') && uh.includes('在线 2 个 IP'), '用户列表显示 IP 上限与在线数');
+  assert(uh.includes('设备连接数量上限 2') && uh.includes('在线 2 个 IP'), '用户列表显示设备连接数量上限与在线数');
 
   await ctx.openUser('carol');
   assert(el('#uexpire').value === '2026-12-01', '限速/流量弹窗填入到期日');
-  assert(el('#uiplimit').value === '2', '限速/流量弹窗填入 IP 上限');
+  assert(el('#uiplimit').value === '2', '限速/流量弹窗填入设备连接数量上限');
   assert(el('#uexpcur').textContent.includes('已过期') && el('#uexpcur').textContent.includes('1.1.1.1'),
     '弹窗显示已过期与在线 IP');
   const webGoExp = fs.readFileSync('web.go', 'utf8');
   assert(webGoExp.includes('id="uexpire"') && webGoExp.includes('id="uiplimit"') &&
     webGoExp.includes('id="uexpsave"') && webGoExp.includes('id="uexpdel"'),
-    '弹窗有到期/IP 输入与保存/清除按钮');
+    '弹窗有到期/设备连接数量输入与保存/清除按钮');
   const appJsExp = fs.readFileSync('web/app.js', 'utf8');
-  assert(appJsExp.includes("userPost('/api/users/limit'"), '保存到期/IP 走 /api/users/limit');
+  assert(appJsExp.includes("userPost('/api/users/limit'"), '保存到期/设备连接数量走 /api/users/limit');
 }
 
 // ---- v1.7.63：自签指纹展示 / 添加节点缺项 / 分组折叠卡片 ----
