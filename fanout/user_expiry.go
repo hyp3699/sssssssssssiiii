@@ -18,10 +18,10 @@ package main
 // "auth_user=<用户名> => route(limit-users)"。所以 IP 受限用户和限速
 // 用户一样走 bandwidth-limiter 出站（内部 route 复制分流规则，
 // 分流照常），且 limiter 的 route 规则改成每用户一条，规则字段
-// 就能认出连接属于谁。面板每 10 秒拉一次 /connections，按用户数
+// 就能认出连接属于谁。面板每 3 秒拉一次 /connections，按用户数
 // 不同来源 IP，超过上限的 IP（按最早连接时间排，超出的算新 IP）
 // 的连接用 DELETE /connections/{id} 断开——检测+踢超限档，
-// 不是连接建立瞬间拒绝；超限 IP 重连后约 10 秒内会被再踢，
+// 不是连接建立瞬间拒绝；超限 IP 重连后约 3 秒内会被再踢，
 // 实际用不了。需要带 bandwidth-limiter 的内核（与限速同一要求），
 // clash_api 由面板自动在 config.json 里开（127.0.0.1:9095 + 随机
 // secret）；已有 clash_api 配置时沿用现有的。经 CDN / SNI 分流
@@ -1428,34 +1428,63 @@ func onlineIPsOf(name string) []string {
 
 var clashHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
+// ipPollInterval 是 IP 限制轮询周期。3 秒一轮：超限 IP 重连后
+// 约 3 秒内被再踢。粘性名额的释放窗口（ipSlotTracker，90 秒）
+// 与轮询周期无关，不随这里改。
+const ipPollInterval = 3 * time.Second
+
+// ipLimitsConfigured 是否存在任一 IP 限制配置（用户级或节点级
+// 任一 >0）。只读一次本地 user_limits.json，不碰 clash_api；
+// 轮询每轮先查它，运行时新设的限制下一轮（≤3 秒）即被感知。
+func ipLimitsConfigured() bool {
+	st := loadUserLimits()
+	for _, e := range st.Users {
+		if e != nil && e.IPLimit > 0 {
+			return true
+		}
+	}
+	for _, limit := range st.Nodes {
+		if limit > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // pollIPLimits 拉一次连接表，踢超限 IP 的连接。用户级与节点级
-// 都没有限制时不拉。
-func pollIPLimits() {
+// 都没有限制时不拉 clash_api（只读本地配置），返回 false；
+// 有限制配置返回 true。
+func pollIPLimits() bool {
+	if !ipLimitsConfigured() {
+		return false
+	}
 	limits := ipLimitedUsers()
 	nodeLimits := nodeLimitsByTag()
 	if len(limits) == 0 && len(nodeLimits) == 0 {
-		return
+		// 限制挂在已删的节点上等情形：配置还在，但没有可判定的
+		// 分组，不拉连接表。
+		return true
 	}
 	addr, secret, ok := clashAPIConf()
 	if !ok {
-		return
+		return true
 	}
 	base := "http://" + addr
 	req, err := http.NewRequest(http.MethodGet, base+"/connections", nil)
 	if err != nil {
-		return
+		return true
 	}
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
 	resp, err := clashHTTPClient.Do(req)
 	if err != nil {
-		return
+		return true
 	}
 	blob, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return true
 	}
 	kick, online := ipLimitKicksTracked(parseClashConns(blob), limits, nodeLimits, globalIPSlots, time.Now())
 	onlineIPsCache.Lock()
@@ -1477,13 +1506,15 @@ func pollIPLimits() {
 	if len(kick) > 0 {
 		log.Printf("IP 限制：断开 %d 条超限连接", len(kick))
 	}
+	return true
 }
 
 // ---- 后台循环与 HTTP ----
 
 var userLimitLoopOnce sync.Once
 
-// startUserLimitLoop 启动到期对账（每分钟）与 IP 轮询（每 10 秒）。
+// startUserLimitLoop 启动到期对账（每分钟）与 IP 轮询（每 3 秒；
+// 无任何 IP 限制时每轮只读本地配置、不拉 clash_api）。
 // 面板与 agent 独立模式各调一次，Once 防重复。
 func startUserLimitLoop() {
 	userLimitLoopOnce.Do(func() {
@@ -1499,16 +1530,16 @@ func startUserLimitLoop() {
 				log.Printf("用户到期对账失败: %v", err)
 			}
 			minute := time.NewTicker(time.Minute)
-			tenSec := time.NewTicker(10 * time.Second)
+			poll := time.NewTicker(ipPollInterval)
 			defer minute.Stop()
-			defer tenSec.Stop()
+			defer poll.Stop()
 			for {
 				select {
 				case now := <-minute.C:
 					if err := reconcileUserLimits(now); err != nil {
 						log.Printf("用户到期对账失败: %v", err)
 					}
-				case <-tenSec.C:
+				case <-poll.C:
 					pollIPLimits()
 				}
 			}

@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -206,4 +209,72 @@ func TestDeleteNodePurgesNodeIPLimit(t *testing.T) {
 		t.Fatalf("删节点后限制记录应清掉，实际 %d", got)
 	}
 	_ = lp
+}
+
+// IP 轮询周期 3 秒；无任何 IP 限制时不拉 clash_api，运行时设了
+// 限制后下一轮即拉（配置每轮重读，不需要重启循环）。
+func TestIPLimitPollIntervalAndIdleSkip(t *testing.T) {
+	if ipPollInterval != 3*time.Second {
+		t.Fatalf("IP 轮询周期应为 3 秒，实际 %v", ipPollInterval)
+	}
+	if ipSlotGrace != 90*time.Second {
+		t.Fatalf("粘性名额释放窗口应保持 90 秒，实际 %v", ipSlotGrace)
+	}
+	lp, _ := setupPanel(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"connections":[]}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	cfg := `{"experimental":{"clash_api":{"external_controller":"` + addr + `","secret":"s3cret"}}}`
+	if err := os.WriteFile(lp.MainConfig, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 无限制：不拉，返回 false。
+	if pollIPLimits() {
+		t.Fatal("无 IP 限制时 pollIPLimits 应返回 false")
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("无 IP 限制时不应拉 clash_api，实际拉了 %d 次", got)
+	}
+	// 运行时设用户级限制：下一轮即拉。
+	st := &userLimitStore{
+		Users: map[string]*userLimitEntry{"alice": {IPLimit: 1}},
+		Nodes: map[string]int{},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if !pollIPLimits() {
+		t.Fatal("有用户级 IP 限制时 pollIPLimits 应返回 true")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("有 IP 限制时应拉一次 clash_api，实际 %d 次", got)
+	}
+	// 改成只有节点级限制（挂在不存在的节点文件上）：配置被感知，
+	// 但没有可判定分组，不拉连接表。
+	st.Users = map[string]*userLimitEntry{}
+	st.Nodes = map[string]int{"gone.json": 2}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if !pollIPLimits() {
+		t.Fatal("有节点级 IP 限制配置时 pollIPLimits 应返回 true")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("节点限制无可判定分组时不应拉 clash_api，实际共 %d 次", got)
+	}
+	// 清掉全部限制：回到不拉。
+	st.Nodes = map[string]int{}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if pollIPLimits() {
+		t.Fatal("清掉全部 IP 限制后 pollIPLimits 应返回 false")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("清掉限制后不应再拉 clash_api，实际共 %d 次", got)
+	}
 }
