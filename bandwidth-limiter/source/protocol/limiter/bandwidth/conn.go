@@ -150,3 +150,64 @@ func packetConnWithUploadBandwidthWrapper(ctx context.Context, conn net.PacketCo
 func packetConnWithBidirectionalBandwidthWrapper(ctx context.Context, conn net.PacketConn, limiter BandwidthLimiter, reverse bool) net.PacketConn {
 	return NewPacketConnWithUploadBandwidthLimiter(ctx, NewPacketConnWithDownloadBandwidthLimiter(ctx, conn, limiter), limiter)
 }
+
+// connWithIPLimitActivity keeps an IP-limit slot's lastActivity fresh
+// while the connection moves traffic and releases the slot reference on
+// close. Without the traffic touch, a slot could only be released by
+// Close, and an idle half-open connection (phone switched node/network,
+// neither peer closes) would hold its slot forever. Existing
+// connections are never kicked when their slot expires; they just stop
+// blocking new IPs, and their touches land on the pruned orphan slot.
+type connWithIPLimitActivity struct {
+	net.Conn
+	touch   func()
+	onClose func()
+}
+
+func (conn *connWithIPLimitActivity) Read(p []byte) (n int, err error) {
+	n, err = conn.Conn.Read(p)
+	if n > 0 {
+		conn.touch()
+	}
+	return n, err
+}
+
+func (conn *connWithIPLimitActivity) Write(p []byte) (n int, err error) {
+	n, err = conn.Conn.Write(p)
+	if n > 0 {
+		conn.touch()
+	}
+	return n, err
+}
+
+func (conn *connWithIPLimitActivity) Close() error {
+	conn.onClose()
+	return conn.Conn.Close()
+}
+
+type packetConnWithIPLimitActivity struct {
+	net.PacketConn
+	touch   func()
+	onClose func()
+}
+
+func (conn *packetConnWithIPLimitActivity) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+	n, addr, err = conn.PacketConn.ReadFrom(p)
+	if n > 0 {
+		conn.touch()
+	}
+	return n, addr, err
+}
+
+func (conn *packetConnWithIPLimitActivity) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	n, err = conn.PacketConn.WriteTo(p, addr)
+	if n > 0 {
+		conn.touch()
+	}
+	return n, err
+}
+
+func (conn *packetConnWithIPLimitActivity) Close() error {
+	conn.onClose()
+	return conn.PacketConn.Close()
+}

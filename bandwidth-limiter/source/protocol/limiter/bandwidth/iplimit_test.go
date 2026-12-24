@@ -56,21 +56,29 @@ func ipMetadata(user, inbound, sourceIP string) *adapter.InboundContext {
 
 func mustAcquire(t *testing.T, tracker *ipLimitTracker, metadata *adapter.InboundContext) func() {
 	t.Helper()
-	release, err := tracker.acquire(metadata)
+	release, _ := mustAcquireTouch(t, tracker, metadata)
+	return release
+}
+
+// mustAcquireTouch is mustAcquire plus the traffic touch function, for
+// tests that simulate traffic keeping a slot alive.
+func mustAcquireTouch(t *testing.T, tracker *ipLimitTracker, metadata *adapter.InboundContext) (release, touch func()) {
+	t.Helper()
+	release, touch, err := tracker.acquire(metadata)
 	if err != nil {
 		t.Fatalf("acquire(%s/%s/%s) = %v, want success", metadata.User, metadata.Inbound, metadata.Source.Addr, err)
 	}
 	if release == nil {
-		// Nothing claimed (unlimited scope): hand back a no-op so tests can
-		// release unconditionally.
-		return func() {}
+		// Nothing claimed (unlimited scope): hand back no-ops so tests can
+		// release/touch unconditionally.
+		return func() {}, func() {}
 	}
-	return release
+	return release, touch
 }
 
 func mustReject(t *testing.T, tracker *ipLimitTracker, metadata *adapter.InboundContext) *ipLimitExceededError {
 	t.Helper()
-	release, err := tracker.acquire(metadata)
+	release, _, err := tracker.acquire(metadata)
 	if err == nil {
 		if release != nil {
 			release()
@@ -100,7 +108,7 @@ func TestIPLimitUserScopeRejectsOverLimit(t *testing.T) {
 		t.Fatalf("rejection = %+v, want user scope limit 2", exceeded)
 	}
 	// Another user is unaffected (and claims nothing: bob has no limit).
-	if releaseBob, err := tracker.acquire(ipMetadata("bob", "vless-1", "203.0.113.3")); err != nil || releaseBob != nil {
+	if releaseBob, _, err := tracker.acquire(ipMetadata("bob", "vless-1", "203.0.113.3")); err != nil || releaseBob != nil {
 		t.Fatalf("unlimited user acquire = (release set: %v, %v), want (nil, nil)", releaseBob != nil, err)
 	}
 
@@ -120,13 +128,13 @@ func TestIPLimitZeroAndUnconfiguredAreUnlimited(t *testing.T) {
 		t.Fatal("tracker created with only zero limits")
 	}
 	var nilTracker *ipLimitTracker
-	if release, err := nilTracker.acquire(ipMetadata("alice", "vless-1", "203.0.113.1")); release != nil || err != nil {
+	if release, touch, err := nilTracker.acquire(ipMetadata("alice", "vless-1", "203.0.113.1")); release != nil || touch != nil || err != nil {
 		t.Fatalf("nil tracker acquire = (release set: %v, %v), want (nil, nil)", release != nil, err)
 	}
 
 	tracker, _ := newTestTracker(map[string]int{"alice": 1}, nil, time.Minute)
 	for i := 0; i < 5; i++ {
-		release, err := tracker.acquire(ipMetadata("bob", "vless-1", "203.0.113.9"))
+		release, _, err := tracker.acquire(ipMetadata("bob", "vless-1", "203.0.113.9"))
 		if release != nil || err != nil {
 			t.Fatalf("unlimited user acquire = (release set: %v, %v), want (nil, nil)", release != nil, err)
 		}
@@ -158,9 +166,10 @@ func TestIPLimitGracePeriod(t *testing.T) {
 	releaseNew()
 }
 
-// TestIPLimitReleaseIsIdempotentAndRefcounted: one IP with two connections
-// keeps its slot until both close, and double-closing a connection must not
-// decrement another connection's reference.
+// TestIPLimitReleaseIsIdempotentAndRefcounted: double-closing a
+// connection must not corrupt the slot, and releasing a connection
+// whose slot already expired (idle-held past the grace period) must not
+// free the slot another IP has since taken.
 func TestIPLimitReleaseIsIdempotentAndRefcounted(t *testing.T) {
 	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, time.Minute)
 
@@ -168,14 +177,22 @@ func TestIPLimitReleaseIsIdempotentAndRefcounted(t *testing.T) {
 	release2 := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
 	release1()
 	release1() // double close
-	clock.Advance(2 * time.Minute)
-	// Second connection still holds the slot well past the grace period.
+	clock.Advance(30 * time.Second)
+	// Within the grace period of the last activity the slot is held.
 	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
-	release2()
-	release2()
-	clock.Advance(2 * time.Minute)
+	clock.Advance(31 * time.Second)
+	// The second connection is still open but idle past the grace
+	// period: the slot expires by inactivity, refs notwithstanding.
 	release3 := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	// The idle connection finally closes (twice): orphan release must
+	// not free the new owner's slot.
+	release2()
+	release2()
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
 	release3()
+	clock.Advance(2 * time.Minute)
+	release4 := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	release4()
 }
 
 // TestIPLimitInboundScopeIsNodeTotal: inbound_ip_limits caps the distinct
@@ -317,8 +334,8 @@ func TestIPLimitUnusableSourceAllowed(t *testing.T) {
 		ipMetadata("", "vless-1", ""),
 		nil,
 	} {
-		release, err := tracker.acquire(metadata)
-		if release != nil || err != nil {
+		release, touch, err := tracker.acquire(metadata)
+		if release != nil || touch != nil || err != nil {
 			t.Fatalf("acquire(%+v) = (release set: %v, %v), want (nil, nil)", metadata, release != nil, err)
 		}
 	}
@@ -374,7 +391,7 @@ func TestIPLimitConcurrentAcquire(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			metadata := ipMetadata("alice", "vless-1", netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String())
-			release, err := tracker.acquire(metadata)
+			release, _, err := tracker.acquire(metadata)
 			if err == nil {
 				mu.Lock()
 				admitted++
@@ -411,7 +428,7 @@ func TestIPLimitConcurrentNodeTotal(t *testing.T) {
 				user = "user-" + netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String()
 			}
 			metadata := ipMetadata(user, "vless-1", netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String())
-			release, err := tracker.acquire(metadata)
+			release, _, err := tracker.acquire(metadata)
 			if err == nil {
 				mu.Lock()
 				admitted++
@@ -811,4 +828,248 @@ func TestOutboundEmptyNameUserPlaceholder(t *testing.T) {
 		t.Fatal("second unauthenticated IP forwarded past the node total")
 	}
 	first.Close()
+}
+
+// TestIPLimitIdleHeldConnectionExpires is the 2026-12-24 field bug: the
+// slot-owning connection never closes and never moves traffic again
+// (phone switched node/network, half-open / idle pooled connection), so
+// a close-based release held the slot forever and the new IP was still
+// rejected minutes later, far past the grace period. The slot must
+// expire one grace period after the last activity, connection still
+// open or not, and the old IP then needs a fresh claim like anyone else.
+func TestIPLimitIdleHeldConnectionExpires(t *testing.T) {
+	tracker, clock := newTestTracker(nil, map[string]int{"vless-1": 1}, 90*time.Second)
+
+	// IP1 connects and goes idle without closing (no release, no touch).
+	releaseIdle, touchIdle := mustAcquireTouch(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	clock.Advance(2 * time.Second)
+	// Past the grace period since the last activity: IP2 takes the slot
+	// even though IP1's connection is still open.
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	// IP1 is now the outsider for new connections.
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	// Traffic on the old idle connection touches only its pruned orphan
+	// slot; it must not resurrect IP1's claim or disturb IP2's.
+	touchIdle()
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	releaseNewAgain := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	// The old connection finally closing is likewise harmless.
+	releaseIdle()
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	releaseNew()
+	releaseNewAgain()
+}
+
+// TestIPLimitTrafficKeepsSlot: a connection that keeps moving traffic
+// holds its slot indefinitely, however long it stays open; once the
+// traffic stops, the slot expires one grace period after the last touch.
+func TestIPLimitTrafficKeepsSlot(t *testing.T) {
+	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, 90*time.Second)
+
+	release, touch := mustAcquireTouch(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	// Traffic every 60s for ten minutes: never released.
+	for i := 0; i < 10; i++ {
+		clock.Advance(60 * time.Second)
+		touch()
+		mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	}
+	// Traffic stops but the connection stays open (idle pooled conn):
+	// still held inside the grace period, released after it.
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	clock.Advance(2 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	release()
+	releaseNew()
+}
+
+// TestIPLimitRejectedAttemptDoesNotRefresh: rejected retries neither
+// extend the holder's grace nor claim/refresh a slot for the rejected
+// IP, so the slot still frees one grace period after the holder's last
+// activity however often the outsider retries inside the window.
+func TestIPLimitRejectedAttemptDoesNotRefresh(t *testing.T) {
+	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, 90*time.Second)
+
+	release := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	release() // normal close: grace runs from here
+	for _, advance := range []time.Duration{30 * time.Second, 30 * time.Second, 29 * time.Second} {
+		clock.Advance(advance)
+		mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	}
+	// 89s after the close, despite rejections at 30/60/89s.
+	clock.Advance(2 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	releaseNew()
+
+	// Same while the holder is idle-held open: rejections do not push
+	// the expiry out.
+	clock.Advance(91 * time.Second) // let IP2's closed slot expire first
+	releaseIdle := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	clock.Advance(80 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	clock.Advance(11 * time.Second)
+	releaseNew2 := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	releaseIdle()
+	releaseNew2()
+}
+
+// TestIPLimitConnWrapperTouchesOnTraffic: the conn wrapper touches the
+// slot on Read/Write data (both directions) and releases on Close; the
+// packet wrapper does the same on ReadFrom/WriteTo.
+func TestIPLimitConnWrapperTouchesOnTraffic(t *testing.T) {
+	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, 90*time.Second)
+
+	release, touch := mustAcquireTouch(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	wrapped := wrapConnIPLimit(clientConn, release, touch)
+	// Idle past half the grace, then traffic in each direction keeps
+	// the slot: expiry is measured from the last chunk, not the claim.
+	clock.Advance(80 * time.Second)
+	go func() { _, _ = serverConn.Write([]byte("ping")) }()
+	buf := make([]byte, 4)
+	if _, err := wrapped.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(80 * time.Second)
+	go func() { _, _ = serverConn.Read(buf) }()
+	if _, err := wrapped.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(80 * time.Second)
+	// 240s after the claim, 80s after the last traffic: still held.
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	// Close is the last activity; the slot frees one grace after it.
+	wrapped.Close()
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	clock.Advance(2 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	releaseNew()
+}
+
+// fakeNetPacketConn is a minimal net.PacketConn with scripted reads.
+type fakeNetPacketConn struct {
+	readData []byte
+	closed   bool
+}
+
+func (c *fakeNetPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	return copy(p, c.readData), &net.UDPAddr{IP: net.ParseIP("203.0.113.1"), Port: 12345}, nil
+}
+func (c *fakeNetPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) { return len(p), nil }
+func (c *fakeNetPacketConn) Close() error                                 { c.closed = true; return nil }
+func (c *fakeNetPacketConn) LocalAddr() net.Addr                          { return nil }
+func (c *fakeNetPacketConn) SetDeadline(t time.Time) error                { return nil }
+func (c *fakeNetPacketConn) SetReadDeadline(t time.Time) error            { return nil }
+func (c *fakeNetPacketConn) SetWriteDeadline(t time.Time) error           { return nil }
+
+func TestIPLimitPacketConnWrapperTouchesOnTraffic(t *testing.T) {
+	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, 90*time.Second)
+
+	release, touch := mustAcquireTouch(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.1"))
+	raw := &fakeNetPacketConn{readData: []byte("data")}
+	wrapped := wrapPacketConnIPLimit(raw, release, touch)
+	clock.Advance(80 * time.Second)
+	if _, _, err := wrapped.ReadFrom(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(80 * time.Second)
+	if _, err := wrapped.WriteTo([]byte("data"), &net.UDPAddr{IP: net.ParseIP("203.0.113.1"), Port: 53}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(80 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.2"))
+	wrapped.Close()
+	if !raw.closed {
+		t.Fatal("packet wrapper Close did not close the underlying conn")
+	}
+	clock.Advance(91 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.2"))
+	releaseNew()
+}
+
+// TestOutboundIPLimitIdleHeldConnectionExpires is the outbound wiring of
+// the field bug: the first connection stays open and idle (never
+// closed, no traffic), and after the grace period a new IP is forwarded
+// anyway. The idle connection itself is never kicked.
+func TestOutboundIPLimitIdleHeldConnectionExpires(t *testing.T) {
+	finalOutbound := newFakeOutbound("direct")
+	outboundManager := &fakeOutboundManager{
+		byTag:           map[string]adapter.Outbound{"direct": finalOutbound},
+		defaultOutbound: finalOutbound,
+	}
+	connectionManager := &recordingConnectionManager{called: make(chan struct{}, 4)}
+	ctx := service.ContextWithRegistry(context.Background(), service.NewRegistry())
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, outboundManager)
+	ctx = service.ContextWith[adapter.ConnectionManager](ctx, connectionManager)
+	ctx = service.ContextWith[log.Factory](ctx, log.NewNOPFactory())
+
+	instance, err := NewOutbound(ctx, nil, logger.NOP(), "limit-users", option.BandwidthLimiterOutboundOptions{
+		Strategy: "users",
+		Users: []option.BandwidthLimiterUser{{
+			Name:     "alice",
+			Strategy: "global",
+			Mode:     "bidirectional",
+			Speed:    mustSpeed(t, "10MB"),
+			IPLimit:  1,
+		}},
+		InboundIPLimits:     map[string]int{"vless-1": 1},
+		IPLimitGraceSeconds: 90,
+		Route:               option.RouteOptions{Final: "direct"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := instance.(*Outbound)
+	scope := adapter.NewScope(ctx, logger.NOP())
+	defer scope.Close()
+	if err = limiter.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatal(err)
+	}
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	limiter.ipLimits.now = clock.Now
+
+	connect := func(sourceIP string) (wrapped net.Conn, forwarded bool) {
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+		metadata := adapter.InboundContext{
+			Inbound:     "vless-1",
+			User:        "alice",
+			Source:      M.Socksaddr{Addr: netip.MustParseAddr(sourceIP), Port: 12345},
+			Destination: M.ParseSocksaddrHostPort("example.com", 443),
+		}
+		limiter.NewConnection(ctx, clientConn, metadata, nil)
+		select {
+		case <-connectionManager.called:
+			return connectionManager.conn, true
+		default:
+			return nil, false
+		}
+	}
+
+	idle, forwarded := connect("203.0.113.1")
+	if !forwarded {
+		t.Fatal("first connection was not forwarded")
+	}
+	// Idle-held: no close, no traffic. Inside the grace the new IP is
+	// still refused; past it, forwarded despite the open idle conn.
+	clock.Advance(89 * time.Second)
+	if _, forwarded := connect("203.0.113.2"); forwarded {
+		t.Fatal("connection forwarded during the grace period")
+	}
+	clock.Advance(2 * time.Second)
+	second, forwarded := connect("203.0.113.2")
+	if !forwarded {
+		t.Fatal("new IP not forwarded after idle-held slot expiry")
+	}
+	// The idle connection was never kicked: closing it now is a normal
+	// close, and the new owner's slot survives it.
+	idle.Close()
+	if _, forwarded := connect("203.0.113.1"); forwarded {
+		t.Fatal("old IP forwarded while the new owner holds the slot")
+	}
+	second.Close()
 }

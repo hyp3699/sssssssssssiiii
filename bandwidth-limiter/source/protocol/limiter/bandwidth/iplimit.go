@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -35,15 +36,26 @@ import (
 // stricter whole-node ceiling).
 //
 // A slot is one distinct source IP, however many TCP connections or UDP
-// sessions it holds, and however many users connect from it. When the
-// last connection from an IP closes, the slot is kept for a grace period
-// (default 90s, the panel's sticky-slot grace) before another IP may
-// take it: clients churn connections constantly (video segments, QUIC
-// migration), and releasing instantly would let a second device snatch
-// the slot during a momentary gap and lock the first one out. The cost
-// is symmetric: after a genuine network switch the old IP's slot blocks
-// the new IP for up to the grace period once the old connections have
-// actually closed.
+// sessions it holds, and however many users connect from it. A slot is
+// kept until the grace period (default 90s, the panel's sticky-slot
+// grace) after its last activity — a connection claiming it, traffic on
+// any of its connections, or a connection closing — before another IP
+// may take it: clients churn connections constantly (video segments,
+// QUIC migration), and releasing instantly would let a second device
+// snatch the slot during a momentary gap and lock the first one out.
+// The cost is symmetric: after a genuine network switch the old IP's
+// slot blocks the new IP for up to the grace period.
+//
+// Expiry is by last activity, not by connection close: a phone that
+// switches node or network leaves half-open / idle pooled connections
+// behind whose Close may never fire (neither peer closes, no FIN, no
+// traffic), and a close-based release would hold the slot forever,
+// locking the new IP out well past the grace period (2026-12-24 field
+// report: new IP still rejected minutes after the old one went away).
+// An idle connection therefore stops holding its slot one grace period
+// after its last traffic, while a connection that keeps moving traffic
+// holds the slot indefinitely. Existing connections are never kicked
+// either way; only new connections are judged.
 //
 // Connections with no usable source identity are never limited: a missing
 // or loopback source IP means the real client address was stripped upstream
@@ -90,11 +102,50 @@ func (e *ipLimitExceededError) Error() string {
 		e.user, e.sourceIP, e.limit)
 }
 
+// ipSlotTouchInterval throttles lastActivity writes from connection
+// traffic: a busy connection touches on every Read/Write chunk, and
+// recording activity at most once a second is plenty against a grace
+// period measured in tens of seconds.
+const ipSlotTouchInterval = time.Second
+
 type ipSlot struct {
+	// refs counts live connections claiming this slot. It no longer
+	// decides release (lastActivity does); it is kept so a release can
+	// be accounted and for debugging. A slot whose connections are all
+	// idle half-open husks has refs > 0 and still expires.
 	refs int
-	// idleSince is when refs last dropped to zero; the slot is released
-	// once it has been idle for the grace period.
-	idleSince time.Time
+	// lastActivity is the Unix-nano time of the slot's last activity:
+	// claim, traffic on any claiming connection, or a claiming
+	// connection closing. The slot is released once it has been
+	// inactive for the grace period, whatever refs says. Atomic
+	// because connection goroutines touch it outside the tracker lock.
+	lastActivity atomic.Int64
+}
+
+// touch records traffic activity at now, throttled to one write per
+// ipSlotTouchInterval. Touching a slot that was already pruned (an idle
+// connection outliving its slot) only updates the orphan; the IP must
+// claim a fresh slot with a new connection.
+func (s *ipSlot) touch(now time.Time) {
+	nano := now.UnixNano()
+	if cur := s.lastActivity.Load(); nano-cur > int64(ipSlotTouchInterval) {
+		s.lastActivity.CompareAndSwap(cur, nano)
+	}
+}
+
+// setActivity records activity at now unconditionally (claim / close),
+// never moving the timestamp backwards.
+func (s *ipSlot) setActivity(now time.Time) {
+	nano := now.UnixNano()
+	for {
+		cur := s.lastActivity.Load()
+		if nano <= cur {
+			return
+		}
+		if s.lastActivity.CompareAndSwap(cur, nano) {
+			return
+		}
+	}
 }
 
 type ipSlotGroupKey struct {
@@ -148,17 +199,22 @@ func newIPLimitTracker(userLimits, inboundLimits map[string]int, grace time.Dura
 }
 
 // acquire claims a slot for the connection described by metadata and returns
-// the release function to call when the connection closes. The release
-// function is idempotent. A nil tracker, an unlimited user, or an unusable
-// source identity yields a nil release and no error, so callers can skip
-// wrapping the connection entirely and keep the unlimited path unchanged.
-func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), error) {
+// the release function to call when the connection closes plus the touch
+// function to call whenever the connection moves traffic (it keeps the
+// slot's lastActivity fresh, so an active connection never loses its slot
+// and an idle half-open one stops holding it after the grace period). The
+// release function is idempotent. A nil tracker, an unlimited user, or an
+// unusable source identity yields nil functions and no error, so callers
+// can skip wrapping the connection entirely and keep the unlimited path
+// unchanged. A rejected connection claims nothing and touches nothing, so
+// rejected retries never refresh anyone's slot.
+func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (release func(), touch func(), err error) {
 	if t == nil || metadata == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	sourceIP := metadata.Source.Addr.Unmap().WithZone("")
 	if !sourceIP.IsValid() || sourceIP.IsLoopback() || sourceIP.IsUnspecified() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	type scopeLimit struct {
 		key   ipSlotGroupKey
@@ -179,7 +235,7 @@ func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), erro
 		}
 	}
 	if len(scopes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	t.mtx.Lock()
@@ -197,7 +253,7 @@ func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), erro
 			continue
 		}
 		if len(group) >= scope.limit {
-			return nil, t.rejectLocked(metadata, sourceIP, scope.limit, scope.node, now)
+			return nil, nil, t.rejectLocked(metadata, sourceIP, scope.limit, scope.node, now)
 		}
 	}
 	claimed := make([]*ipSlot, 0, len(scopes))
@@ -213,32 +269,45 @@ func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), erro
 			group[sourceIP] = slot
 		}
 		slot.refs++
+		slot.setActivity(now)
 		claimed = append(claimed, slot)
 	}
 	var once sync.Once
-	return func() {
+	release = func() {
 		once.Do(func() {
 			t.mtx.Lock()
 			defer t.mtx.Unlock()
 			releasedAt := t.now()
 			for _, slot := range claimed {
 				slot.refs--
-				if slot.refs == 0 {
-					slot.idleSince = releasedAt
-				}
+				// A normal close is the slot's last activity: the
+				// grace period runs from the close, exactly as
+				// before, so churn gaps stay protected.
+				slot.setActivity(releasedAt)
 			}
 		})
-	}, nil
+	}
+	touch = func() {
+		now := t.now()
+		for _, slot := range claimed {
+			slot.touch(now)
+		}
+	}
+	return release, touch, nil
 }
 
-// pruneGroupLocked drops slots idle past the grace period and returns the
-// group (possibly nil). Groups are pruned lazily on access; a group nobody
-// touches again stays in memory, bounded by the distinct users, inbounds and IPs that
-// ever connected.
+// pruneGroupLocked drops slots inactive past the grace period and returns
+// the group (possibly nil). Inactivity is judged by lastActivity alone,
+// not refs: a slot held only by idle half-open connections (refs > 0,
+// Close never fires) expires one grace period after its last traffic,
+// while a slot with traffic inside the grace period is kept however
+// long its connections have been open. Groups are pruned lazily on
+// access; a group nobody touches again stays in memory, bounded by the
+// distinct users, inbounds and IPs that ever connected.
 func (t *ipLimitTracker) pruneGroupLocked(key ipSlotGroupKey, now time.Time) map[netip.Addr]*ipSlot {
 	group := t.groups[key]
 	for ip, slot := range group {
-		if slot.refs == 0 && now.Sub(slot.idleSince) > t.grace {
+		if now.UnixNano()-slot.lastActivity.Load() > int64(t.grace) {
 			delete(group, ip)
 		}
 	}

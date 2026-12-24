@@ -8,7 +8,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
-	"github.com/sagernet/sing-box/common/onclose"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -229,21 +228,24 @@ func (h *Outbound) logConnectionError(ctx context.Context, err error) {
 	h.logger.ErrorContext(ctx, err)
 }
 
-// wrapConnIPLimit releases the claimed IP slot when the connection closes.
-// A nil release (nothing claimed) leaves the connection unwrapped, so
-// configurations without IP limits keep the exact previous conn stack.
-func wrapConnIPLimit(conn net.Conn, releaseIP func()) net.Conn {
+// wrapConnIPLimit keeps the claimed IP slot's lastActivity fresh while
+// the connection moves traffic and releases the slot reference when it
+// closes, so the slot expires one grace period after the last traffic
+// even if Close never fires (idle half-open connection). A nil release
+// (nothing claimed) leaves the connection unwrapped, so configurations
+// without IP limits keep the exact previous conn stack.
+func wrapConnIPLimit(conn net.Conn, releaseIP, touchIP func()) net.Conn {
 	if releaseIP == nil {
 		return conn
 	}
-	return onclose.NewConn(conn, releaseIP)
+	return &connWithIPLimitActivity{Conn: conn, touch: touchIP, onClose: releaseIP}
 }
 
-func wrapPacketConnIPLimit(conn net.PacketConn, releaseIP func()) net.PacketConn {
+func wrapPacketConnIPLimit(conn net.PacketConn, releaseIP, touchIP func()) net.PacketConn {
 	if releaseIP == nil {
 		return conn
 	}
-	return onclose.NewPacketConn(conn, releaseIP)
+	return &packetConnWithIPLimitActivity{PacketConn: conn, touch: touchIP, onClose: releaseIP}
 }
 
 func releaseIPSlot(releaseIP func()) {
@@ -258,7 +260,7 @@ func releaseIPSlot(releaseIP func()) {
 // released when the returned connection is closed. Internal dials carry no
 // inbound metadata and are never limited (see ipLimitTracker.acquire).
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	releaseIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
+	releaseIP, touchIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -273,11 +275,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		releaseIPSlot(releaseIP)
 		return nil, err
 	}
-	return wrapConnIPLimit(wrappedConn, releaseIP), nil
+	return wrapConnIPLimit(wrappedConn, releaseIP, touchIP), nil
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	releaseIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
+	releaseIP, touchIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -292,14 +294,14 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		releaseIPSlot(releaseIP)
 		return nil, err
 	}
-	return wrapPacketConnIPLimit(wrappedConn, releaseIP), nil
+	return wrapPacketConnIPLimit(wrappedConn, releaseIP, touchIP), nil
 }
 
 func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
 	// Claim the IP slot before anything else: an over-limit source IP is
 	// refused here, at connection time, and never reaches the destination.
-	releaseIP, err := h.ipLimits.acquire(&metadata)
+	releaseIP, touchIP, err := h.ipLimits.acquire(&metadata)
 	if err != nil {
 		h.logConnectionError(ctx, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -312,7 +314,7 @@ func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	wrappedConn = wrapConnIPLimit(wrappedConn, releaseIP)
+	wrappedConn = wrapConnIPLimit(wrappedConn, releaseIP, touchIP)
 	if h.router == nil {
 		h.forwardConnection(ctx, wrappedConn, metadata, onClose)
 		return
@@ -322,7 +324,7 @@ func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 
 func (h *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
-	releaseIP, err := h.ipLimits.acquire(&metadata)
+	releaseIP, touchIP, err := h.ipLimits.acquire(&metadata)
 	if err != nil {
 		h.logConnectionError(ctx, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -335,7 +337,7 @@ func (h *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	packetConn = wrapPacketConnIPLimit(packetConn, releaseIP)
+	packetConn = wrapPacketConnIPLimit(packetConn, releaseIP, touchIP)
 	if h.router == nil {
 		h.forwardPacketConnection(ctx, bufio.NewPacketConn(packetConn), metadata, onClose)
 		return
