@@ -177,15 +177,20 @@ func TestV1728SameVersionRebuildOffered(t *testing.T) {
 	if !st.HasUpdate {
 		t.Error("同版本、本机老构建、Release 带标记：应提示更新")
 	}
+	// Vision 标记有了、其余标记还缺（同版本重打加的连接时 IP
+	// 限制 / 真实 IP 还原 / PROXY protocol）：仍提示重装。
+	// 2026-12-24 实测旧逻辑只查 Vision，v1.14.11 重打三次
+	// 面板一直报已是最新。
 	v1728VisionEnc(t, true)
-	if st, _ = checkSingboxUpdate(); st.HasUpdate {
-		t.Error("本机已是带标记的新构建：不应提示更新")
+	if st, _ = checkSingboxUpdate(); !st.HasUpdate {
+		t.Error("同版本缺其余能力标记：应提示重装最新包")
 	}
-	v1728VisionEnc(t, false)
-	srv2 := singboxTestServer(t, []releaseInfo{{TagName: "v1.14.9-xhttp-limiter", Body: "old"}}, nil)
-	githubAPI = srv2.URL
-	if st, _ = checkSingboxUpdate(); st.HasUpdate {
-		t.Error("Release 没标记：同版本不应提示更新")
+	// 标记齐全：不提示更新，但允许手动重装同版本。
+	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ = checkSingboxUpdate(); st.HasUpdate || !st.Reinstall {
+		t.Errorf("本机已是标记齐全的新构建：不应提示更新且可重装，实际 has=%v reinstall=%v", st.HasUpdate, st.Reinstall)
 	}
 	fake.out[lp.Bin+" version"] = "sing-box version v1.15.0\n"
 	githubAPI = srv.URL

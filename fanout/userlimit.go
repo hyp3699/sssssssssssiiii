@@ -351,6 +351,15 @@ func trustedSourceReady() bool { return kernelHas("trusted_source_header") }
 // 剥头中转形态、绝不下发该字段（旧内核 unknown field FATAL）。
 func proxyProtocolReady() bool { return kernelHas("fanout_proxy_protocol_v1") }
 
+// kernelMissingMarkers 当前内核缺不缺面板要用的能力标记。同版本
+// 重打的构建靠它和老构建区分（版本号一样）：缺任一标记就说明
+// 装的是老构建，更新检查要提示重装同版本最新包。以后内核再加
+// 探针标记，这里同步加上。
+func kernelMissingMarkers() bool {
+	return !visionEncSupported() || !connIPLimitReady() ||
+		!trustedSourceReady() || !proxyProtocolReady()
+}
+
 func fileContains(path string, needle []byte) bool {
 	f, err := os.Open(path)
 	if err != nil {

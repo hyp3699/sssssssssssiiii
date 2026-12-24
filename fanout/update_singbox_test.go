@@ -125,14 +125,33 @@ func TestCheckSingboxUpdate(t *testing.T) {
 	if st.Notes != "limiter 更新说明" {
 		t.Errorf("更新说明不对: %q", st.Notes)
 	}
-	// 已经是最新时不提示更新。
-	fake.out[lp.Bin+" version"] = "sing-box version v1.14.8\n"
+	// 同版本号但本机是缺标记的老构建（同版本重打前）：提示更新。
+	// 2026-12-24 实测：v1.14.11 重打三次，旧逻辑只查 Vision 标记，
+	// 面板报已是最新、更新按钮不给，PROXY protocol 解不了禁。
+	fake.out[lp.Bin+" version"] = "sing-box version v1.14.8\n\nTags: with_vless_vision_encryption\n"
+	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits trusted_source_header"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	st, err = checkSingboxUpdate()
+	if err != nil {
+		t.Fatalf("检查更新失败: %v", err)
+	}
+	if !st.HasUpdate || !st.Reinstall {
+		t.Errorf("同版本缺 fanout_proxy_protocol_v1 标记应提示重装，实际 has=%v reinstall=%v", st.HasUpdate, st.Reinstall)
+	}
+	// 标记齐全的同版本最新构建：不提示更新，但允许手动重装同版本。
+	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	st, err = checkSingboxUpdate()
 	if err != nil {
 		t.Fatalf("检查更新失败: %v", err)
 	}
 	if st.HasUpdate {
-		t.Error("已经是 v1.14.8 时不应提示更新")
+		t.Error("已经是 v1.14.8 且标记齐全时不应提示更新")
+	}
+	if !st.Reinstall {
+		t.Error("同版本号应允许手动重装最新包")
 	}
 }
 

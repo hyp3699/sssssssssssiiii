@@ -241,7 +241,7 @@ func nodeIPLimitBlockReason(n *node) string {
 		case !nodeTrustedSourceCapable(n):
 			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，IP 限制不支持")
 		case !trustedSourceReady():
-			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设")
+			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 		}
 	}
 	if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
@@ -249,7 +249,7 @@ func nodeIPLimitBlockReason(n *node) string {
 		// 解禁（stream 改直指 Reality 入站，见
 		// syncSelfStealProxyForm）；旧内核只能剥头中转、来源
 		// 恒为 127.0.0.1，保持禁用。
-		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设")
+		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，IP 限制暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 	}
 	return strings.Join(reasons, "；")
 }

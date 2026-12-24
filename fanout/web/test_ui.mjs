@@ -1415,6 +1415,15 @@ await ctx.openUpdateModal('singbox');
 assert(el('#updvers').innerHTML.includes('v1.14.7') && el('#updvers').innerHTML.includes('v1.14.8-xhttp-limiter'), 'sing-box 弹窗显示当前版与最新版');
 assert(!el('#updGo').hidden && el('#updGo').textContent.includes('更新到 v1.14.8-xhttp-limiter'), 'sing-box 有新版时弹窗里有更新按钮');
 assert(el('#updnote').textContent.includes('只升版本号'), 'sing-box 弹窗注明只升版本号');
+// sing-box 同版本号缺标记（同版本重打）：提示重装最新包
+responses['api/update/singbox/check'] = { current: 'v1.14.11', latest: 'v1.14.11-xhttp-limiter', has_update: true, reinstall: true, notes: '', url: '' };
+await ctx.openUpdateModal('singbox');
+assert(!el('#updGo').hidden && el('#updGo').textContent.includes('更新到 v1.14.11-xhttp-limiter'), 'sing-box 同版本缺标记时有更新按钮');
+assert(el('#updstatus').textContent.includes('同版本号有新构建'), 'sing-box 同版本缺标记时说明是新构建');
+// sing-box 同版本号标记齐全：仍给重装同版本按钮
+responses['api/update/singbox/check'] = { current: 'v1.14.11', latest: 'v1.14.11-xhttp-limiter', has_update: false, reinstall: true, notes: '', url: '' };
+await ctx.openUpdateModal('singbox');
+assert(!el('#updGo').hidden && el('#updGo').textContent.includes('重装同版本 v1.14.11-xhttp-limiter'), 'sing-box 同版本时有重装按钮');
 // 点更新按钮走后台作业：先显示“正在启动更新…”
 responses['api/update/nginx/apply'] = { ok: true, started: true, latest: '1.27.4-1~bookworm' };
 responses['api/update/nginx/check'] = { current: '1.22.1', latest: '1.27.4-1~bookworm', has_update: true, notes: '', url: '' };

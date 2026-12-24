@@ -69,6 +69,12 @@ type SingboxUpdateStatus struct {
 	Current   string `json:"current"`
 	Latest    string `json:"latest"`
 	HasUpdate bool   `json:"has_update"`
+	// Reinstall 同版本号也允许重装最新包：-xhttp-limiter 会同版本
+	// 重打（加补丁不升版本号），光比版本号看不出新旧，必须留一条
+	// 手动重装的路，否则旧构建永远换不掉（2026-12-24 实测：
+	// v1.14.11 重打三次，面板一直报已是最新，PROXY protocol
+	// 标记探不到、偷自己 IP 限制解不了禁）。
+	Reinstall bool   `json:"reinstall,omitempty"`
 	Notes     string `json:"notes"`
 	URL       string `json:"url"`
 }
@@ -159,15 +165,21 @@ func checkSingboxUpdate() (*SingboxUpdateStatus, error) {
 	}
 	latest := strings.TrimSpace(rel.TagName)
 	has := versionLess(cur, latest)
-	// v1.7.28：同版本号重发的新构建（Release 说明里带 Vision + 加密标记 tag）也算有更新——
-	// 本机内核还是没标记的老构建时提示更新（版本号一样，光比版本号永远不会提示）。
-	if !has && !versionLess(latest, cur) && strings.Contains(rel.Body, visionEncBuildTag) && !visionEncSupported() {
+	sameVersion := !has && !versionLess(latest, cur)
+	// 同版本号重打的新构建也算有更新：本机内核缺当前面板要用的
+	// 任一能力标记（Vision 加密 / 连接时 IP 限制 / 真实 IP 还原 /
+	// PROXY protocol），说明装的是同版本的老构建，提示重装最新包。
+	// v1.7.28 只查了 Vision 标记，2026-12-24 v1.14.11 同版本重打
+	// 三次加的后三个标记没查，面板报已是最新、更新按钮不给，
+	// 偷自己 IP 限制一直解不了禁。
+	if sameVersion && kernelMissingMarkers() {
 		has = true
 	}
 	return &SingboxUpdateStatus{
 		Current:   cur,
 		Latest:    latest,
 		HasUpdate: has,
+		Reinstall: sameVersion,
 		Notes:     strings.TrimSpace(rel.Body),
 		URL:       rel.HTMLURL,
 	}, nil

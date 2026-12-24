@@ -4202,7 +4202,8 @@ async function openUpdateModal(kind){
   await refreshUpdateModal();
 }
 
-// 查最新版本并填进弹窗：有新版亮起“更新到 X”，已是最新就不给更新按钮。
+// 查最新版本并填进弹窗：有新版亮起“更新到 X”，已是最新就不给更新按钮
+// （sing-box 同版本号例外：同版本重打的构建版本号不变，给“重装同版本”按钮）。
 async function refreshUpdateModal(){
   const kind = updKind;
   if(!kind) return;
@@ -4220,7 +4221,13 @@ async function refreshUpdateModal(){
       const go = $('#updGo');
       go.hidden = false; go.disabled = false;
       go.textContent = '更新到 ' + st.latest;
-      setUpdStatus('有新版本');
+      setUpdStatus(st.reinstall ? '同版本号有新构建（本机内核缺新功能标记），重装最新包' : '有新版本');
+    } else if(kind === 'singbox' && st.reinstall){
+      updLatest = st.latest;
+      const go = $('#updGo');
+      go.hidden = false; go.disabled = false;
+      go.textContent = '重装同版本 ' + st.latest;
+      setUpdStatus('已是最新版本号；同版本重打过构建时可重装最新包');
     } else {
       $('#updGo').hidden = true;
       setUpdStatus(st.latest ? '已是最新（' + st.latest + '）' : '已是最新');

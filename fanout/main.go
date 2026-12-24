@@ -696,7 +696,9 @@ func apiSingboxUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "检查更新失败: " + err.Error()})
 		return
 	}
-	if !st.HasUpdate {
+	// 同版本号也放行重装：-xhttp-limiter 同版本重打时版本号
+	// 不变，旧构建只能靠重装同版本最新包换掉。
+	if !st.HasUpdate && !st.Reinstall {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false, "message": "已经是最新版"})
 		return
 	}

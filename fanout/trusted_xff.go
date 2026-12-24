@@ -320,10 +320,10 @@ func nodeIPLimitWarn(n *node) string {
 		if nodeBehindProxy(n) && !trustedSourceReady() {
 			return "警告：该节点已设 IP 上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 " +
 				strings.Join(nodeProxyKinds(n), " / ") +
-				" 进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复"
+				" 进来的流量认不出真实 IP、限制暂时不生效；在系统页更新 sing-box 内核后对账自动恢复（同版本号也要重装最新包）"
 		}
 		if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
-			return "警告：该节点已设 IP 上限，但当前内核不支持 PROXY protocol 还原真实 IP，SNI 分流进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复"
+			return "警告：该节点已设 IP 上限，但当前内核不支持 PROXY protocol 还原真实 IP，SNI 分流进来的流量认不出真实 IP、限制暂时不生效；在系统页更新 sing-box 内核后对账自动恢复（同版本号也要重装最新包）"
 		}
 	}
 	if trustedXFFReady() || !nodeHTTPTransport(n) {
