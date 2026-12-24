@@ -111,6 +111,13 @@ type Options struct {
 	// by the server. Default 8192 for TCP and http.DefaultMaxHeaderBytes for H3.
 	ServerMaxHeaderBytes int32 `json:"server_max_header_bytes,omitempty"`
 
+	// TrustedXForwardedFor (server only): honour X-Forwarded-For for the
+	// connection source address. Default false = source is the TCP peer;
+	// a direct client cannot spoof its source IP. Enable only behind a
+	// CDN / reverse proxy that sets XFF (mirrors Xray trustedXForwardedFor
+	// and the trusted-xff patch for the other sing-box transports).
+	TrustedXForwardedFor bool `json:"trusted_x_forwarded_for,omitempty"`
+
 	// DownloadSettings overrides the separate GET used by packet-up, stream-up
 	// and stream-down. For a different dialer, destination or TLS configuration,
 	// use NewClientWithDownload.

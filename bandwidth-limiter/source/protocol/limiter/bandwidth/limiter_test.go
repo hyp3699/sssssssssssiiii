@@ -413,9 +413,11 @@ func (m *fakeOutboundManager) Create(context.Context, adapter.Router, log.Contex
 }
 
 type recordingConnectionManager struct {
-	called   chan struct{}
-	this     N.Dialer
-	metadata adapter.InboundContext
+	called     chan struct{}
+	this       N.Dialer
+	conn       net.Conn
+	packetConn N.PacketConn
+	metadata   adapter.InboundContext
 }
 
 func (m *recordingConnectionManager) Start(adapter.StartStage, *adapter.Scope) error { return nil }
@@ -428,12 +430,14 @@ func (m *recordingConnectionManager) TrackPacketConn(conn net.PacketConn) net.Pa
 
 func (m *recordingConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	m.this = this
+	m.conn = conn
 	m.metadata = metadata
 	m.called <- struct{}{}
 }
 
 func (m *recordingConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	m.this = this
+	m.packetConn = conn
 	m.metadata = metadata
 	m.called <- struct{}{}
 }

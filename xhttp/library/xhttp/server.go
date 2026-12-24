@@ -699,7 +699,7 @@ func (s *Server) handleStreamOne(w http.ResponseWriter, r *http.Request) {
 		reader:  reader,
 		writer:  writer,
 		local:   nil,
-		remote:  parseRemote(r),
+		remote:  s.parseRemote(r),
 		onClose: func() error { close(done); return nil },
 	}
 
@@ -716,7 +716,7 @@ func (s *Server) handleStreamOne(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	source := sHttp.SourceAddress(r)
+	source := s.sourceAddress(r)
 	s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, func(error) { _ = conn.Close() })
 
 	select {
@@ -758,7 +758,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 		reader: reader,
 		writer: writer,
 		local:  nil,
-		remote: parseRemote(r),
+		remote: s.parseRemote(r),
 		onClose: func() error {
 			close(done)
 			return nil
@@ -781,7 +781,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 		}
 	}()
 
-	source := sHttp.SourceAddress(r)
+	source := s.sourceAddress(r)
 	s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, nil)
 
 	// Wait until the connection is really done (async handlers return before
@@ -807,10 +807,22 @@ func (s *Server) invalid(w http.ResponseWriter, r *http.Request, code int, err e
 	}
 }
 
-func parseRemote(r *http.Request) net.Addr {
+// sourceAddress returns the connection source: the TCP peer, unless
+// trusted_x_forwarded_for is set, in which case X-Forwarded-For is
+// honoured exactly as stock sing-box does (sHttp.SourceAddress).
+func (s *Server) sourceAddress(r *http.Request) M.Socksaddr {
+	if s.opts.TrustedXForwardedFor {
+		return sHttp.SourceAddress(r)
+	}
+	return M.ParseSocksaddr(r.RemoteAddr).Unwrap()
+}
+
+func (s *Server) parseRemote(r *http.Request) net.Addr {
 	// Prefer the real client IP from X-Forwarded-For (set by CDNs / reverse
-	// proxies). The first entry is the originating client.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	// proxies) only when trusted_x_forwarded_for is set; otherwise a direct
+	// client could spoof its source IP. The first entry is the originating
+	// client.
+	if xff := r.Header.Get("X-Forwarded-For"); s.opts.TrustedXForwardedFor && xff != "" {
 		first := xff
 		if i := strings.IndexByte(xff, ','); i >= 0 {
 			first = xff[:i]

@@ -10,9 +10,10 @@
 
     { "type": "bandwidth-limiter", "tag": "limit-users", "strategy": "users",
       "users": [
-        { "name": "alice", "strategy": "global", "mode": "bidirectional", "speed": "10MB" },
+        { "name": "alice", "strategy": "global", "mode": "bidirectional", "speed": "10MB", "ip_limit": 2 },
         { "name": "bob",   "strategy": "connection", "mode": "download", "speed": "2MB" }
       ],
+      "inbound_ip_limits": { "vless-in": 1 },
       "route": { "final": "direct" } },
 
     { "type": "bandwidth-limiter", "tag": "limit-tuic", "strategy": "global",

@@ -2,10 +2,13 @@ package bandwidth
 
 import (
 	"context"
+	"errors"
 	"net"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/onclose"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -31,11 +34,17 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	ctx         context.Context
-	outbound    adapter.OutboundManager
-	connection  adapter.ConnectionManager
-	logger      logger.ContextLogger
-	strategy    BandwidthStrategy
+	ctx        context.Context
+	outbound   adapter.OutboundManager
+	connection adapter.ConnectionManager
+	logger     logger.ContextLogger
+	strategy   BandwidthStrategy
+	// ipLimits enforces users[].ip_limit / inbound_ip_limits at connection
+	// time; nil when neither is configured. State is per outbound instance:
+	// a config reload builds a fresh tracker, so slots held by connections
+	// from before the reload are forgotten until they reconnect (the
+	// panel's polling remains the backstop for that window).
+	ipLimits    *ipLimitTracker
 	outboundTag string
 	detour      adapter.Outbound
 	// router is the sub-router of this outbound's own `route.rules`. It is nil
@@ -55,8 +64,17 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Route.Final == tag {
 		return nil, E.New("final outbound of outbound/bandwidth-limiter[", tag, "] is itself")
 	}
+	if options.IPLimitGraceSeconds < 0 {
+		return nil, E.New("invalid ip_limit_grace_seconds: ", options.IPLimitGraceSeconds)
+	}
+	for inboundTag, limit := range options.InboundIPLimits {
+		if limit < 0 {
+			return nil, E.New("invalid inbound_ip_limits for inbound ", inboundTag, ": ", limit)
+		}
+	}
 	var strategy BandwidthStrategy
 	var err error
+	userIPLimits := make(map[string]int, len(options.Users))
 	switch options.Strategy {
 	case "users":
 		usersStrategies := make(map[string]BandwidthStrategy, len(options.Users))
@@ -64,11 +82,17 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			if user.Speed == nil {
 				return nil, E.New("missing speed for user: ", user.Name)
 			}
+			if user.IPLimit < 0 {
+				return nil, E.New("invalid ip_limit for user ", user.Name, ": ", user.IPLimit)
+			}
 			userStrategy, err := CreateStrategy(user.Strategy, user.Mode, user.ConnectionType, user.Speed.Value(), options.FlowKeys)
 			if err != nil {
 				return nil, err
 			}
 			usersStrategies[user.Name] = userStrategy
+			if user.IPLimit > 0 {
+				userIPLimits[user.Name] = user.IPLimit
+			}
 		}
 		strategy = NewUsersBandwidthStrategy(usersStrategies)
 	default:
@@ -91,12 +115,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	outbound := &Outbound{
-		Adapter:     outbound.NewAdapter(C.TypeBandwidthLimiter, tag, nil, outboundDependencies(tag, options)),
-		ctx:         ctx,
-		outbound:    outboundManager,
-		connection:  service.FromContext[adapter.ConnectionManager](ctx),
-		logger:      logger,
-		strategy:    strategy,
+		Adapter:    outbound.NewAdapter(C.TypeBandwidthLimiter, tag, nil, outboundDependencies(tag, options)),
+		ctx:        ctx,
+		outbound:   outboundManager,
+		connection: service.FromContext[adapter.ConnectionManager](ctx),
+		logger:     logger,
+		strategy:   strategy,
+		ipLimits: newIPLimitTracker(userIPLimits, options.InboundIPLimits,
+			time.Duration(options.IPLimitGraceSeconds)*time.Second),
 		outboundTag: options.Route.Final,
 		router:      subRouter,
 	}
@@ -192,40 +218,101 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
+// logConnectionError logs a rejected connection, downgrading repeat IP-limit
+// rejections to debug so a retrying over-limit client cannot flood the log.
+func (h *Outbound) logConnectionError(ctx context.Context, err error) {
+	var exceeded *ipLimitExceededError
+	if errors.As(err, &exceeded) && exceeded.throttled {
+		h.logger.DebugContext(ctx, err)
+		return
+	}
+	h.logger.ErrorContext(ctx, err)
+}
+
+// wrapConnIPLimit releases the claimed IP slot when the connection closes.
+// A nil release (nothing claimed) leaves the connection unwrapped, so
+// configurations without IP limits keep the exact previous conn stack.
+func wrapConnIPLimit(conn net.Conn, releaseIP func()) net.Conn {
+	if releaseIP == nil {
+		return conn
+	}
+	return onclose.NewConn(conn, releaseIP)
+}
+
+func wrapPacketConnIPLimit(conn net.PacketConn, releaseIP func()) net.PacketConn {
+	if releaseIP == nil {
+		return conn
+	}
+	return onclose.NewPacketConn(conn, releaseIP)
+}
+
+func releaseIPSlot(releaseIP func()) {
+	if releaseIP != nil {
+		releaseIP()
+	}
+}
+
+// DialContext and ListenPacket are the detour paths (another outbound dialing
+// through this limiter). The IP slot is claimed before dialing, so an
+// over-limit connection is refused without touching the destination, and
+// released when the returned connection is closed. Internal dials carry no
+// inbound metadata and are never limited (see ipLimitTracker.acquire).
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	releaseIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
+	if err != nil {
+		return nil, err
+	}
 	conn, err := h.detour.DialContext(ctx, network, destination)
 	if err != nil {
+		releaseIPSlot(releaseIP)
 		return nil, err
 	}
 	wrappedConn, err := h.strategy.wrapConn(ctx, conn, adapter.ContextFrom(ctx), true)
 	if err != nil {
 		conn.Close()
+		releaseIPSlot(releaseIP)
 		return nil, err
 	}
-	return wrappedConn, nil
+	return wrapConnIPLimit(wrappedConn, releaseIP), nil
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	releaseIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
+	if err != nil {
+		return nil, err
+	}
 	conn, err := h.detour.ListenPacket(ctx, destination)
 	if err != nil {
+		releaseIPSlot(releaseIP)
 		return nil, err
 	}
 	wrappedConn, err := h.strategy.wrapPacketConn(ctx, conn, adapter.ContextFrom(ctx), true)
 	if err != nil {
 		conn.Close()
+		releaseIPSlot(releaseIP)
 		return nil, err
 	}
-	return wrappedConn, nil
+	return wrapPacketConnIPLimit(wrappedConn, releaseIP), nil
 }
 
 func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	// Claim the IP slot before anything else: an over-limit source IP is
+	// refused here, at connection time, and never reaches the destination.
+	releaseIP, err := h.ipLimits.acquire(&metadata)
+	if err != nil {
+		h.logConnectionError(ctx, err)
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
 	wrappedConn, err := h.strategy.wrapConn(ctx, conn, &metadata, false)
 	if err != nil {
+		releaseIPSlot(releaseIP)
 		h.logger.ErrorContext(ctx, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
+	wrappedConn = wrapConnIPLimit(wrappedConn, releaseIP)
 	if h.router == nil {
 		h.forwardConnection(ctx, wrappedConn, metadata, onClose)
 		return
@@ -235,12 +322,20 @@ func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 
 func (h *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	releaseIP, err := h.ipLimits.acquire(&metadata)
+	if err != nil {
+		h.logConnectionError(ctx, err)
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
 	packetConn, err := h.strategy.wrapPacketConn(ctx, bufio.NewNetPacketConn(conn), &metadata, false)
 	if err != nil {
+		releaseIPSlot(releaseIP)
 		h.logger.ErrorContext(ctx, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
+	packetConn = wrapPacketConnIPLimit(packetConn, releaseIP)
 	if h.router == nil {
 		h.forwardPacketConnection(ctx, bufio.NewPacketConn(packetConn), metadata, onClose)
 		return

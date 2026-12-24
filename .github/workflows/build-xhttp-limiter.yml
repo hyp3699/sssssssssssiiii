@@ -327,6 +327,39 @@ jobs:
           go test -count=1 ./protocol/vless/...
 
       # ============================================================
+      # Add trusted X-Forwarded-For (opt-in; default: source = TCP peer)
+      # Must run after xhttp apply: the xhttp options struct it patches
+      # only exists once that has run.
+      # ============================================================
+
+      - name: Apply trusted XFF
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 _self/trusted-xff/apply.py
+
+          gofmt -w \
+            option/v2ray_transport.go \
+            option/naive.go \
+            protocol/naive/inbound.go \
+            transport/v2raygrpc/server.go \
+            transport/v2raygrpclite/server.go \
+            transport/v2raywebsocket/server.go \
+            transport/v2rayhttpupgrade/server.go \
+            transport/v2rayhttp/server.go
+
+          test "$(grep -c 'trusted_x_forwarded_for' option/v2ray_transport.go)" -eq 5
+          test "$(grep -c 'trusted_x_forwarded_for' option/naive.go)" -eq 1
+          grep -q 'loaded && s.trustedXForwardedFor' transport/v2raygrpc/server.go
+          grep -q 'func (s \*Server) sourceAddress' transport/v2raygrpclite/server.go
+          grep -q 'func (s \*Server) sourceAddress' transport/v2raywebsocket/server.go
+          grep -q 'func (s \*Server) sourceAddress' transport/v2rayhttpupgrade/server.go
+          grep -q 'func (s \*Server) sourceAddress' transport/v2rayhttp/server.go
+          grep -q 'func (n \*Inbound) sourceAddress' protocol/naive/inbound.go
+          go vet ./option ./protocol/naive ./transport/v2raygrpc ./transport/v2raygrpclite ./transport/v2raywebsocket ./transport/v2rayhttpupgrade ./transport/v2rayhttp
+
+      # ============================================================
       # Format
       # ============================================================
 
@@ -701,7 +734,7 @@ jobs:
                   { "name": "vless-xhttp-user1", "uuid": "00000000-0000-4000-8000-000000000001" },
                   { "name": "tttttt", "uuid": "00000000-0000-4000-8000-000000000002" }
                 ],
-                "transport": { "type": "xhttp", "path": "/xhttp" }
+                "transport": { "type": "xhttp", "path": "/xhttp", "trusted_x_forwarded_for": true }
               }
             ],
             "outbounds": [
@@ -711,9 +744,10 @@ jobs:
                 "tag": "limit-users",
                 "strategy": "users",
                 "users": [
-                  { "name": "vless-xhttp-user1", "strategy": "global", "mode": "bidirectional", "speed": "10MB" },
+                  { "name": "vless-xhttp-user1", "strategy": "global", "mode": "bidirectional", "speed": "10MB", "ip_limit": 2 },
                   { "name": "tttttt", "strategy": "global", "mode": "bidirectional", "speed": "2MB" }
                 ],
+                "inbound_ip_limits": { "vless-xhttp-1": 2 },
                 "route": { "final": "direct" }
               },
               {
@@ -920,6 +954,11 @@ jobs:
 
             VLESS encryption (mlkem768x25519plus, Xray-compatible),
             incl. XTLS Vision over encryption (TLS / REALITY / raw TCP).
+
+            X-Forwarded-For is not trusted by default (source = TCP peer);
+            per-inbound transport option "trusted_x_forwarded_for": true
+            restores stock XFF handling for CDN nodes.
+            See trusted-xff/README.md.
 
             Additional build tags:
             - with_purego
