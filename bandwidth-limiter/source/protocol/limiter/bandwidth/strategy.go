@@ -188,6 +188,16 @@ func (s *UsersBandwidthStrategy) getStrategy(ctx context.Context, metadata *adap
 	if ok {
 		return strategy, nil
 	}
+	if user == "" {
+		// No auth_user: single-user protocols (Shadowsocks method
+		// inbound, Snell without users, WireGuard endpoint) routed here
+		// by inbound tag so the node-total IP limit applies. They have
+		// no per-user speed entry, so pass them through unshaped
+		// instead of refusing the connection outright. An unknown
+		// named user is still an error: that is a config mismatch the
+		// operator should see, not silently unshaped traffic.
+		return NewBypassBandwidthStrategy(), nil
+	}
 	return nil, E.New("user strategy not found: ", user)
 }
 

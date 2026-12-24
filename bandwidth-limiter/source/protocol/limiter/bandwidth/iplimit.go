@@ -9,40 +9,50 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 )
 
-// Per-user source-IP limit, enforced when a connection enters this outbound
-// instead of after the fact: a new connection whose source IP would exceed
-// the limit is rejected, existing connections are never touched.
+// Source-IP limits, enforced when a connection enters this outbound instead
+// of after the fact: a new connection whose source IP would exceed a limit
+// is rejected, existing connections are never touched.
 //
 // Two scopes share one tracker and are checked atomically, so a connection
 // rejected by one scope consumes no slot in the other:
 //
 //   - user scope: users[].ip_limit caps the distinct source IPs of one
 //     auth_user across every inbound routed through this outbound.
-//   - inbound scope: inbound_ip_limits[tag] caps the distinct source IPs of
-//     one auth_user on that inbound (metadata.Inbound carries the tag).
+//   - node scope: inbound_ip_limits[tag] caps the distinct source IPs on
+//     that inbound in total, across all users combined
+//     (metadata.Inbound carries the tag). It is a whole-node ceiling, not
+//     a per-user allowance: two users on the same node share the slots,
+//     and connections without an auth_user (single-user Shadowsocks,
+//     Snell without users, a WireGuard endpoint, ...) count towards the
+//     node total too, which is what makes a node limit enforceable on
+//     protocols that carry no per-user identity.
 //
-// Both scopes apply at once; the stricter one wins. This mirrors the panel's
-// polling semantics (user limit is a cross-node total, node limit is per
-// node, both judged), so the panel can keep polling as a fallback for older
-// kernels without the two disagreeing on the outcome.
+// Both scopes apply at once; the stricter one wins. The field name
+// inbound_ip_limits is unchanged from the earlier per-user-on-node
+// semantics: the panel gates emitting it on the string being present in
+// the kernel binary, and older panels keep working against a kernel that
+// now counts the node total (their per-node value simply becomes the
+// stricter whole-node ceiling).
 //
 // A slot is one distinct source IP, however many TCP connections or UDP
-// sessions it holds. When the last connection from an IP closes, the slot is
-// kept for a grace period (default 90s, the panel's sticky-slot grace)
-// before another IP may take it: clients churn connections constantly
-// (video segments, QUIC migration), and releasing instantly would let a
-// second device snatch the slot during a momentary gap and lock the first
-// one out. The cost is symmetric: after a genuine network switch the old
-// IP's slot blocks the new IP for up to the grace period once the old
-// connections have actually closed.
+// sessions it holds, and however many users connect from it. When the
+// last connection from an IP closes, the slot is kept for a grace period
+// (default 90s, the panel's sticky-slot grace) before another IP may
+// take it: clients churn connections constantly (video segments, QUIC
+// migration), and releasing instantly would let a second device snatch
+// the slot during a momentary gap and lock the first one out. The cost
+// is symmetric: after a genuine network switch the old IP's slot blocks
+// the new IP for up to the grace period once the old connections have
+// actually closed.
 //
 // Connections with no usable source identity are never limited: a missing
 // or loopback source IP means the real client address was stripped upstream
 // (CDN, SNI splitting, a local reverse proxy), so every client would share
-// one bucket and limiting it would lock out everyone at once. The same
-// applies to a missing auth_user. The panel already refuses to configure
-// node limits on such nodes; this keeps the user scope from misfiring when
-// the same user also connects through one.
+// one bucket and limiting it would lock out everyone at once. A missing
+// auth_user is NOT exempt from the node scope (see above); it only means
+// no user scope applies. The panel already refuses to configure node
+// limits on source-hiding nodes; the loopback/missing exemption keeps the
+// node scope from misfiring if such traffic is routed here anyway.
 
 // defaultIPLimitGrace matches the panel's sticky-slot grace (ipSlotGrace in
 // fanout) so kernel rejection and panel polling release a slot at roughly
@@ -69,8 +79,12 @@ type ipLimitExceededError struct {
 
 func (e *ipLimitExceededError) Error() string {
 	if e.nodeScope {
-		return fmt.Sprintf("ip limit exceeded for user %s on inbound %s: source %s would exceed %d IPs",
-			e.user, e.inbound, e.sourceIP, e.limit)
+		if e.user != "" {
+			return fmt.Sprintf("ip limit exceeded on inbound %s (node total, user %s): source %s would exceed %d IPs",
+				e.inbound, e.user, e.sourceIP, e.limit)
+		}
+		return fmt.Sprintf("ip limit exceeded on inbound %s (node total): source %s would exceed %d IPs",
+			e.inbound, e.sourceIP, e.limit)
 	}
 	return fmt.Sprintf("ip limit exceeded for user %s: source %s would exceed %d IPs",
 		e.user, e.sourceIP, e.limit)
@@ -84,7 +98,9 @@ type ipSlot struct {
 }
 
 type ipSlotGroupKey struct {
-	// scope is "" for the user-wide group, otherwise the inbound tag.
+	// scope is "" for the user-wide group (keyed by user), otherwise the
+	// inbound tag of the node-total group (user is always "" there: the
+	// whole node shares one group, whoever the connection belongs to).
 	scope string
 	user  string
 }
@@ -137,7 +153,7 @@ func newIPLimitTracker(userLimits, inboundLimits map[string]int, grace time.Dura
 // source identity yields a nil release and no error, so callers can skip
 // wrapping the connection entirely and keep the unlimited path unchanged.
 func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), error) {
-	if t == nil || metadata == nil || metadata.User == "" {
+	if t == nil || metadata == nil {
 		return nil, nil
 	}
 	sourceIP := metadata.Source.Addr.Unmap().WithZone("")
@@ -150,12 +166,16 @@ func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), erro
 		node  bool
 	}
 	var scopes []scopeLimit
-	if limit := t.userLimits[metadata.User]; limit > 0 {
-		scopes = append(scopes, scopeLimit{ipSlotGroupKey{user: metadata.User}, limit, false})
+	// User scope only applies to an identified user; the node scope
+	// applies to every connection on the inbound, identified or not.
+	if metadata.User != "" {
+		if limit := t.userLimits[metadata.User]; limit > 0 {
+			scopes = append(scopes, scopeLimit{ipSlotGroupKey{user: metadata.User}, limit, false})
+		}
 	}
 	if metadata.Inbound != "" {
 		if limit := t.inboundLimits[metadata.Inbound]; limit > 0 {
-			scopes = append(scopes, scopeLimit{ipSlotGroupKey{scope: metadata.Inbound, user: metadata.User}, limit, true})
+			scopes = append(scopes, scopeLimit{ipSlotGroupKey{scope: metadata.Inbound}, limit, true})
 		}
 	}
 	if len(scopes) == 0 {
@@ -213,7 +233,7 @@ func (t *ipLimitTracker) acquire(metadata *adapter.InboundContext) (func(), erro
 
 // pruneGroupLocked drops slots idle past the grace period and returns the
 // group (possibly nil). Groups are pruned lazily on access; a group nobody
-// touches again stays in memory, bounded by the distinct user/IP pairs that
+// touches again stays in memory, bounded by the distinct users, inbounds and IPs that
 // ever connected.
 func (t *ipLimitTracker) pruneGroupLocked(key ipSlotGroupKey, now time.Time) map[netip.Addr]*ipSlot {
 	group := t.groups[key]

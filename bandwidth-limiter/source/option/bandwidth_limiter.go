@@ -10,9 +10,11 @@ type BandwidthLimiterOutboundOptions struct {
 	Speed          *byteformats.NetworkBytesCompat `json:"speed,omitempty"`
 	Users          []BandwidthLimiterUser          `json:"users,omitempty"`
 	// InboundIPLimits caps, per inbound tag, how many distinct source IPs
-	// one user may connect from on that inbound at once (the panel's
-	// per-node IP limit). It combines with each user's IPLimit: a new
-	// connection must satisfy both. Missing or 0 means unlimited.
+	// may connect to that inbound at once in total, across all users
+	// combined and including connections without an auth_user (the
+	// panel's whole-node IP limit). It combines with each user's
+	// IPLimit: a new connection must satisfy both. Missing or 0 means
+	// unlimited.
 	InboundIPLimits map[string]int `json:"inbound_ip_limits,omitempty"`
 	// IPLimitGraceSeconds is how long an IP keeps its slot after its last
 	// connection closes, before another IP may take it. 0 uses the

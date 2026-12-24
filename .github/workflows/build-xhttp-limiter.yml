@@ -735,6 +735,22 @@ jobs:
                   { "name": "tttttt", "uuid": "00000000-0000-4000-8000-000000000002" }
                 ],
                 "transport": { "type": "xhttp", "path": "/xhttp", "trusted_x_forwarded_for": true }
+              },
+              {
+                "type": "shadowsocks",
+                "tag": "ss-single-1",
+                "listen": "127.0.0.1",
+                "listen_port": 18082,
+                "method": "aes-128-gcm",
+                "password": "test-password"
+              },
+              {
+                "type": "snell",
+                "tag": "snell-1",
+                "listen": "127.0.0.1",
+                "listen_port": 18083,
+                "version": 5,
+                "psk": "test-psk-123456"
               }
             ],
             "outbounds": [
@@ -747,7 +763,7 @@ jobs:
                   { "name": "vless-xhttp-user1", "strategy": "global", "mode": "bidirectional", "speed": "10MB", "ip_limit": 2 },
                   { "name": "tttttt", "strategy": "global", "mode": "bidirectional", "speed": "2MB" }
                 ],
-                "inbound_ip_limits": { "vless-xhttp-1": 2 },
+                "inbound_ip_limits": { "vless-xhttp-1": 2, "ss-single-1": 1, "snell-1": 1 },
                 "route": { "final": "direct" }
               },
               {
@@ -763,6 +779,7 @@ jobs:
             "route": {
               "rules": [
                 { "auth_user": ["vless-xhttp-user1", "tttttt"], "outbound": "limit-users" },
+                { "inbound": ["ss-single-1", "snell-1"], "outbound": "limit-users" },
                 { "inbound": ["vless-xhttp-1"], "outbound": "limit-inbound" }
               ],
               "final": "direct"
@@ -950,6 +967,9 @@ jobs:
 
             Bandwidth limiter (outbound type "bandwidth-limiter"):
             - per user (auth_user) and per inbound
+            - connection-time source-IP limits: users[].ip_limit per user,
+              inbound_ip_limits as the whole-node total across all users
+              (no-auth_user inbounds routed in by tag count too)
             - see bandwidth-limiter/README.md
 
             VLESS encryption (mlkem768x25519plus, Xray-compatible),

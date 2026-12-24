@@ -178,25 +178,63 @@ func TestIPLimitReleaseIsIdempotentAndRefcounted(t *testing.T) {
 	release3()
 }
 
-// TestIPLimitInboundScopeIsPerNode: inbound_ip_limits caps each user on that
-// inbound only; the same user on another inbound has its own slots, and a
-// user without a user-wide limit is still capped per node.
-func TestIPLimitInboundScopeIsPerNode(t *testing.T) {
-	tracker, _ := newTestTracker(nil, map[string]int{"vless-1": 1}, time.Minute)
+// TestIPLimitInboundScopeIsNodeTotal: inbound_ip_limits caps the distinct
+// source IPs on the inbound in total, across all users combined — not a
+// per-user allowance. Connections without an auth_user count towards the
+// total, the same IP shared by several users holds one slot, and another
+// inbound has its own total.
+func TestIPLimitInboundScopeIsNodeTotal(t *testing.T) {
+	tracker, _ := newTestTracker(nil, map[string]int{"vless-1": 2, "tuic-1": 1}, time.Minute)
 
 	release1 := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
-	exceeded := mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
-	if !exceeded.nodeScope || exceeded.inbound != "vless-1" {
-		t.Fatalf("rejection = %+v, want node scope on vless-1", exceeded)
+	release2 := mustAcquire(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	// Node total full (2 IPs from two different users): a third user with
+	// a third IP is rejected even though she has no user limit at all.
+	exceeded := mustReject(t, tracker, ipMetadata("carol", "vless-1", "203.0.113.3"))
+	if !exceeded.nodeScope || exceeded.inbound != "vless-1" || exceeded.limit != 2 {
+		t.Fatalf("rejection = %+v, want node scope limit 2 on vless-1", exceeded)
 	}
-	// Same user, same second IP, different inbound: allowed.
-	release2 := mustAcquire(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.2"))
-	// Different user on the limited inbound: own slot.
-	release3 := mustAcquire(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	// Same IP as an existing slot, whoever uses it: one shared slot.
+	release3 := mustAcquire(t, tracker, ipMetadata("carol", "vless-1", "203.0.113.1"))
+	release4 := mustAcquire(t, tracker, ipMetadata("", "vless-1", "203.0.113.2"))
+	// No auth_user with a new IP counts towards (and is rejected by) the
+	// node total: this is the single-user Shadowsocks / Snell case.
+	exceeded = mustReject(t, tracker, ipMetadata("", "vless-1", "203.0.113.4"))
+	if !exceeded.nodeScope || exceeded.user != "" {
+		t.Fatalf("rejection = %+v, want node scope with no user", exceeded)
+	}
+	// Another inbound has its own total.
+	release5 := mustAcquire(t, tracker, ipMetadata("carol", "tuic-1", "203.0.113.3"))
+	mustReject(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.4"))
 
 	release1()
 	release2()
 	release3()
+	release4()
+	release5()
+}
+
+// TestIPLimitNodeTotalGracePeriod: the grace period applies to the node
+// total too — after the last connection from the slot-owning IP closes,
+// another user's (or an unauthenticated) new IP stays rejected until the
+// grace expires, while the owning IP may reconnect at any time.
+func TestIPLimitNodeTotalGracePeriod(t *testing.T) {
+	tracker, clock := newTestTracker(nil, map[string]int{"vless-1": 1}, 90*time.Second)
+
+	release := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	release()
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	mustReject(t, tracker, ipMetadata("", "vless-1", "203.0.113.2"))
+	releaseAgain := mustAcquire(t, tracker, ipMetadata("", "vless-1", "203.0.113.1"))
+	releaseAgain()
+	// Grace restarts from the last close, whoever held the connection.
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	clock.Advance(2 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	releaseNew()
 }
 
 // TestIPLimitBothScopesAtomic: when the node scope rejects, the user scope
@@ -227,20 +265,56 @@ func TestIPLimitBothScopesAtomic(t *testing.T) {
 	release3()
 }
 
-// TestIPLimitUnusableSourceAllowed: loopback / missing source IP and missing
-// user are never limited — that is the CDN / SNI-split case where every
-// client would otherwise share one bucket.
+// TestIPLimitBothScopesAtomicUserRejects is the reverse direction: when
+// the user scope rejects, the node scope must not claim a slot for the
+// rejected IP either.
+func TestIPLimitBothScopesAtomicUserRejects(t *testing.T) {
+	tracker, _ := newTestTracker(
+		map[string]int{"alice": 1},
+		map[string]int{"vless-1": 2},
+		time.Minute,
+	)
+
+	// Alice fills her user limit on another inbound; bob takes one of the
+	// two vless-1 node slots.
+	release1 := mustAcquire(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.1"))
+	release2 := mustAcquire(t, tracker, ipMetadata("bob", "vless-1", "203.0.113.2"))
+	// Alice from a new IP on vless-1 is rejected by her user scope.
+	exceeded := mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.3"))
+	if exceeded.nodeScope {
+		t.Fatalf("rejection = %+v, want user scope", exceeded)
+	}
+	// The rejected IP claimed no node slot: carol may still take the
+	// second vless-1 slot from that very IP.
+	release3 := mustAcquire(t, tracker, ipMetadata("carol", "vless-1", "203.0.113.3"))
+	// Node total now genuinely full.
+	mustReject(t, tracker, ipMetadata("dave", "vless-1", "203.0.113.4"))
+
+	release1()
+	release2()
+	release3()
+}
+
+// TestIPLimitUnusableSourceAllowed: loopback / missing source IPs are never
+// limited — that is the CDN / SNI-split case where every client would
+// otherwise share one bucket. A missing user is not exempt from the node
+// total, though: it is only the source identity that can exempt a
+// connection.
 func TestIPLimitUnusableSourceAllowed(t *testing.T) {
 	tracker, _ := newTestTracker(map[string]int{"alice": 1}, map[string]int{"vless-1": 1}, time.Minute)
 
 	release := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
 	defer release()
+	// No auth_user, real source IP, node total full: rejected.
+	mustReject(t, tracker, ipMetadata("", "vless-1", "203.0.113.2"))
 	for _, metadata := range []*adapter.InboundContext{
 		ipMetadata("alice", "vless-1", "127.0.0.1"),
 		ipMetadata("alice", "vless-1", "::1"),
 		ipMetadata("alice", "vless-1", "0.0.0.0"),
+		ipMetadata("alice", "vless-1", "::"),
 		ipMetadata("alice", "vless-1", ""),
-		ipMetadata("", "vless-1", "203.0.113.2"),
+		ipMetadata("", "vless-1", "127.0.0.1"),
+		ipMetadata("", "vless-1", ""),
 		nil,
 	} {
 		release, err := tracker.acquire(metadata)
@@ -312,6 +386,43 @@ func TestIPLimitConcurrentAcquire(t *testing.T) {
 	wg.Wait()
 	if admitted != 3 {
 		t.Fatalf("admitted %d distinct IPs, want exactly 3", admitted)
+	}
+	for _, release := range releases {
+		release()
+	}
+}
+
+// TestIPLimitConcurrentNodeTotal: racing connections from distinct users
+// and distinct IPs admit exactly the node total, no more.
+func TestIPLimitConcurrentNodeTotal(t *testing.T) {
+	tracker, _ := newTestTracker(nil, map[string]int{"vless-1": 3}, time.Minute)
+
+	const attempts = 32
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var releases []func()
+	admitted := 0
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			user := ""
+			if i%2 == 0 {
+				user = "user-" + netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String()
+			}
+			metadata := ipMetadata(user, "vless-1", netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)}).String())
+			release, err := tracker.acquire(metadata)
+			if err == nil {
+				mu.Lock()
+				admitted++
+				releases = append(releases, release)
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if admitted != 3 {
+		t.Fatalf("admitted %d distinct IPs, want exactly the node total 3", admitted)
 	}
 	for _, release := range releases {
 		release()
@@ -535,4 +646,169 @@ func TestOutboundIPLimitRejectsNewPacketConnection(t *testing.T) {
 	default:
 		t.Fatal("TCP connection from the slot-owning IP was not forwarded")
 	}
+}
+
+// TestOutboundIPLimitNodeTotalAcrossUsers exercises the outbound wiring for
+// the whole-node ceiling: alice and bob each have a generous user limit,
+// but the node total is 1, so bob's second IP is refused at connection
+// time. A connection with no auth_user (single-user protocol routed in by
+// inbound tag) counts towards the same total and is forwarded unshaped
+// when it fits; an unknown named user is still a config error.
+func TestOutboundIPLimitNodeTotalAcrossUsers(t *testing.T) {
+	finalOutbound := newFakeOutbound("direct")
+	outboundManager := &fakeOutboundManager{
+		byTag:           map[string]adapter.Outbound{"direct": finalOutbound},
+		defaultOutbound: finalOutbound,
+	}
+	connectionManager := &recordingConnectionManager{called: make(chan struct{}, 8)}
+	ctx := service.ContextWithRegistry(context.Background(), service.NewRegistry())
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, outboundManager)
+	ctx = service.ContextWith[adapter.ConnectionManager](ctx, connectionManager)
+	ctx = service.ContextWith[log.Factory](ctx, log.NewNOPFactory())
+
+	instance, err := NewOutbound(ctx, nil, logger.NOP(), "limit-users", option.BandwidthLimiterOutboundOptions{
+		Strategy: "users",
+		Users: []option.BandwidthLimiterUser{
+			{Name: "alice", Strategy: "global", Mode: "bidirectional", Speed: mustSpeed(t, "10MB"), IPLimit: 5},
+			{Name: "bob", Strategy: "global", Mode: "bidirectional", Speed: mustSpeed(t, "10MB"), IPLimit: 5},
+		},
+		InboundIPLimits: map[string]int{"vless-1": 1},
+		Route:           option.RouteOptions{Final: "direct"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := instance.(*Outbound)
+	scope := adapter.NewScope(ctx, logger.NOP())
+	defer scope.Close()
+	if err = limiter.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	connect := func(user, sourceIP string) (net.Conn, bool) {
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+		metadata := adapter.InboundContext{
+			Inbound:     "vless-1",
+			User:        user,
+			Source:      M.Socksaddr{Addr: netip.MustParseAddr(sourceIP), Port: 12345},
+			Destination: M.ParseSocksaddrHostPort("example.com", 443),
+		}
+		limiter.NewConnection(ctx, clientConn, metadata, nil)
+		select {
+		case <-connectionManager.called:
+			return connectionManager.conn, true
+		default:
+			return nil, false
+		}
+	}
+
+	alice, forwarded := connect("alice", "203.0.113.1")
+	if !forwarded {
+		t.Fatal("alice's first connection was not forwarded")
+	}
+	// Bob is well under his own user limit (5), but the node total (1)
+	// is already held by alice's IP: refused.
+	if _, forwarded := connect("bob", "203.0.113.2"); forwarded {
+		t.Fatal("bob's connection forwarded past the node total")
+	}
+	// Bob from the slot-owning IP shares the one slot.
+	bob, forwarded := connect("bob", "203.0.113.1")
+	if !forwarded {
+		t.Fatal("bob's same-IP connection was not forwarded")
+	}
+	// No auth_user: a new IP is refused by the node total, the owning IP
+	// is forwarded (unshaped: no per-user speed entry exists for it).
+	if _, forwarded := connect("", "203.0.113.2"); forwarded {
+		t.Fatal("unauthenticated connection forwarded past the node total")
+	}
+	anon, forwarded := connect("", "203.0.113.1")
+	if !forwarded {
+		t.Fatal("unauthenticated same-IP connection was not forwarded")
+	}
+	// An unknown named user remains a config error, not silent bypass.
+	if _, forwarded := connect("mallory", "203.0.113.1"); forwarded {
+		t.Fatal("unknown user's connection was forwarded")
+	}
+	// UDP sessions share the same node total.
+	packetConn := &fakePacketConn{}
+	limiter.NewPacketConnection(ctx, packetConn, adapter.InboundContext{
+		Inbound:     "vless-1",
+		Source:      M.Socksaddr{Addr: netip.MustParseAddr("203.0.113.2"), Port: 12345},
+		Destination: M.ParseSocksaddrHostPort("example.com", 53),
+	}, nil)
+	select {
+	case <-connectionManager.called:
+		t.Fatal("unauthenticated UDP session forwarded past the node total")
+	default:
+	}
+	if !packetConn.closed {
+		t.Fatal("over-limit UDP session was not closed")
+	}
+
+	alice.Close()
+	bob.Close()
+	anon.Close()
+}
+
+// TestOutboundEmptyNameUserPlaceholder: the panel routes no-auth_user
+// inbounds into the users limiter by inbound tag and adds an empty-name
+// users[] entry to receive that traffic. The kernel must accept the
+// empty name (no validation) and shape unauthenticated connections with
+// that entry's strategy, while the node total still applies.
+func TestOutboundEmptyNameUserPlaceholder(t *testing.T) {
+	finalOutbound := newFakeOutbound("direct")
+	outboundManager := &fakeOutboundManager{
+		byTag:           map[string]adapter.Outbound{"direct": finalOutbound},
+		defaultOutbound: finalOutbound,
+	}
+	connectionManager := &recordingConnectionManager{called: make(chan struct{}, 4)}
+	ctx := service.ContextWithRegistry(context.Background(), service.NewRegistry())
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, outboundManager)
+	ctx = service.ContextWith[adapter.ConnectionManager](ctx, connectionManager)
+	ctx = service.ContextWith[log.Factory](ctx, log.NewNOPFactory())
+
+	instance, err := NewOutbound(ctx, nil, logger.NOP(), "limit-users", option.BandwidthLimiterOutboundOptions{
+		Strategy: "users",
+		Users: []option.BandwidthLimiterUser{
+			{Name: "alice", Strategy: "global", Mode: "bidirectional", Speed: mustSpeed(t, "10MB")},
+			{Name: "", Strategy: "global", Mode: "bidirectional", Speed: mustSpeed(t, "10MB")},
+		},
+		InboundIPLimits: map[string]int{"ss-single-1": 1},
+		Route:           option.RouteOptions{Final: "direct"},
+	})
+	if err != nil {
+		t.Fatalf("empty-name placeholder user rejected: %v", err)
+	}
+	limiter := instance.(*Outbound)
+	scope := adapter.NewScope(ctx, logger.NOP())
+	defer scope.Close()
+	if err = limiter.Start(adapter.StartStateStart, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	connect := func(sourceIP string) (net.Conn, bool) {
+		clientConn, serverConn := net.Pipe()
+		defer serverConn.Close()
+		limiter.NewConnection(ctx, clientConn, adapter.InboundContext{
+			Inbound:     "ss-single-1",
+			Source:      M.Socksaddr{Addr: netip.MustParseAddr(sourceIP), Port: 12345},
+			Destination: M.ParseSocksaddrHostPort("example.com", 443),
+		}, nil)
+		select {
+		case <-connectionManager.called:
+			return connectionManager.conn, true
+		default:
+			return nil, false
+		}
+	}
+
+	first, forwarded := connect("203.0.113.1")
+	if !forwarded {
+		t.Fatal("unauthenticated connection via empty-name placeholder was not forwarded")
+	}
+	if _, forwarded := connect("203.0.113.2"); forwarded {
+		t.Fatal("second unauthenticated IP forwarded past the node total")
+	}
+	first.Close()
 }
