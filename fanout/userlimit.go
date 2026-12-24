@@ -329,6 +329,13 @@ func speedReady() bool { return kernelHas("bandwidth-limiter") }
 // 3 秒轮询踢兜底。
 func connIPLimitReady() bool { return kernelHas("inbound_ip_limits") }
 
+// provinceLimitReady 看内核支不支持连接时省份门控字段
+// （bandwidth-limiter 顶层 inbound_province_db + inbound_allowed_provinces）。
+// 不支持时不下发这两个字段（旧内核遇 unknown field 直接 FATAL），
+// 继续靠面板 3 秒轮询踢兜底；内核支持时连接入口直接按离线库拒绝
+// 境外/非允许省份（0 字节放行）。
+func provinceLimitReady() bool { return kernelHas("inbound_allowed_provinces") }
+
 // trustedXFFReady 看内核支不支持 trusted_x_forwarded_for 开关。
 // 支持的内核缺省不采信 X-Forwarded-For（来源 = TCP 对端），只有
 // 面板给 CDN / 反代节点显式下发 true 才采信；旧内核采信客户端

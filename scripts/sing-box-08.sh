@@ -10771,6 +10771,8 @@ LIMITS = os.environ.get("SB_USER_LIMITS", "/etc/sing-box/user_manager/user_limit
 SB_BIN = os.environ.get("SB_BIN", "/etc/sing-box/sing-box")
 OUT = os.path.join(CONF_DIR, "00-limiter.json")
 TAG = "limit-users"
+# 离线分省库（FCPDB2）与 user_limits.json 同目录；连接时省份门控直接读它。
+PROVINCE_DB = os.path.join(os.path.dirname(LIMITS), "cn_province_db.bin")
 
 
 def load(fn):
@@ -10821,6 +10823,7 @@ def build():
     node_provinces = limits.get("node_provinces", {}) if isinstance(limits, dict) else {}
     inbound_ip_limits = {}
     province_tags = set()
+    inbound_allowed_provinces = {}
 
     def add_node_users(doc):
         for ib in doc.get("inbounds") or []:
@@ -10853,9 +10856,11 @@ def build():
             doc = load(os.path.join(CONF_DIR, fname))
             if not isinstance(doc, dict):
                 continue
+            clean = [str(p).strip() for p in provs if str(p).strip()]
             for ib in doc.get("inbounds") or []:
                 if isinstance(ib, dict) and ib.get("tag"):
                     province_tags.add(ib["tag"])
+                    inbound_allowed_provinces[ib["tag"]] = clean
             add_node_users(doc)
     node_tags = sorted(set(inbound_ip_limits) | province_tags)
     if node_tags and "" not in users:
@@ -10898,6 +10903,7 @@ def build():
     # 连接时 IP 限制字段（users[].ip_limit + inbound_ip_limits，
     # 宽限 90 秒、超限新连接拒绝）：只有内核支持才下发。
     conn_limit = kernel_has(b"inbound_ip_limits")
+    province_limit = kernel_has(b"inbound_allowed_provinces")
     lusers = []
     for n in names:
         u = {
@@ -10918,6 +10924,11 @@ def build():
     }
     if conn_limit and inbound_ip_limits:
         limiter["inbound_ip_limits"] = inbound_ip_limits
+    # 连接时省份门控（与面板 buildLimiterDoc 同口径）：内核带标记、
+    # 有节点开省份限制、且离线库已存在时才下发（旧内核 unknown field FATAL）。
+    if province_limit and inbound_allowed_provinces and os.path.exists(PROVINCE_DB):
+        limiter["inbound_province_db"] = PROVINCE_DB
+        limiter["inbound_allowed_provinces"] = inbound_allowed_provinces
     # route 规则与面板 buildLimiterDoc 同口径：每用户一条 auth_user
     # （matched rule 带出用户名，用户级 IP 限制靠它认连接）；节点
     # 总量另加 inbound 规则把受限节点全部流量（含无 auth_user 的）

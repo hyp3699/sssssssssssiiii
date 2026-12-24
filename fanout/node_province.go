@@ -4,21 +4,24 @@ package main
 //
 // 用户明确拍板只按中国省份限制，不动 nftables（端口放行仍走 /api/firewall）：
 //   - 离线库：从 lionsoul2014/ip2region 的 IPv4 xdb（v3，region 格式
-//     国家|省份|城市|ISP|iso-alpha2）里抽出 ISO=CN 的分省段（含港澳台），
-//     合并相邻同省段后落成本面板自己的紧凑二进制库（cn_province_db.bin，
-//     每个段 9 字节：起始 IP / 结束 IP / 省份下标，二分查找微秒级）。
+//     国家|省份|城市|ISP|iso-alpha2）里抽出 ISO=CN 的分省段（含港澳台）
+//     与已知非 CN/HK/MO/TW 的境外段（下标 254 = provinceForeignIdx，
+//     Reserved 的 iso=0 不算），合并相邻同下标段后落成本面板自己的紧凑
+//     二进制库（cn_province_db.bin，魔数 FCPDB2，每个段 9 字节：起始 IP /
+//     结束 IP / 下标，二分查找微秒级，零额外下载）。
 //     源地址（按顺序尝试）：
 //       https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
 //       https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb
 //       https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
 //     纯 Go 自己解析 xdb（不往 go.mod 加依赖）；下载后严格校验（魔数、CRC32、
 //     段数、省份覆盖数、段数骤降）才原子替换，坏数据 / 拉取失败保留旧文件。
-//   - 在线兜底：离线未命中（国外 IP、无省份归属的中国段、本地还没库、IPv6）时
+//   - 离线 FOREIGN 段（下标 254）直接判定为境外并踢出，不再触发异步在线查询。
+//   - 在线兜底：离线未命中（无省份归属的中国段、本地还没库、IPv6）时
 //     异步查免 Key 接口（ipwho.is UTF-8 JSON → ip-api.com UTF-8 JSON，超时 4s、
 //     响应体限 64KB），并发上限 8、in-flight 去重；成功缓存 24h、失败退避 5 分钟，
 //     最多 4096 条。当前轮先放行，下一轮命中缓存再判定（不阻塞 3 秒轮询）。
-//   - 判定：明确非 CN/HK/MO/TW → 踢；明确是 CN/HK/MO/TW 且规范化省份不在允许
-//     列表 → 踢；两边都查不到 → 放行（fail-open，绝不把自己锁死）。
+//   - 判定：离线境外或明确非 CN/HK/MO/TW → 踢；明确是 CN/HK/MO/TW 且规范化
+//     省份不在允许列表 → 踢；两边都查不到 → 放行（fail-open，绝不把自己锁死）。
 //   - 回环 / 私网 / 链路本地 / 未指定 / 组播 跳过不判定（来源 IP 已被剥掉或不是
 //     公网客户端，与节点 IP 限制同口径）。
 //   - 配置复用 user_limits.json 的 node_provinces 段（入站文件名 → 省份简称列表，
@@ -339,13 +342,21 @@ func setNodeProvinces(file string, provinces []string) error {
 
 const (
 	provinceDBFileName = "cn_province_db.bin"
-	provinceDBMagic    = "FCPDB1\n"
-	provinceDBHeadLen  = 7 + 8 + 8 + 4 + 4 // magic + updated + built + count + crc32 = 31
-	provinceEntrySize  = 9                 // start u32 + end u32 + prov u8
-	provinceDBMaxCount = 2000000
+	// FCPDB2 在旧 FCPDB1 的基础上允许下标 254（境外段）。解码仍兼容
+	// FCPDB1（只有 0..33 的旧库，境外走在线兜底），下次刷新自动升到 FCPDB2。
+	provinceDBMagic       = "FCPDB2\n"
+	provinceDBMagicLegacy = "FCPDB1\n"
+	provinceDBHeadLen     = 7 + 8 + 8 + 4 + 4 // magic + updated + built + count + crc32 = 31
+	provinceEntrySize     = 9                 // start u32 + end u32 + idx u8
+	provinceDBMaxCount    = 2000000
+	// provinceForeignIdx 是「已知非 CN/HK/MO/TW 的境外 IPv4 段」下标：
+	// 0..33 是 cnProvinces 的 34 个省级行政区。内核 bandwidth-limiter
+	// 的门控解析（province.go）按同样的字节格式与下标常量读取。
+	provinceForeignIdx = 254
 )
 
-// provinceRange 是一条 IPv4 区间（含两端）及所属省份下标（cnProvinces）。
+// provinceRange 是一条 IPv4 区间（含两端）及所属下标（cnProvinces 的
+// 0..33，或 provinceForeignIdx = 254 表示境外）。
 type provinceRange struct {
 	start uint32
 	end   uint32
@@ -384,7 +395,16 @@ func encodeProvinceDB(updated, built time.Time, ranges []provinceRange) []byte {
 
 // decodeProvinceDB 严格校验并解码离线库；任何一项不对都报错（坏文件不加载）。
 func decodeProvinceDB(blob []byte) (updated, built time.Time, ranges []provinceRange, err error) {
-	if len(blob) < provinceDBHeadLen || string(blob[:len(provinceDBMagic)]) != provinceDBMagic {
+	if len(blob) < provinceDBHeadLen {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("不是离线分省库文件")
+	}
+	magic := string(blob[:len(provinceDBMagic)])
+	legacy := false
+	switch magic {
+	case provinceDBMagic:
+	case provinceDBMagicLegacy:
+		legacy = true
+	default:
 		return time.Time{}, time.Time{}, nil, fmt.Errorf("不是离线分省库文件")
 	}
 	p := len(provinceDBMagic)
@@ -419,7 +439,11 @@ func decodeProvinceDB(blob []byte) (updated, built time.Time, ranges []provinceR
 		if i > 0 && s <= prevEnd {
 			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段与上一段重叠", i)
 		}
-		if int(prov) >= len(cnProvinces) {
+		if prov == provinceForeignIdx {
+			if legacy {
+				return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
+			}
+		} else if int(prov) >= len(cnProvinces) {
 			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
 		}
 		ranges[i] = provinceRange{start: s, end: e, prov: prov}
@@ -430,12 +454,13 @@ func decodeProvinceDB(blob []byte) (updated, built time.Time, ranges []provinceR
 
 // provinceDBState 是当前已加载的离线库（只读快照）。
 type provinceDBState struct {
-	key     string // 路径 + 大小 + mtime；文件变了自动重读
-	loaded  bool
-	updated time.Time
-	built   time.Time
-	ranges  []provinceRange
-	loadErr string
+	key          string // 路径 + 大小 + mtime；文件变了自动重读
+	loaded       bool
+	updated      time.Time
+	built        time.Time
+	ranges       []provinceRange
+	foreignCount int
+	loadErr      string
 }
 
 var provinceDBCache struct {
@@ -498,6 +523,11 @@ func provinceDBCurrent() *provinceDBState {
 			ns.updated = updated
 			ns.built = built
 			ns.ranges = ranges
+			for _, r := range ranges {
+				if r.prov == provinceForeignIdx {
+					ns.foreignCount++
+				}
+			}
 		}
 	}
 	provinceDBCache.mu.Lock()
@@ -509,8 +539,8 @@ func provinceDBCurrent() *provinceDBState {
 	return st
 }
 
-// lookupProvinceOffline 离线匹配：命中返回 ("CN", 省份简称, true)；未命中/无库返回 ok=false。
-// 只覆盖 IPv4（IPv6 走在线兜底）。
+// lookupProvinceOffline 离线匹配：命中返回 ("CN", 省份简称, true) 或
+// ("FOREIGN", "", true)；未命中/无库返回 ok=false。只覆盖 IPv4（IPv6 走在线兜底）。
 func lookupProvinceOffline(ip netip.Addr) (country, province string, ok bool) {
 	if !ip.IsValid() {
 		return "", "", false
@@ -527,8 +557,13 @@ func lookupProvinceOffline(ip netip.Addr) (country, province string, ok bool) {
 	ranges := db.ranges
 	// 区间按 end 升序且不重叠：找到第一个 end >= v 的段再核对 start。
 	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
-	if i < len(ranges) && ranges[i].start <= v && int(ranges[i].prov) < len(cnProvinces) {
-		return "CN", cnProvinces[ranges[i].prov], true
+	if i < len(ranges) && ranges[i].start <= v {
+		if ranges[i].prov == provinceForeignIdx {
+			return "FOREIGN", "", true
+		}
+		if int(ranges[i].prov) < len(cnProvinces) {
+			return "CN", cnProvinces[ranges[i].prov], true
+		}
 	}
 	return "", "", false
 }
@@ -539,8 +574,9 @@ func lookupProvinceOffline(ip netip.Addr) (country, province string, ok bool) {
 // created u32 / startIndexPtr u32 / endIndexPtr u32，均小端），偏移 256 起
 // 是 512KiB 向量索引，段索引从 startIndexPtr 到 endIndexPtr，每段 14 字节：
 // startIP u32、endIP u32、dataLen u16、dataPtr u32（均小端）。region 字符串
-// v3 格式为 国家|省份|城市|ISP|iso-alpha2-code。只留 code 为 CN/HK/MO/TW 且
-// 能规范出省份的段，相邻同省合并，返回按 start 升序且不重叠的区间表。
+// v3 格式为 国家|省份|城市|ISP|iso-alpha2-code。code 为 CN/HK/MO/TW 且能
+// 规范出省份的段记 0..33，其他 ISO alpha-2 国家记 provinceForeignIdx（254），
+// 保留段（iso=0）跳过；相邻同下标合并，返回按 start 升序且不重叠的区间表。
 func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, err error) {
 	if len(blob) < 256+512*1024 {
 		return nil, time.Time{}, fmt.Errorf("xdb 文件过小（%d 字节）", len(blob))
@@ -581,11 +617,10 @@ func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, er
 		}
 		prevEnd = eip
 		havePrev = true
-		prov, ok := provinceFromIP2Region(blob[dptr:dptr+dlen], ver)
+		idx, ok := segmentIdxFromIP2Region(blob[dptr:dptr+dlen], ver)
 		if !ok {
 			continue
 		}
-		idx := cnProvinceIndex[prov]
 		if n := len(out); n > 0 && out[n-1].prov == idx && sip <= out[n-1].end+1 {
 			if eip > out[n-1].end {
 				out[n-1].end = eip
@@ -595,7 +630,7 @@ func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, er
 		out = append(out, provinceRange{start: sip, end: eip, prov: idx})
 	}
 	if len(out) == 0 {
-		return nil, time.Time{}, fmt.Errorf("xdb 里没有中国分省数据")
+		return nil, time.Time{}, fmt.Errorf("xdb 里没有可用的分省数据")
 	}
 	if !sort.SliceIsSorted(out, func(i, j int) bool { return out[i].start < out[j].start }) {
 		return nil, time.Time{}, fmt.Errorf("xdb 分省区间顺序异常")
@@ -603,48 +638,63 @@ func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, er
 	return out, built, nil
 }
 
-// provinceFromIP2Region 从一条 region 字符串取规范省份：
-// v3：国家|省份|城市|ISP|iso（中国全中文，含港澳台，iso 都是 CN）；
-// v2（老库）：中国|区域|省份|城市|ISP。
-func provinceFromIP2Region(region []byte, ver uint16) (string, bool) {
+// segmentIdxFromIP2Region 从一条 region 字符串判定离线库段下标：
+//   - v3（国家|省份|城市|ISP|iso）：中国（含港澳台）能规范出省份 → 0..33；
+//     其他 ISO alpha-2 国家 → provinceForeignIdx（254）；iso 为 "0"/空等
+//     保留或认不出的格式跳过（不猜，留给在线兜底）。
+//   - v2（老库，中国|区域|省份|城市|ISP，无 ISO 码）：只认中国分省。
+func segmentIdxFromIP2Region(region []byte, ver uint16) (uint8, bool) {
 	parts := strings.Split(string(region), "|")
 	if len(parts) < 5 {
-		return "", false
+		return 0, false
 	}
-	var code, raw string
-	if ver >= 3 {
-		code = strings.ToUpper(strings.TrimSpace(parts[4]))
-		raw = parts[1]
-		if code == "" && strings.HasPrefix(parts[0], "中国") {
-			code = "CN"
-		}
-	} else {
+	if ver < 3 {
 		if parts[0] != "中国" {
-			return "", false
+			return 0, false
 		}
+		if p := normalizeCNProvince(parts[2]); p != "" {
+			return cnProvinceIndex[p], true
+		}
+		// 老库里港澳台可能标在中国、省份字段为空，按区域/城市兜底一次。
+		if p := normalizeCNProvince(parts[3]); p != "" {
+			return cnProvinceIndex[p], true
+		}
+		return 0, false
+	}
+	code := strings.ToUpper(strings.TrimSpace(parts[4]))
+	if code == "" && strings.HasPrefix(parts[0], "中国") {
 		code = "CN"
-		raw = parts[2]
 	}
 	switch code {
 	case "HK":
-		return "香港", true
+		return cnProvinceIndex["香港"], true
 	case "MO":
-		return "澳门", true
+		return cnProvinceIndex["澳门"], true
 	case "TW":
-		return "台湾", true
+		return cnProvinceIndex["台湾"], true
 	case "CN":
-		if p := normalizeCNProvince(raw); p != "" {
-			return p, true
+		if p := normalizeCNProvince(parts[1]); p != "" {
+			return cnProvinceIndex[p], true
 		}
-		// 老库里港澳台可能标在中国、省份字段为空，按区域/城市兜底一次。
-		if ver < 3 {
-			if p := normalizeCNProvince(parts[3]); p != "" {
-				return p, true
-			}
-		}
-		return "", false
+		return 0, false
 	}
-	return "", false
+	if isISOAlpha2(code) {
+		return provinceForeignIdx, true
+	}
+	return 0, false
+}
+
+// isISOAlpha2 判断是不是两位大写 ISO 国家码（"0"、空串、乱码都返回 false）。
+func isISOAlpha2(code string) bool {
+	if len(code) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // ---- 离线库下载 / 刷新 ----
@@ -659,9 +709,11 @@ var provinceDBSources = []string{
 var (
 	// provinceFetch 可被单测替换成固定样本。
 	provinceFetch = defaultProvinceFetch
-	// 校验阈值：单测里会调小。
-	provinceDBMinRanges    = 5000
-	provinceDBMinProvinces = 30
+	// 校验阈值：单测里会调小。全量 ip2region_v4.xdb 合并后实测约
+	// 3.5 万段（其中境外约 9,500 段），阈值留 2 倍左右余量。
+	provinceDBMinRanges        = 20000
+	provinceDBMinForeignRanges = 5000
+	provinceDBMinProvinces     = 30
 	// 新数据段数低于旧数据这个百分比时拒绝替换（防上游临时出错把库弄残）。
 	provinceDBMaxShrinkPct = 70
 	// 离线库多少天没更新算过期（后台自动刷新）。
@@ -689,14 +741,15 @@ func getProvinceLastErr() string {
 
 // provinceDBStatus 是 /api/nodes 里的 province_db 状态摘要。
 type provinceDBStatus struct {
-	Loaded     bool   `json:"loaded"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
-	Count      int    `json:"count"`
-	BuiltAt    string `json:"built_at,omitempty"`
-	Stale      bool   `json:"stale,omitempty"`
-	Refreshing bool   `json:"refreshing,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
-	LoadErr    string `json:"load_err,omitempty"`
+	Loaded       bool   `json:"loaded"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
+	Count        int    `json:"count"`
+	ForeignCount int    `json:"foreign_count,omitempty"`
+	BuiltAt      string `json:"built_at,omitempty"`
+	Stale        bool   `json:"stale,omitempty"`
+	Refreshing   bool   `json:"refreshing,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	LoadErr      string `json:"load_err,omitempty"`
 }
 
 func provinceDBStatusNow() provinceDBStatus {
@@ -708,6 +761,7 @@ func provinceDBStatusNow() provinceDBStatus {
 	if db.loaded {
 		st.Loaded = true
 		st.Count = len(db.ranges)
+		st.ForeignCount = db.foreignCount
 		st.UpdatedAt = db.updated.In(time.Local).Format(time.RFC3339)
 		if !db.built.IsZero() {
 			st.BuiltAt = db.built.In(time.Local).Format(time.RFC3339)
@@ -758,11 +812,19 @@ func validateProvinceDBRanges(ranges []provinceRange, old *provinceDBState) erro
 		return fmt.Errorf("离线分省库数据段数过少（%d）", len(ranges))
 	}
 	seen := map[uint8]bool{}
+	foreign := 0
 	for _, r := range ranges {
+		if r.prov == provinceForeignIdx {
+			foreign++
+			continue
+		}
 		seen[r.prov] = true
 	}
 	if len(seen) < provinceDBMinProvinces {
 		return fmt.Errorf("离线分省库覆盖省份过少（%d 个）", len(seen))
+	}
+	if foreign < provinceDBMinForeignRanges {
+		return fmt.Errorf("离线分省库境外段过少（%d 段）", foreign)
 	}
 	if old != nil && old.loaded && len(old.ranges) > 0 && len(ranges)*100 < len(old.ranges)*provinceDBMaxShrinkPct {
 		return fmt.Errorf("离线分省库段数明显变少（%d → %d），保留旧数据", len(old.ranges), len(ranges))
@@ -808,6 +870,14 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 		// 写成功立即作废内存缓存（同一 mtime 粒度下也能读到新库）。
 		invalidateProvinceDBCache()
 		setProvinceLastErr("")
+		// 内核门控（连接时秒拒境外/非允许省份）读的就是这份离线库：
+		// 已有节点开着省份限制且内核支持时，立即重建 00-limiter.json
+		// 并 reload，让新库（尤其是 FCPDB2 的境外段）马上生效。
+		if provinceLimitReady() && len(nodeAllowedProvinces()) > 0 {
+			if rerr := syncLimiterAndReload(); rerr != nil {
+				log.Printf("离线分省库更新后重载限速配置失败: %v", rerr)
+			}
+		}
 		return provinceDBStatusNow(), nil
 	}
 	if lastErr == nil {
@@ -1093,7 +1163,8 @@ func provinceAllowed(prov string, allowed []string) bool {
 }
 
 // provinceVerdict 判断一个来源 IP 是否该踢。
-//   - 离线命中：省份在允许列表 → 放行，否则踢；
+//   - 离线命中境外段（FOREIGN）→ 直接踢，不触发在线查询；
+//   - 离线命中中国分省：省份在允许列表 → 放行，否则踢；
 //   - 离线未命中：查在线缓存。成功且非 CN/HK/MO/TW → 踢；成功且 CN/HK/MO/TW →
 //     省份未知放行，否则按允许列表判定；失败 → 放行（fail-open）；没缓存 →
 //     入队异步查询，当前轮放行。
@@ -1107,6 +1178,9 @@ func provinceVerdict(ipStr string, allowed []string) (kick bool, reason string) 
 	}
 	a = a.Unmap()
 	if country, prov, ok := lookupProvinceOffline(a); ok {
+		if country == "FOREIGN" {
+			return true, "FOREIGN"
+		}
 		if provinceAllowed(prov, allowed) {
 			return false, ""
 		}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -58,8 +59,9 @@ func buildTestXDB(t *testing.T, segs []xdbTestSeg) []byte {
 	return blob
 }
 
-// sampleProvinceXDB 5 个分省区间：广东（两段相邻合并）、北京、香港、台湾、澳门；
-// 另有一条美国段（应被忽略）和一条省份为 0 的中国段（应被跳过）。
+// sampleProvinceXDB 6 条区间：广东（两段相邻合并）、北京、香港、台湾、
+// 美国（两段相邻合并成一段境外 FOREIGN）、澳门；另有一条保留段（iso=0，
+// 应被跳过）和一条省份为 0 的中国段（应被跳过）。
 func sampleProvinceXDB(t *testing.T) []byte {
 	return buildTestXDB(t, []xdbTestSeg{
 		{ip4(1, 0, 0, 0), ip4(1, 0, 0, 255), "中国|广东省|广州市|电信|CN"},
@@ -68,7 +70,9 @@ func sampleProvinceXDB(t *testing.T) []byte {
 		{ip4(3, 0, 0, 0), ip4(3, 0, 0, 255), "中国|香港特别行政区|香港|0|CN"},
 		{ip4(4, 0, 0, 0), ip4(4, 0, 0, 255), "中国|台湾省|0|0|CN"},
 		{ip4(5, 0, 0, 0), ip4(5, 0, 0, 255), "United States|California|San Jose|Google|US"},
+		{ip4(5, 0, 1, 0), ip4(5, 0, 1, 255), "United States|California|Los Angeles|Amazon|US"},
 		{ip4(6, 0, 0, 0), ip4(6, 0, 0, 255), "中国|0|0|0|CN"},
+		{ip4(6, 0, 1, 0), ip4(6, 0, 1, 255), "Reserved|Reserved|Reserved|0|0"},
 		{ip4(7, 0, 0, 0), ip4(7, 0, 0, 255), "中国|澳门特别行政区|澳门|0|CN"},
 	})
 }
@@ -78,12 +82,14 @@ func setupProvinceTest(t *testing.T) panelLayout {
 	t.Helper()
 	lp, _ := setupPanel(t)
 	oldMinR, oldMinP, oldShrink := provinceDBMinRanges, provinceDBMinProvinces, provinceDBMaxShrinkPct
+	oldMinF := provinceDBMinForeignRanges
 	oldFetch := provinceFetch
 	oldOnlineFetch := provinceOnlineFetch
 	oldNow := provinceNow
 	oldMaxTtl := provinceOnlineCacheTTL
 	t.Cleanup(func() {
 		provinceDBMinRanges, provinceDBMinProvinces, provinceDBMaxShrinkPct = oldMinR, oldMinP, oldShrink
+		provinceDBMinForeignRanges = oldMinF
 		provinceFetch = oldFetch
 		provinceOnlineFetch = oldOnlineFetch
 		provinceNow = oldNow
@@ -92,7 +98,7 @@ func setupProvinceTest(t *testing.T) panelLayout {
 		invalidateProvinceDBCache()
 		resetProvinceOnline()
 	})
-	provinceDBMinRanges, provinceDBMinProvinces = 1, 1
+	provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = 1, 1, 1
 	resetProvinceOnline()
 	setProvinceLastErr("")
 	invalidateProvinceDBCache()
@@ -114,7 +120,7 @@ func installSampleDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("装样本离线库失败: %v", err)
 	}
-	if !st.Loaded || st.Count != 5 {
+	if !st.Loaded || st.Count != 6 || st.ForeignCount != 1 {
 		t.Fatalf("样本离线库状态不对: %+v", st)
 	}
 }
@@ -190,20 +196,23 @@ func TestProvinceDBParseLookupAndCorruption(t *testing.T) {
 	setupProvinceTest(t)
 	installSampleDB(t)
 
-	// 相邻同省段合并成一段 1.0.0.0-1.0.1.255
+	// 相邻同省段合并成一段 1.0.0.0-1.0.1.255，相邻境外段合并成 5.0.0.0-5.0.1.255
 	ranges, built, err := parseIP2RegionXDB(sampleProvinceXDB(t))
 	if err != nil {
 		t.Fatalf("解析样本 xdb 失败: %v", err)
 	}
-	if len(ranges) != 5 {
-		t.Fatalf("应解析出 5 段（美国段与省份 0 段忽略、两段广东合并），实际 %+v", ranges)
+	if len(ranges) != 6 {
+		t.Fatalf("应解析出 6 段（保留段与省份 0 段跳过、广东与境外相邻段各合并），实际 %+v", ranges)
+	}
+	if ranges[4].prov != provinceForeignIdx || ranges[4].start != ip4(5, 0, 0, 0) || ranges[4].end != ip4(5, 0, 1, 255) {
+		t.Fatalf("境外段应合并为 5.0.0.0-5.0.1.255 且下标 254: %+v", ranges[4])
 	}
 	if built.UTC().Year() != 2026 || built.UTC().Month() != 12 {
 		t.Fatalf("built 时间不对: %v", built)
 	}
 
 	st := provinceDBStatusNow()
-	if !st.Loaded || st.Count != 5 || st.UpdatedAt == "" || st.BuiltAt == "" {
+	if !st.Loaded || st.Count != 6 || st.ForeignCount != 1 || st.UpdatedAt == "" || st.BuiltAt == "" {
 		t.Fatalf("状态摘要不对: %+v", st)
 	}
 	if _, err := os.Stat(provinceDBPath()); err != nil {
@@ -211,20 +220,23 @@ func TestProvinceDBParseLookupAndCorruption(t *testing.T) {
 	}
 
 	lookups := []struct {
-		ip   string
-		prov string
-		ok   bool
+		ip      string
+		country string
+		prov    string
+		ok      bool
 	}{
-		{"1.0.0.5", "广东", true}, {"1.0.1.5", "广东", true}, {"2.0.0.9", "北京", true},
-		{"3.0.0.1", "香港", true}, {"4.0.0.1", "台湾", true}, {"7.0.0.1", "澳门", true},
-		{"5.0.0.1", "", false}, {"6.0.0.1", "", false}, {"8.8.8.8", "", false},
-		{"::ffff:1.0.1.5", "广东", true}, {"240e::1", "", false}, {"127.0.0.1", "", false},
+		{"1.0.0.5", "CN", "广东", true}, {"1.0.1.5", "CN", "广东", true}, {"2.0.0.9", "CN", "北京", true},
+		{"3.0.0.1", "CN", "香港", true}, {"4.0.0.1", "CN", "台湾", true}, {"7.0.0.1", "CN", "澳门", true},
+		{"5.0.0.1", "FOREIGN", "", true}, {"5.0.1.200", "FOREIGN", "", true},
+		{"6.0.0.1", "", "", false}, {"6.0.1.1", "", "", false}, {"8.8.8.8", "", "", false},
+		{"::ffff:1.0.1.5", "CN", "广东", true}, {"::ffff:5.0.0.7", "FOREIGN", "", true},
+		{"240e::1", "", "", false}, {"127.0.0.1", "", "", false},
 	}
 	for _, c := range lookups {
 		a := mustAddr(t, c.ip)
 		country, prov, ok := lookupProvinceOffline(a)
-		if ok != c.ok || prov != c.prov || (ok && country != "CN") {
-			t.Errorf("lookup(%s)=%q,%q,%v，期望 %q,%v", c.ip, country, prov, ok, c.prov, c.ok)
+		if ok != c.ok || prov != c.prov || country != c.country {
+			t.Errorf("lookup(%s)=%q,%q,%v，期望 %q,%q,%v", c.ip, country, prov, ok, c.country, c.prov, c.ok)
 		}
 	}
 
@@ -265,6 +277,28 @@ func TestProvinceDBParseLookupAndCorruption(t *testing.T) {
 	if _, _, _, err := decodeProvinceDB(badProv); err == nil {
 		t.Error("越界省份下标应被拒绝")
 	}
+	// FCPDB2 允许 254（境外下标）
+	foreign := encodeProvinceDB(time.Now(), time.Now(), []provinceRange{{start: 1, end: 2, prov: provinceForeignIdx}})
+	if _, _, rr, err := decodeProvinceDB(foreign); err != nil || len(rr) != 1 || rr[0].prov != provinceForeignIdx {
+		t.Fatalf("FCPDB2 应接受 254 境外下标: %v %+v", err, rr)
+	}
+	// 旧 FCPDB1 魔数只允许 0..33：CN 段能读，含 254 的旧库拒绝
+	legacyCN := append([]byte(nil), encodeProvinceDB(time.Now(), time.Now(), []provinceRange{{start: 1, end: 2, prov: 3}})...)
+	copy(legacyCN, provinceDBMagicLegacy)
+	if _, _, rr, err := decodeProvinceDB(legacyCN); err != nil || len(rr) != 1 || rr[0].prov != 3 {
+		t.Fatalf("旧 FCPDB1 应兼容解码: %v %+v", err, rr)
+	}
+	legacyForeign := append([]byte(nil), foreign...)
+	copy(legacyForeign, provinceDBMagicLegacy)
+	if _, _, _, err := decodeProvinceDB(legacyForeign); err == nil {
+		t.Error("旧 FCPDB1 不应接受 254 下标")
+	}
+	// 未知魔数拒绝
+	badMagic := append([]byte(nil), legacyCN...)
+	copy(badMagic, "FCPDB9\n")
+	if _, _, _, err := decodeProvinceDB(badMagic); err == nil {
+		t.Error("未知魔数应被拒绝")
+	}
 }
 
 // ---- 手动刷新：坏数据保留旧文件、防骤降、多源回退 ----
@@ -288,7 +322,7 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 	if st := provinceDBStatusNow(); !st.Loaded || st.LastError == "" {
 		t.Fatalf("失败后旧库仍应可用并记录 last_error: %+v", st)
 	}
-	if cur := provinceDBCurrent(); !cur.loaded || len(cur.ranges) != 5 {
+	if cur := provinceDBCurrent(); !cur.loaded || len(cur.ranges) != 6 {
 		t.Fatalf("旧库应继续加载: %+v", cur)
 	}
 
@@ -299,6 +333,13 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 		t.Fatalf("省份过少应被拒绝，实际 %v", err)
 	}
 	provinceDBMinProvinces = 1
+
+	// 2b) 境外段过少 → 拒绝（防止上游只给中国段把境外门控弄失效）
+	provinceDBMinForeignRanges = 2
+	if _, err := refreshProvinceDB(context.Background()); err == nil || !strings.Contains(err.Error(), "境外段过少") {
+		t.Fatalf("境外段过少应被拒绝，实际 %v", err)
+	}
+	provinceDBMinForeignRanges = 1
 
 	// 3) 段数骤降（新 < 旧 70%）→ 拒绝，保留旧库
 	bigRanges := make([]provinceRange, 0, 10)
@@ -344,8 +385,8 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("多源回退应成功: %v", err)
 	}
-	if calls != 2 || !st.Loaded || st.Count != 5 {
-		t.Fatalf("应第二源成功且 5 段: calls=%d st=%+v", calls, st)
+	if calls != 2 || !st.Loaded || st.Count != 6 {
+		t.Fatalf("应第二源成功且 6 段: calls=%d st=%+v", calls, st)
 	}
 }
 
@@ -419,6 +460,23 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 	if kick, _ := provinceVerdict("4.0.0.1", []string{"台湾"}); kick {
 		t.Fatal("台湾 IP 勾选台湾应放行")
 	}
+
+	// 离线命中境外段：直接踢（就算勾满 34 省也踢），不触发在线查询
+	mu.Lock()
+	whoBefore, apiBeforeForeign := whoCalls, apiCalls
+	mu.Unlock()
+	if kick, reason := provinceVerdict("5.0.0.7", []string{"广东"}); !kick || reason != "FOREIGN" {
+		t.Fatalf("境外段应离线直接踢: %v %q", kick, reason)
+	}
+	if kick, _ := provinceVerdict("5.0.1.7", cnProvinces); !kick {
+		t.Fatal("境外段就算勾满 34 省也应踢")
+	}
+	time.Sleep(30 * time.Millisecond)
+	mu.Lock()
+	if whoCalls != whoBefore || apiCalls != apiBeforeForeign {
+		t.Fatalf("离线 FOREIGN 不应触发在线查询: who %d→%d api %d→%d", whoBefore, whoCalls, apiBeforeForeign, apiCalls)
+	}
+	mu.Unlock()
 
 	// 跳过不判定：无效 / 回环 / 私网 / 链路本地 / 未指定 / 组播 / IPv6 本地，且不发起在线查询
 	skipIPs := []string{"", "not-an-ip", "127.0.0.1", "10.1.2.3", "172.16.0.5", "192.168.1.9",
@@ -570,16 +628,17 @@ func TestProvinceLimitKicks(t *testing.T) {
 		{ID: "b", Node: "vless-1", SourceIP: "2.0.0.9"},
 		{ID: "c", Node: "vless-1", SourceIP: "127.0.0.1"},
 		{ID: "d", Node: "tuic-1", SourceIP: "2.0.0.9"},
-		{ID: "e", Node: "vless-1", SourceIP: "5.0.0.1"}, // 离线未命中 → 本轮放行
+		{ID: "e", Node: "vless-1", SourceIP: "9.9.9.9"}, // 离线未命中 → 本轮放行
 		{ID: "f", Node: "", SourceIP: "2.0.0.9"},
 		{ID: "g", Node: "vless-1", SourceIP: "3.0.0.1"},
+		{ID: "h", Node: "vless-1", SourceIP: "5.0.0.1"}, // 离线 FOREIGN → 直接踢
 	}
 	kick := provinceLimitKicks(conns, map[string][]string{"vless-1": {"广东"}})
-	if strings.Join(kick, ",") != "b,g" {
-		t.Fatalf("应只踢 b（北京）、g（香港），实际 %v", kick)
+	if strings.Join(kick, ",") != "b,g,h" {
+		t.Fatalf("应只踢 b（北京）、g（香港）、h（境外），实际 %v", kick)
 	}
-	if kick := provinceLimitKicks(conns, map[string][]string{"vless-1": {"广东", "北京", "香港"}}); len(kick) != 0 {
-		t.Fatalf("全部允许时不应踢: %v", kick)
+	if kick := provinceLimitKicks(conns, map[string][]string{"vless-1": {"广东", "北京", "香港"}}); strings.Join(kick, ",") != "h" {
+		t.Fatalf("境外段不在允许省份里，应只踢 h: %v", kick)
 	}
 	if kick := provinceLimitKicks(conns, nil); len(kick) != 0 {
 		t.Fatalf("没配置不应踢: %v", kick)
@@ -630,6 +689,9 @@ func TestLimiterDocProvinceOnly(t *testing.T) {
 	}
 	if strings.Contains(s, "inbound_ip_limits") {
 		t.Errorf("只开省份白名单不应写入 inbound_ip_limits: %s", s)
+	}
+	if strings.Contains(s, "inbound_province_db") || strings.Contains(s, "inbound_allowed_provinces") {
+		t.Errorf("离线库文件不存在时不应下发省份门控字段: %s", s)
 	}
 	if strings.Contains(s, `"auth_user":[""]`) {
 		t.Errorf("空名占位不应进 auth_user 规则: %s", s)
@@ -695,15 +757,17 @@ func TestSetNodeProvincesGuardsAndRollback(t *testing.T) {
 	lp, fake := setupProvinceNodeTest(t)
 	// 设置测试阈值与在线缓存隔离（避免后台刷新真去联网）
 	oldMinR, oldMinP := provinceDBMinRanges, provinceDBMinProvinces
+	oldMinF := provinceDBMinForeignRanges
 	oldFetch := provinceFetch
 	oldOnlineFetch := provinceOnlineFetch
-	provinceDBMinRanges, provinceDBMinProvinces = 1, 1
+	provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = 1, 1, 1
 	provinceFetch = func(ctx context.Context, src string) ([]byte, error) { return sampleProvinceXDB(t), nil }
 	provinceOnlineFetch = func(ctx context.Context, u string) ([]byte, error) {
 		return []byte(`{"success":false}`), nil
 	}
 	t.Cleanup(func() {
 		provinceDBMinRanges, provinceDBMinProvinces = oldMinR, oldMinP
+		provinceDBMinForeignRanges = oldMinF
 		provinceFetch = oldFetch
 		provinceOnlineFetch = oldOnlineFetch
 		invalidateProvinceDBCache()
@@ -854,7 +918,7 @@ func TestSetNodeProvincesGuardsAndRollback(t *testing.T) {
 		t.Fatalf("刷新接口失败: %d %+v", code, out)
 	}
 	db := out["province_db"].(map[string]any)
-	if db["loaded"] != true || db["count"].(float64) != 5 {
+	if db["loaded"] != true || db["count"].(float64) != 6 || db["foreign_count"].(float64) != 1 {
 		t.Fatalf("刷新后 province_db 不对: %+v", db)
 	}
 	// 刷新离线库：坏数据 400 且保留旧库
@@ -863,12 +927,177 @@ func TestSetNodeProvincesGuardsAndRollback(t *testing.T) {
 	if code != 400 || out["error"] == nil {
 		t.Fatalf("坏数据刷新应 400: %d %+v", code, out)
 	}
-	if st := provinceDBStatusNow(); !st.Loaded || st.Count != 5 {
+	if st := provinceDBStatusNow(); !st.Loaded || st.Count != 6 {
 		t.Fatalf("坏数据后应保留旧库: %+v", st)
 	}
 	// 删除节点时清理省份记录
 	purgeNodeIPLimit("vless-1.json")
 	if got := nodeAllowedProvincesOf("vless-1.json"); len(got) != 0 {
 		t.Fatalf("purge 后应清掉 node_provinces: %v", got)
+	}
+}
+
+// ---- 内核省份门控字段的下发（能力门控，兼容旧内核不 FATAL）----
+
+func TestLimiterDocProvinceGateFields(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-1.json",
+		`{"inbounds":[{"type":"vless","tag":"vless-1","listen":"::","listen_port":23456,`+
+			`"users":[{"name":"alice","uuid":"11111111-2222-3333-4444-555555555555"}]}]}`)
+	st := &userLimitStore{
+		Users:         map[string]*userLimitEntry{},
+		Nodes:         map[string]int{},
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东", "北京"}},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// 新内核 + 离线库存在：下发 db 路径与按 tag 的允许列表
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	if err := os.WriteFile(provinceDBPath(), []byte("FCPDB2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc := buildLimiterDoc(lp.ConfDir, nil)
+	blob, _ := json.Marshal(doc)
+	s := string(blob)
+	if !strings.Contains(s, `"inbound_province_db":"`+provinceDBPath()+`"`) {
+		t.Errorf("新内核应下发 inbound_province_db: %s", s)
+	}
+	if !strings.Contains(s, `"inbound_allowed_provinces":{"vless-1":["北京","广东"]}`) {
+		t.Errorf("新内核应下发按 tag 的允许省份: %s", s)
+	}
+
+	// 旧内核（无 inbound_allowed_provinces 标记）：不下发（unknown field FATAL），
+	// inbound 规则与占位名单照常（轮询踢兜底）
+	writeFakeKernel(t, lp, "bandwidth-limiter", "inbound_ip_limits")
+	doc = buildLimiterDoc(lp.ConfDir, nil)
+	blob, _ = json.Marshal(doc)
+	s = string(blob)
+	if strings.Contains(s, "inbound_province_db") || strings.Contains(s, "inbound_allowed_provinces") {
+		t.Errorf("旧内核不应下发省份门控字段: %s", s)
+	}
+	if !strings.Contains(s, `"inbound":["vless-1"],"outbound":"limit-users"`) {
+		t.Errorf("旧内核 inbound 规则应照常: %s", s)
+	}
+
+	// 新内核但离线库不存在：不下发，等库拉下来重载后再带上
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	_ = os.Remove(provinceDBPath())
+	doc = buildLimiterDoc(lp.ConfDir, nil)
+	blob, _ = json.Marshal(doc)
+	s = string(blob)
+	if strings.Contains(s, "inbound_province_db") || strings.Contains(s, "inbound_allowed_provinces") {
+		t.Errorf("离线库不存在时不应下发省份门控字段: %s", s)
+	}
+}
+
+// Python 同步脚本同口径：新内核+有库才下发，旧内核/无库不下发，
+// inbound 规则照常。
+func TestPythonSyncProvinceGateFields(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("没有 python3")
+	}
+	lp := setupExpiryUser(t)
+	st := &userLimitStore{
+		Users:         map[string]*userLimitEntry{},
+		Nodes:         map[string]int{},
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东"}},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		cmd := exec.Command("python3", "speed_limit_sync.py", "--no-check")
+		cmd.Env = append(os.Environ(),
+			"SB_CONF_DIR="+lp.ConfDir,
+			"SB_SPEED_STORE="+filepath.Join(lp.UserManagerDir, "speed_limits.json"),
+			"SB_USER_LIMITS="+userLimitsPath(),
+			"SB_BIN="+lp.Bin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("python 同步失败: %s", out)
+		}
+		blob, err := os.ReadFile(filepath.Join(lp.ConfDir, limiterFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(blob)
+	}
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	if err := os.WriteFile(provinceDBPath(), []byte("FCPDB2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := run()
+	if !strings.Contains(s, `"inbound_province_db": "`+provinceDBPath()+`"`) ||
+		!strings.Contains(s, `"inbound_allowed_provinces": {`) ||
+		!strings.Contains(s, `"vless-1": [`) || !strings.Contains(s, `"广东"`) {
+		t.Errorf("python 新内核应生成省份门控字段: %s", s)
+	}
+	// 库不存在 → 不下发
+	_ = os.Remove(provinceDBPath())
+	s = run()
+	if strings.Contains(s, "inbound_province_db") || strings.Contains(s, "inbound_allowed_provinces") {
+		t.Errorf("python 离线库不存在时不应生成省份门控字段: %s", s)
+	}
+	if !strings.Contains(s, `"inbound": [`) {
+		t.Errorf("python inbound 规则应照常: %s", s)
+	}
+	// 旧内核（有库）→ 不下发
+	if err := os.WriteFile(provinceDBPath(), []byte("FCPDB2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeKernel(t, lp, "bandwidth-limiter")
+	s = run()
+	if strings.Contains(s, "inbound_province_db") || strings.Contains(s, "inbound_allowed_provinces") {
+		t.Errorf("python 旧内核不应生成省份门控字段: %s", s)
+	}
+}
+
+// 离线库更新成功后：已有节点开省份限制 + 新内核 → 自动重建 limiter 并 reload，
+// 00-limiter.json 马上带上门控字段。
+func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
+	lp, fake := setupProvinceNodeTest(t)
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	oldMinR, oldMinP, oldMinF := provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges
+	oldFetch := provinceFetch
+	oldOnlineFetch := provinceOnlineFetch
+	provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = 1, 1, 1
+	provinceFetch = func(ctx context.Context, src string) ([]byte, error) { return sampleProvinceXDB(t), nil }
+	provinceOnlineFetch = func(ctx context.Context, u string) ([]byte, error) {
+		return []byte(`{"success":false}`), nil
+	}
+	t.Cleanup(func() {
+		provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = oldMinR, oldMinP, oldMinF
+		provinceFetch = oldFetch
+		provinceOnlineFetch = oldOnlineFetch
+		invalidateProvinceDBCache()
+	})
+	st := &userLimitStore{
+		Users:         map[string]*userLimitEntry{},
+		Nodes:         map[string]int{},
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东"}},
+	}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	// 没有离线库：先建一次，00-limiter.json 不带门控字段
+	if err := syncLimiterAndReload(); err != nil {
+		t.Fatalf("初始同步失败: %v", err)
+	}
+	blob, _ := os.ReadFile(filepath.Join(lp.ConfDir, limiterFile))
+	if strings.Contains(string(blob), "inbound_province_db") {
+		t.Fatalf("离线库不存在时不应带门控字段: %s", blob)
+	}
+	// 刷新离线库：应自动重建并 reload（带上门控字段）
+	if _, err := refreshProvinceDB(context.Background()); err != nil {
+		t.Fatalf("刷新离线库失败: %v", err)
+	}
+	blob, _ = os.ReadFile(filepath.Join(lp.ConfDir, limiterFile))
+	if !strings.Contains(string(blob), `"inbound_province_db"`) ||
+		!strings.Contains(string(blob), `"inbound_allowed_provinces"`) {
+		t.Fatalf("离线库更新后应自动重载并带上门控字段: %s", blob)
+	}
+	if !fake.has(lp.Bin + " check") {
+		t.Error("重建后应跑 sing-box check 再 reload")
 	}
 }

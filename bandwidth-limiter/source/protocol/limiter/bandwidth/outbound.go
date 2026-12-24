@@ -43,9 +43,13 @@ type Outbound struct {
 	// a config reload builds a fresh tracker, so slots held by connections
 	// from before the reload are forgotten until they reconnect (the
 	// panel's polling remains the backstop for that window).
-	ipLimits    *ipLimitTracker
-	outboundTag string
-	detour      adapter.Outbound
+	ipLimits *ipLimitTracker
+	// provinceGate enforces inbound_allowed_provinces / inbound_province_db
+	// at connection time; nil when not configured or the database could
+	// not be loaded (fail open: panel polling remains the backstop).
+	provinceGate *provinceGate
+	outboundTag  string
+	detour       adapter.Outbound
 	// router is the sub-router of this outbound's own `route.rules`. It is nil
 	// when the outbound only configures `route.final`: a router without rules
 	// would always fall back to the global default outbound, so connections go
@@ -122,8 +126,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		strategy:   strategy,
 		ipLimits: newIPLimitTracker(userIPLimits, options.InboundIPLimits,
 			time.Duration(options.IPLimitGraceSeconds)*time.Second),
-		outboundTag: options.Route.Final,
-		router:      subRouter,
+		provinceGate: loadProvinceGate(ctx, logger, options.InboundProvinceDB, options.InboundAllowedProvinces),
+		outboundTag:  options.Route.Final,
+		router:       subRouter,
 	}
 	return outbound, nil
 }
@@ -218,10 +223,16 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 // logConnectionError logs a rejected connection, downgrading repeat IP-limit
-// rejections to debug so a retrying over-limit client cannot flood the log.
+// or province-gate rejections to debug so a retrying disallowed client cannot
+// flood the log.
 func (h *Outbound) logConnectionError(ctx context.Context, err error) {
 	var exceeded *ipLimitExceededError
 	if errors.As(err, &exceeded) && exceeded.throttled {
+		h.logger.DebugContext(ctx, err)
+		return
+	}
+	var provinceRejected *provinceRejectedError
+	if errors.As(err, &provinceRejected) && provinceRejected.throttled {
 		h.logger.DebugContext(ctx, err)
 		return
 	}
@@ -260,6 +271,12 @@ func releaseIPSlot(releaseIP func()) {
 // released when the returned connection is closed. Internal dials carry no
 // inbound metadata and are never limited (see ipLimitTracker.acquire).
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	// Province/foreign gate runs before ipLimits.acquire: a rejected source
+	// never touches the destination and never occupies an IP-limit slot.
+	if err := h.provinceGate.check(adapter.ContextFrom(ctx)); err != nil {
+		h.logConnectionError(ctx, err)
+		return nil, err
+	}
 	releaseIP, touchIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
 	if err != nil {
 		return nil, err
@@ -279,6 +296,10 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if err := h.provinceGate.check(adapter.ContextFrom(ctx)); err != nil {
+		h.logConnectionError(ctx, err)
+		return nil, err
+	}
 	releaseIP, touchIP, err := h.ipLimits.acquire(adapter.ContextFrom(ctx))
 	if err != nil {
 		return nil, err
@@ -299,6 +320,14 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	// Province/foreign gate first: a rejected source is closed on the
+	// handshake failure path without forwarding a single byte and without
+	// claiming any IP-limit slot below.
+	if err := h.provinceGate.check(&metadata); err != nil {
+		h.logConnectionError(ctx, err)
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
 	// Claim the IP slot before anything else: an over-limit source IP is
 	// refused here, at connection time, and never reaches the destination.
 	releaseIP, touchIP, err := h.ipLimits.acquire(&metadata)
@@ -324,6 +353,11 @@ func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata ad
 
 func (h *Outbound) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	if err := h.provinceGate.check(&metadata); err != nil {
+		h.logConnectionError(ctx, err)
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return
+	}
 	releaseIP, touchIP, err := h.ipLimits.acquire(&metadata)
 	if err != nil {
 		h.logConnectionError(ctx, err)

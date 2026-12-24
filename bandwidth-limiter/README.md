@@ -46,6 +46,19 @@ Changes vs. upstream:
   node total counts tunnel IPs there. Older kernels reject these fields as
   unknown, so the panel must only emit them when the installed kernel
   supports them. See `protocol/limiter/bandwidth/iplimit.go`.
+- connection-time province/foreign gate (not in upstream):
+  `inbound_province_db` points at the panel's offline province database
+  (`cn_province_db.bin`, format FCPDB2: 34 Chinese province indices plus
+  index 254 for FOREIGN IPv4 ranges), and `inbound_allowed_provinces` maps
+  an inbound tag to the Chinese province names allowed on it. When the
+  database loads, a new connection on that inbound from a FOREIGN range or
+  from a province outside the allow-list is rejected before any IP-limit
+  slot is claimed and without forwarding a byte (TCP and UDP, including the
+  `DialContext` / `ListenPacket` detour paths). Unknown sources, IPv6 and
+  private/loopback addresses stay fail-open for the panel's online
+  fallback; a missing or corrupt database only logs a warning and disables
+  the gate (sing-box still starts). See
+  `protocol/limiter/bandwidth/province.go`.
 
 ## Options
 
@@ -57,6 +70,8 @@ Changes vs. upstream:
 - `users[].ip_limit`: max distinct source IPs per user, `0`/absent = unlimited
 - `inbound_ip_limits`: `{ "<inbound tag>": <max distinct source IPs on that inbound in total, all users combined> }`
 - `ip_limit_grace_seconds`: slot grace after an IP's last connection closes, `0` = 90
+- `inbound_province_db`: path to the panel's FCPDB2 offline province database
+- `inbound_allowed_provinces`: `{ "<inbound tag>": ["广东", ...] }`, allowed Chinese provinces per inbound
 - `route`: nested route (`rules`, `final`) used after limiting
 
 Per inbound: route rule `{"inbound": ["tag"], "outbound": "<global limiter>"}`.

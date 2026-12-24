@@ -21,35 +21,35 @@ func writeFakeKernel(t *testing.T, lp panelLayout, markers ...string) {
 }
 
 // newKernelMarkers 是带真实 IP 还原（trusted_source_header +
-// PROXY protocol）的新内核；midKernelMarkers 是只有旧
+// PROXY protocol）与连接时省份门控的新内核；midKernelMarkers 是只有旧
 // trusted_x_forwarded_for 布尔的中间版。
-const newKernelMarkers = "bandwidth-limiter inbound_ip_limits trusted_x_forwarded_for trusted_source_header fanout_proxy_protocol_v1"
+const newKernelMarkers = "bandwidth-limiter inbound_ip_limits inbound_allowed_provinces trusted_x_forwarded_for trusted_source_header fanout_proxy_protocol_v1"
 const midKernelMarkers = "bandwidth-limiter inbound_ip_limits trusted_x_forwarded_for"
 
 // 内核探针：标记在才算支持；换内核（大小变）缓存失效重探。
 func TestKernelProbeMarkers(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeFakeKernel(t, lp, "bandwidth-limiter")
-	if !speedReady() || connIPLimitReady() || trustedXFFReady() ||
+	if !speedReady() || connIPLimitReady() || provinceLimitReady() || trustedXFFReady() ||
 		trustedSourceReady() || proxyProtocolReady() {
-		t.Fatalf("旧内核应只有 speedReady: %v %v %v %v %v",
-			speedReady(), connIPLimitReady(), trustedXFFReady(),
+		t.Fatalf("旧内核应只有 speedReady: %v %v %v %v %v %v",
+			speedReady(), connIPLimitReady(), provinceLimitReady(), trustedXFFReady(),
 			trustedSourceReady(), proxyProtocolReady())
 	}
 	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
-	if !trustedXFFReady() || trustedSourceReady() || proxyProtocolReady() {
-		t.Fatalf("中间版应只有旧布尔: xff=%v source=%v proxy=%v",
-			trustedXFFReady(), trustedSourceReady(), proxyProtocolReady())
+	if provinceLimitReady() || !trustedXFFReady() || trustedSourceReady() || proxyProtocolReady() {
+		t.Fatalf("中间版应只有旧布尔: prov=%v xff=%v source=%v proxy=%v",
+			provinceLimitReady(), trustedXFFReady(), trustedSourceReady(), proxyProtocolReady())
 	}
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
-	if !speedReady() || !connIPLimitReady() || !trustedXFFReady() ||
+	if !speedReady() || !connIPLimitReady() || !provinceLimitReady() || !trustedXFFReady() ||
 		!trustedSourceReady() || !proxyProtocolReady() {
-		t.Fatalf("新内核标记都应命中: %v %v %v %v %v",
-			speedReady(), connIPLimitReady(), trustedXFFReady(),
+		t.Fatalf("新内核标记都应命中: %v %v %v %v %v %v",
+			speedReady(), connIPLimitReady(), provinceLimitReady(), trustedXFFReady(),
 			trustedSourceReady(), proxyProtocolReady())
 	}
 	_ = os.Remove(lp.Bin)
-	if speedReady() || connIPLimitReady() || trustedXFFReady() ||
+	if speedReady() || connIPLimitReady() || provinceLimitReady() || trustedXFFReady() ||
 		trustedSourceReady() || proxyProtocolReady() {
 		t.Fatal("内核文件不存在时探针应全 false")
 	}

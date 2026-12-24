@@ -222,6 +222,17 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 	if connLimit && len(nodeLimitsByTag) > 0 {
 		limiter["inbound_ip_limits"] = nodeLimitsByTag
 	}
+	// 连接时省份门控（inbound_province_db + inbound_allowed_provinces）：
+	// 只有内核带 inbound_allowed_provinces 标记、有节点开省份限制、且离线库
+	// 文件已存在时才下发（旧内核 unknown field 直接 FATAL）；内核在连接入口
+	// 直接拒绝境外/非允许省份（0 字节放行），未命中与 IPv6 仍由面板轮询
+	// + 在线复核兜底。没有离线库时不下发，等库拉下来重载后再带上。
+	if provinceLimitReady() && len(provByTag) > 0 {
+		if dbPath := provinceDBPath(); pathExists(dbPath) {
+			limiter["inbound_province_db"] = dbPath
+			limiter["inbound_allowed_provinces"] = provByTag
+		}
+	}
 	// route 规则：每用户一条 auth_user（sniff 合并一条）：clash_api 的
 	// matched rule 会带出 "auth_user=<名> => route(limit-users)"，
 	// 用户级 IP 限制靠它认连接属于谁；合并成一条就只剩一串名字

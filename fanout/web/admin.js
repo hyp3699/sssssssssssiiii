@@ -1480,7 +1480,9 @@ function provinceDBLine(db){
     return '离线分省库未下载：未命中在线复核，查不到默认放行' + ((db && db.load_err) ? '（' + db.load_err + '）' : '');
   }
   const t = String(db.updated_at || '').replace('T', ' ').slice(0, 16);
-  return '离线分省库已加载：' + (db.count || 0) + ' 个 IP 段' + (t ? ' · 更新于 ' + t : '') + (db.stale ? '（已超过 7 天，建议更新）' : '');
+  return '离线分省库已加载：' + (db.count || 0) + ' 个 IP 段'
+    + (db.foreign_count ? '（含境外 ' + db.foreign_count + ' 段）' : '')
+    + (t ? ' · 更新于 ' + t : '') + (db.stale ? '（已超过 7 天，建议更新）' : '');
 }
 
 function nodeProvBoxHTML(n, selected, db){
@@ -1495,7 +1497,7 @@ function nodeProvBoxHTML(n, selected, db){
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。离线未命中会异步在线复核（缓存 24 小时），两边都查不到时默认放行；明确是非中国 IP 会断开。</div></div>';
+    + '<div class="hintline">只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；未命中的新段/IPv6 由在线接口复核（缓存 24 小时），两边都查不到时默认放行。</div></div>';
 }
 
 function bindNodeProvChips(){
