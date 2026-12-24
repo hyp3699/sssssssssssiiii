@@ -1230,20 +1230,13 @@ func parseClashConns(blob []byte) []clashConn {
 	return out
 }
 
-// excessConnIDs 一组连接里超出 IP 上限的连接：按 IP 的最早连接时间
-// 排序，前 limit 个 IP 放行，其余 IP 的连接全踢。
-func excessConnIDs(list []clashConn, limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
+// sortedConnIPs 一组连接的来源 IP，按各 IP 最早连接时间排序。
+func sortedConnIPs(list []clashConn) []string {
 	firstSeen := map[string]time.Time{}
 	for _, c := range list {
 		if t, ok := firstSeen[c.SourceIP]; !ok || c.Start.Before(t) {
 			firstSeen[c.SourceIP] = c.Start
 		}
-	}
-	if len(firstSeen) <= limit {
-		return nil
 	}
 	ips := make([]string, 0, len(firstSeen))
 	for ip := range firstSeen {
@@ -1255,17 +1248,97 @@ func excessConnIDs(list []clashConn, limit int) []string {
 		}
 		return ips[i] < ips[j]
 	})
-	excess := map[string]bool{}
-	for _, ip := range ips[limit:] {
-		excess[ip] = true
+	return ips
+}
+
+// excessConnIDs 一组连接里超出 IP 上限的连接：前 limit 个 IP 放行，
+// 其余 IP 的连接全踢。allowed 非空时以它为准（粘性名额，见
+// ipSlotTracker），否则按最早连接时间排。
+func excessConnIDs(list []clashConn, limit int, allowed map[string]bool) []string {
+	if limit <= 0 {
+		return nil
+	}
+	if allowed == nil {
+		ips := sortedConnIPs(list)
+		if len(ips) <= limit {
+			return nil
+		}
+		allowed = map[string]bool{}
+		for _, ip := range ips[:limit] {
+			allowed[ip] = true
+		}
 	}
 	var out []string
 	for _, c := range list {
-		if excess[c.SourceIP] {
+		if !allowed[c.SourceIP] {
 			out = append(out, c.ID)
 		}
 	}
 	return out
+}
+
+// ipSlotGrace 名额保留时长：占名额的 IP 短暂没有活跃连接（看视频
+// 连接不断换新、轮询间隙断开）时不立刻释放，否则后来者的长连接
+// 会因为「当前连接更老」反客为主占走名额，先到者反而被踢。
+const ipSlotGrace = 90 * time.Second
+
+type ipSlotEntry struct {
+	ip       string
+	lastSeen time.Time
+}
+
+// ipSlotTracker 跨轮询记住每个分组（用户 / 节点+用户）IP 占名额的
+// 先后：先到的 IP 占名额，ipSlotGrace 内没再出现才释放；后来 IP
+// 不管单条连接挂多久都算超限。
+type ipSlotTracker struct {
+	mu     sync.Mutex
+	groups map[string][]ipSlotEntry
+}
+
+var globalIPSlots = &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+
+// allowed 登记本轮出现的 IP（present 按最早连接时间排序），返回
+// 占到名额的 IP 集合。limit<=0 返回 nil（不限）。
+func (t *ipSlotTracker) allowed(key string, present []string, limit int, now time.Time) map[string]bool {
+	if limit <= 0 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	presentSet := map[string]bool{}
+	for _, ip := range present {
+		presentSet[ip] = true
+	}
+	var entries []ipSlotEntry
+	seen := map[string]bool{}
+	for _, e := range t.groups[key] {
+		if presentSet[e.ip] {
+			e.lastSeen = now
+		} else if now.Sub(e.lastSeen) > ipSlotGrace {
+			continue // 太久没出现，释放名额
+		}
+		entries = append(entries, e)
+		seen[e.ip] = true
+	}
+	for _, ip := range present {
+		if !seen[ip] {
+			entries = append(entries, ipSlotEntry{ip: ip, lastSeen: now})
+			seen[ip] = true
+		}
+	}
+	if len(entries) == 0 {
+		delete(t.groups, key)
+	} else {
+		t.groups[key] = entries
+	}
+	allowed := map[string]bool{}
+	for i, e := range entries {
+		if i >= limit {
+			break
+		}
+		allowed[e.ip] = true
+	}
+	return allowed
 }
 
 // ipLimitKicks 判定要踢的连接：用户级限制按用户分组（全节点合计），
@@ -1273,6 +1346,12 @@ func excessConnIDs(list []clashConn, limit int) []string {
 // 两边都判定、任一超限就踢。返回要踢的连接 ID 与每用户当前在线
 // IP（界面显示用）。
 func ipLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[string]int) (kick []string, online map[string][]string) {
+	return ipLimitKicksTracked(conns, limits, nodeLimits, nil, time.Now())
+}
+
+// ipLimitKicksTracked 同 ipLimitKicks，tracker 非空时名额按先到先得
+// 粘性判定（见 ipSlotTracker），轮询路径用它。
+func ipLimitKicksTracked(conns []clashConn, limits map[string]int, nodeLimits map[string]int, tracker *ipSlotTracker, now time.Time) (kick []string, online map[string][]string) {
 	online = map[string][]string{}
 	byUser := map[string][]clashConn{}
 	byNodeUser := map[string][]clashConn{}
@@ -1288,30 +1367,23 @@ func ipLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[strin
 	}
 	kickSet := map[string]bool{}
 	for user, list := range byUser {
-		firstSeen := map[string]time.Time{}
-		for _, c := range list {
-			if t, ok := firstSeen[c.SourceIP]; !ok || c.Start.Before(t) {
-				firstSeen[c.SourceIP] = c.Start
-			}
-		}
-		ips := make([]string, 0, len(firstSeen))
-		for ip := range firstSeen {
-			ips = append(ips, ip)
-		}
-		sort.Slice(ips, func(i, j int) bool {
-			if !firstSeen[ips[i]].Equal(firstSeen[ips[j]]) {
-				return firstSeen[ips[i]].Before(firstSeen[ips[j]])
-			}
-			return ips[i] < ips[j]
-		})
+		ips := sortedConnIPs(list)
 		online[user] = ips
-		for _, id := range excessConnIDs(list, limits[user]) {
+		var allowed map[string]bool
+		if tracker != nil {
+			allowed = tracker.allowed("u\x00"+user, ips, limits[user], now)
+		}
+		for _, id := range excessConnIDs(list, limits[user], allowed) {
 			kickSet[id] = true
 		}
 	}
 	for key, list := range byNodeUser {
 		tag := strings.SplitN(key, "\x00", 2)[0]
-		for _, id := range excessConnIDs(list, nodeLimits[tag]) {
+		var allowed map[string]bool
+		if tracker != nil {
+			allowed = tracker.allowed("n\x00"+key, sortedConnIPs(list), nodeLimits[tag], now)
+		}
+		for _, id := range excessConnIDs(list, nodeLimits[tag], allowed) {
 			kickSet[id] = true
 		}
 	}
@@ -1385,7 +1457,7 @@ func pollIPLimits() {
 	if resp.StatusCode != http.StatusOK {
 		return
 	}
-	kick, online := ipLimitKicks(parseClashConns(blob), limits, nodeLimits)
+	kick, online := ipLimitKicksTracked(parseClashConns(blob), limits, nodeLimits, globalIPSlots, time.Now())
 	onlineIPsCache.Lock()
 	onlineIPsCache.ips = online
 	onlineIPsCache.at = time.Now()

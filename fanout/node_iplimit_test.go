@@ -153,6 +153,42 @@ func TestSetNodeIPLimitGuards(t *testing.T) {
 	}
 }
 
+// 名额粘性：先到 IP 看视频连接不断换新，后来 IP 挂一条长连接，
+// 不能因为长连接「当前连接更老」占走名额把先到者踢掉（2026-12-24
+// 实测 bug：限制=1，先连的手机看视频，后连的长下载 40 秒没被踢）。
+func TestIPLimitStickySlot(t *testing.T) {
+	base := time.Date(2026, 12, 24, 16, 50, 0, 0, time.Local)
+	tracker := &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+	limits := map[string]int{"vless-1": 1}
+	// 第一轮：只有先到 IP 1.1.1.1 在线，占名额
+	conns := []clashConn{
+		{ID: "p1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base},
+	}
+	kick, _ := ipLimitKicksTracked(conns, nil, limits, tracker, base)
+	if len(kick) != 0 {
+		t.Fatalf("单 IP 不应踢: %v", kick)
+	}
+	// 第二轮（30 秒后）：先到 IP 的连接已换新（Start 更新），后来
+	// IP 2.2.2.2 的长连接 Start 更早——旧判定会踢先到者，粘性判定
+	// 应踢后来者
+	conns = []clashConn{
+		{ID: "p2", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base.Add(30 * time.Second)},
+		{ID: "x1", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
+	}
+	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(30*time.Second))
+	if strings.Join(kick, ",") != "x1" {
+		t.Fatalf("应踢后来 IP 的连接 x1，实际 %v", kick)
+	}
+	// 先到 IP 消失超过保留时长后名额释放，后来 IP 转正不踢
+	conns = []clashConn{
+		{ID: "x2", User: "alice", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(10 * time.Second)},
+	}
+	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, base.Add(30*time.Second+ipSlotGrace+time.Second))
+	if len(kick) != 0 {
+		t.Fatalf("名额释放后不应踢: %v", kick)
+	}
+}
+
 // 删节点清掉节点 IP 限制记录。
 func TestDeleteNodePurgesNodeIPLimit(t *testing.T) {
 	lp := setupExpiryUser(t)
