@@ -412,6 +412,52 @@ func TestIPLimitIdleHalfOpenReleasesPanelSlot(t *testing.T) {
 	}
 }
 
+// 过期进 expiredPresent 的旧空闲连接不能假续命：它的 latestStart
+// 可能落在 (已过期的 lastSeen, now] 之间（时钟偏差 / 轮询间隔），
+// 旧判定拿 latestStart.After(lastSeen) 比，会在下一轮把同一条旧
+// 连接误判成「有新连接」又刷回 now 续命 90 秒。按 lastStart 比：
+// 上次见过的最新连接时间没变就不算新连接，lastSeen 不刷新，
+// 旧 IP 的名额按时释放给新 IP。
+func TestIPLimitExpiredPresentOldIdleConnDoesNotRenew(t *testing.T) {
+	base := time.Date(2026, 12, 24, 22, 0, 0, 0, time.Local)
+	tracker := &ipSlotTracker{groups: map[string][]ipSlotEntry{}}
+	limits := map[string]int{"vless-1": 1}
+	// 第一条连接 Start 比首次登记的轮询时刻 base 晚 60 秒（模拟
+	// 时钟偏差 / 连接时间戳晚于 lastSeen），字节固定不变。
+	idle := clashConn{ID: "idle1", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base.Add(60 * time.Second), Upload: 100, Download: 900}
+	kick, _ := ipLimitKicksTracked([]clashConn{idle}, nil, limits, tracker, base)
+	if len(kick) != 0 {
+		t.Fatalf("单 IP 不应踢: %v", kick)
+	}
+	// 91 秒后，旧 IP 只剩同一条旧空闲连接（latestStart 仍在
+	// (lastSeen=base, now=base+91s] 之间），新 IP 2.2.2.2 连入。
+	// 旧连接不算新连接：不刷新 lastSeen，名额释放给新 IP，
+	// 空闲旧连接转超限被踢。
+	at := base.Add(91 * time.Second)
+	conns := []clashConn{
+		idle,
+		{ID: "new1", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(88 * time.Second), Upload: 10, Download: 10},
+	}
+	kick, _ = ipLimitKicksTracked(conns, nil, limits, tracker, at)
+	if strings.Join(kick, ",") != "idle1" {
+		t.Fatalf("宽限后应踢空闲旧连接、放行新 IP，实际 %v", kick)
+	}
+	for _, e := range tracker.groups["n\x00vless-1"] {
+		if e.ip == "1.1.1.1" && !e.lastSeen.Equal(base) {
+			t.Fatalf("旧空闲连接误刷新 lastSeen=%v，应保持 %v", e.lastSeen, base)
+		}
+	}
+	// 旧 IP 之后真开了新连接（Start 晚于见过的 lastStart），
+	// 且新 IP 名额过期后，旧 IP 能正常重新占名额。
+	kick, _ = ipLimitKicksTracked([]clashConn{
+		{ID: "idle2", User: "alice", Node: "vless-1", SourceIP: "1.1.1.1", Start: base.Add(180 * time.Second), Upload: 100, Download: 900},
+		{ID: "new2", User: "bob", Node: "vless-1", SourceIP: "2.2.2.2", Start: base.Add(88 * time.Second), Upload: 10, Download: 10},
+	}, nil, limits, tracker, base.Add(182*time.Second))
+	if strings.Join(kick, ",") != "new2" {
+		t.Fatalf("旧 IP 真新连接、新 IP 过期后应放行旧 IP 踢 new2，实际 %v", kick)
+	}
+}
+
 // 持续有流量的 IP 名额不释放：字节每轮变化就刷新，挂多久都占着；
 // 流量停了之后 90 秒才释放给后来 IP。
 func TestIPLimitActiveTrafficKeepsPanelSlot(t *testing.T) {

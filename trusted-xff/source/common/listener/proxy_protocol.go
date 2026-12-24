@@ -34,6 +34,14 @@ import (
 // immediately on connect.
 var proxyProtocolReadTimeout = 5 * time.Second
 
+// maxProxyProtocolParses caps how many connections may be parsing
+// their PROXY header at the same time. Each parse runs in its own
+// goroutine and may sit in the read timeout for proxyProtocolReadTimeout,
+// so without a cap a flood of silent connections could pile up
+// goroutines. A connection arriving when every parse slot is busy is
+// closed immediately (see acceptLoop).
+var maxProxyProtocolParses = 256
+
 var proxyProtocolV2Signature = []byte("\r\n\r\n\x00\r\nQUIT\n")
 
 type proxyProtocolListener struct {
@@ -43,6 +51,7 @@ type proxyProtocolListener struct {
 	results        chan proxyProtocolAcceptResult
 	done           chan struct{}
 	closeOnce      sync.Once
+	parseSlots     chan struct{}
 }
 
 type proxyProtocolAcceptResult struct {
@@ -55,12 +64,17 @@ type proxyProtocolAcceptResult struct {
 // or silent connection cannot stall Accept for the others; results
 // are delivered to Accept in completion order.
 func wrapProxyProtocolListener(listener net.Listener, acceptNoHeader bool, log logger.ContextLogger) net.Listener {
+	limit := maxProxyProtocolParses
+	if limit <= 0 {
+		limit = 256
+	}
 	wrapped := &proxyProtocolListener{
 		Listener:       listener,
 		acceptNoHeader: acceptNoHeader,
 		logger:         log,
 		results:        make(chan proxyProtocolAcceptResult, 128),
 		done:           make(chan struct{}),
+		parseSlots:     make(chan struct{}, limit),
 	}
 	go wrapped.acceptLoop()
 	return wrapped
@@ -80,11 +94,23 @@ func (l *proxyProtocolListener) acceptLoop() {
 			}
 			return
 		}
-		go l.parseConn(conn)
+		select {
+		case l.parseSlots <- struct{}{}:
+			go l.parseConn(conn)
+		default:
+			// Parse slots exhausted: do not spawn another goroutine.
+			// Drop the connection now; the peer can retry once a
+			// slot frees up.
+			if l.logger != nil {
+				l.logger.Debug("fanout_proxy_protocol_v1: too many concurrent PROXY header parses, rejected connection from ", conn.RemoteAddr())
+			}
+			conn.Close()
+		}
 	}
 }
 
 func (l *proxyProtocolListener) parseConn(conn net.Conn) {
+	defer func() { <-l.parseSlots }()
 	parsed, err := readProxyProtocolHeader(conn, l.acceptNoHeader)
 	if err != nil {
 		conn.Close()

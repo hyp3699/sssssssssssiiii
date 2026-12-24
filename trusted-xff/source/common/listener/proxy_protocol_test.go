@@ -175,6 +175,99 @@ func TestProxyProtocolAcceptNoHeader(t *testing.T) {
 	}
 }
 
+func waitForParseSlots(t *testing.T, l *proxyProtocolListener, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(l.parseSlots) == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("parse slots = %d, want %d", len(l.parseSlots), want)
+}
+
+// Parse concurrency is capped: when every slot is held by a slow
+// connection, a further connection is closed immediately instead of
+// spawning another goroutine; once slow connections go away slots are
+// released and normal connections are accepted again.
+func TestProxyProtocolParseConcurrencyLimit(t *testing.T) {
+	oldMax := maxProxyProtocolParses
+	oldTimeout := proxyProtocolReadTimeout
+	maxProxyProtocolParses = 2
+	proxyProtocolReadTimeout = 5 * time.Second
+	defer func() {
+		maxProxyProtocolParses = oldMax
+		proxyProtocolReadTimeout = oldTimeout
+	}()
+
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := wrapProxyProtocolListener(raw, false, nil).(*proxyProtocolListener)
+	t.Cleanup(func() { wrapped.Close() })
+	accepted := make(chan net.Conn, 8)
+	go func() {
+		for {
+			conn, err := wrapped.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	addr := raw.Addr().String()
+
+	// Two silent connections occupy both parse slots up to the read
+	// timeout.
+	var slow []net.Conn
+	for i := 0; i < 2; i++ {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		slow = append(slow, conn)
+	}
+	waitForParseSlots(t, wrapped, 2)
+
+	// A third connection over the cap is dropped right away, even if it
+	// presents a valid PROXY header: it must not be accepted and must
+	// not leak a slot.
+	extra, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { extra.Close() })
+	_, _ = extra.Write([]byte("PROXY TCP4 203.0.113.55 127.0.0.1 54321 443\r\n"))
+	extra.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := extra.Read(make([]byte, 1)); err == nil {
+		t.Fatal("connection over the parse cap still readable, want immediate close")
+	}
+	select {
+	case conn := <-accepted:
+		t.Fatalf("connection over the parse cap accepted with remote %s", conn.RemoteAddr())
+	case <-time.After(200 * time.Millisecond):
+	}
+	waitForParseSlots(t, wrapped, 2)
+
+	// Closing the slow connections ends their parses and frees the slots.
+	for _, conn := range slow {
+		conn.Close()
+	}
+	waitForParseSlots(t, wrapped, 0)
+
+	// Normal connections are accepted again after slots are released,
+	// and the slot is freed once parsing completes.
+	dialAndWrite(t, addr, []byte("PROXY TCP4 203.0.113.55 127.0.0.1 54321 443\r\n"))
+	conn := acceptOne(t, accepted)
+	if got := conn.RemoteAddr().String(); got != "203.0.113.55:54321" {
+		t.Errorf("remote = %s, want 203.0.113.55:54321", got)
+	}
+	waitForParseSlots(t, wrapped, 0)
+}
+
 // A silent connection must not stall acceptance of later connections
 // that present their header immediately.
 func TestProxyProtocolSlowConnectionDoesNotBlock(t *testing.T) {

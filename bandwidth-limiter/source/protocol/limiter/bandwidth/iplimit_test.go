@@ -1,11 +1,15 @@
 package bandwidth
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -989,6 +993,128 @@ func TestIPLimitPacketConnWrapperTouchesOnTraffic(t *testing.T) {
 	clock.Advance(91 * time.Second)
 	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "tuic-1", "203.0.113.2"))
 	releaseNew()
+}
+
+// onlyWriter hides any optional writer interfaces (bytes.Buffer has
+// ReadFrom) so io.Copy must take the source's WriteTo path.
+type onlyWriter struct{ w io.Writer }
+
+func (w onlyWriter) Write(p []byte) (int, error) { return w.w.Write(p) }
+
+// TestIPLimitConnWrapperReadFromWriteToTouch: ReadFrom and WriteTo on
+// the IP-limit conn wrapper must keep touching the slot's lastActivity
+// on every non-zero chunk, just like Read/Write, so a busy connection
+// copied via io.Copy does not lose its slot after the grace period.
+// The wrapper also must not expose SyscallConn (kernel splice would
+// bypass Read/Write and skip touch entirely).
+func TestIPLimitConnWrapperReadFromWriteToTouch(t *testing.T) {
+	tracker, clock := newTestTracker(map[string]int{"alice": 1}, nil, 90*time.Second)
+	release, touch := mustAcquireTouch(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.1"))
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	wrapped := wrapConnIPLimit(clientConn, release, touch)
+	if _, hasSyscallConn := wrapped.(interface {
+		SyscallConn() (syscall.RawConn, error)
+	}); hasSyscallConn {
+		t.Fatal("IP-limit conn wrapper exposes SyscallConn; splice would bypass touch")
+	}
+
+	// ReadFrom (io.Copy into the conn): idle 80s, then one chunk moves
+	// through the wrapper and refreshes lastActivity.
+	clock.Advance(80 * time.Second)
+	readFromDone := make(chan error, 1)
+	go func() {
+		_, err := wrapped.(io.ReaderFrom).ReadFrom(strings.NewReader("hello"))
+		readFromDone <- err
+	}()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(serverConn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "hello" {
+		t.Fatalf("ReadFrom copied %q, want hello", buf)
+	}
+	if err := <-readFromDone; err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(80 * time.Second)
+	// 160s after the claim, 80s after the last ReadFrom traffic: held.
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+
+	// WriteTo (io.Copy out of the conn): server sends a chunk and closes;
+	// the chunk read through the wrapper refreshes lastActivity again.
+	writeToDone := make(chan error, 1)
+	var got bytes.Buffer
+	go func() {
+		_, err := wrapped.(io.WriterTo).WriteTo(onlyWriter{&got})
+		writeToDone <- err
+	}()
+	if _, err := serverConn.Write([]byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	serverConn.Close()
+	if err := <-writeToDone; err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "world" {
+		t.Fatalf("WriteTo copied %q, want world", got.String())
+	}
+	clock.Advance(80 * time.Second)
+	// 240s after the claim, 80s after the last WriteTo traffic: held.
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+
+	// Close is the last activity; the slot frees one grace later.
+	wrapped.Close()
+	clock.Advance(89 * time.Second)
+	mustReject(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	clock.Advance(2 * time.Second)
+	releaseNew := mustAcquire(t, tracker, ipMetadata("alice", "vless-1", "203.0.113.2"))
+	releaseNew()
+}
+
+// halfCloseConn is a net.Conn stub that records CloseRead / CloseWrite
+// pass-through calls.
+type halfCloseConn struct {
+	net.Conn
+	closeReads  int
+	closeWrites int
+}
+
+func (c *halfCloseConn) CloseRead() error  { c.closeReads++; return nil }
+func (c *halfCloseConn) CloseWrite() error { c.closeWrites++; return nil }
+
+// TestIPLimitConnWrapperHalfClose: CloseRead / CloseWrite are passed
+// through when the underlying conn supports them, and are harmless
+// no-ops when it does not.
+func TestIPLimitConnWrapperHalfClose(t *testing.T) {
+	base, basePeer := net.Pipe()
+	defer basePeer.Close()
+	underlying := &halfCloseConn{Conn: base}
+	wrapped := wrapConnIPLimit(underlying, func() {}, func() {})
+	closeReader, hasCloseRead := wrapped.(interface{ CloseRead() error })
+	closeWriter, hasCloseWrite := wrapped.(interface{ CloseWrite() error })
+	if !hasCloseRead || !hasCloseWrite {
+		t.Fatal("IP-limit conn wrapper does not expose CloseRead / CloseWrite")
+	}
+	if err := closeReader.CloseRead(); err != nil {
+		t.Fatalf("CloseRead = %v", err)
+	}
+	if err := closeWriter.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite = %v", err)
+	}
+	if underlying.closeReads != 1 || underlying.closeWrites != 1 {
+		t.Fatalf("half-close pass-through = (%d, %d), want (1, 1)", underlying.closeReads, underlying.closeWrites)
+	}
+
+	plain, plainPeer := net.Pipe()
+	defer plainPeer.Close()
+	plainWrapped := wrapConnIPLimit(plain, func() {}, func() {})
+	if err := plainWrapped.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite on non-supporting conn = %v, want nil", err)
+	}
+	if err := plainWrapped.(interface{ CloseRead() error }).CloseRead(); err != nil {
+		t.Fatalf("CloseRead on non-supporting conn = %v, want nil", err)
+	}
 }
 
 // TestOutboundIPLimitIdleHeldConnectionExpires is the outbound wiring of

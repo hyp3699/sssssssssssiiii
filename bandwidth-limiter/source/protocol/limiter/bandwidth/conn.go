@@ -2,7 +2,9 @@ package bandwidth
 
 import (
 	"context"
+	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-box/common/onclose"
 )
@@ -183,6 +185,98 @@ func (conn *connWithIPLimitActivity) Write(p []byte) (n int, err error) {
 func (conn *connWithIPLimitActivity) Close() error {
 	conn.onClose()
 	return conn.Conn.Close()
+}
+
+// CloseRead / CloseWrite pass TCP half-close through to the wrapped
+// connection when it supports them, so wrapping for IP-limit activity
+// bookkeeping does not break half-close handling.
+func (conn *connWithIPLimitActivity) CloseRead() error {
+	if closeReader, isCloseReader := conn.Conn.(interface{ CloseRead() error }); isCloseReader {
+		return closeReader.CloseRead()
+	}
+	return nil
+}
+
+func (conn *connWithIPLimitActivity) CloseWrite() error {
+	if closeWriter, isCloseWriter := conn.Conn.(interface{ CloseWrite() error }); isCloseWriter {
+		return closeWriter.CloseWrite()
+	}
+	return nil
+}
+
+// ipLimitCopyBufferPool reuses the 32 KiB copy buffer for ReadFrom /
+// WriteTo. Deliberately no SyscallConn pass-through: kernel splice on
+// the raw socket would bypass Read/Write, so touch() would never fire
+// and a busy connection would lose its IP slot after the grace period.
+var ipLimitCopyBufferPool = sync.Pool{
+	New: func() any {
+		buffer := make([]byte, 32*1024)
+		return &buffer
+	},
+}
+
+// ReadFrom copies from r into the connection through Write, so every
+// non-zero chunk touches the IP slot's lastActivity (same guarantee as
+// connWithIPLimitActivity.Write). It is used when this connection is
+// the destination of an io.Copy.
+func (conn *connWithIPLimitActivity) ReadFrom(r io.Reader) (int64, error) {
+	bufferPtr := ipLimitCopyBufferPool.Get().(*[]byte)
+	defer ipLimitCopyBufferPool.Put(bufferPtr)
+	buffer := *bufferPtr
+	var total int64
+	for {
+		nr, er := r.Read(buffer)
+		if nr > 0 {
+			nw, ew := conn.Write(buffer[:nr])
+			if nw > 0 {
+				total += int64(nw)
+			}
+			if ew != nil {
+				return total, ew
+			}
+			if nr != nw {
+				return total, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return total, nil
+			}
+			return total, er
+		}
+	}
+}
+
+// WriteTo copies from the connection into w through Read, so every
+// non-zero chunk touches the IP slot's lastActivity (same guarantee as
+// connWithIPLimitActivity.Read). It is used when this connection is
+// the source of an io.Copy.
+func (conn *connWithIPLimitActivity) WriteTo(w io.Writer) (int64, error) {
+	bufferPtr := ipLimitCopyBufferPool.Get().(*[]byte)
+	defer ipLimitCopyBufferPool.Put(bufferPtr)
+	buffer := *bufferPtr
+	var total int64
+	for {
+		nr, er := conn.Read(buffer)
+		if nr > 0 {
+			nw, ew := w.Write(buffer[:nr])
+			if nw > 0 {
+				total += int64(nw)
+			}
+			if ew != nil {
+				return total, ew
+			}
+			if nr != nw {
+				return total, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return total, nil
+			}
+			return total, er
+		}
+	}
 }
 
 type packetConnWithIPLimitActivity struct {

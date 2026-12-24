@@ -1342,6 +1342,13 @@ type ipSlotEntry struct {
 	// 合计）；与本轮总字节不同即有流量（连接关闭导致总数变小也算
 	// 活动，之后字节稳定下来仍会按时过期）。
 	lastBytes int64
+	// lastStart 是该 IP 上一次见到过的最新连接 Start 时间。判「有
+	// 新连接」要和它比，不能拿 lastSeen 比：lastSeen 是上次刷新的
+	// 轮询时刻，已过期进入 expiredPresent 的条目不再刷新，旧空闲
+	// 连接的 Start 仍可能晚于这个停在过去的 lastSeen（时钟偏差 /
+	// 轮询间隔），拿 lastSeen 比会在下一轮把同一条旧连接误判成新
+	// 连接，重新续命 90 秒。
+	lastStart time.Time
 }
 
 // ipPresence 是一轮轮询里一个 IP 在某分组的出现情况：总字节与最
@@ -1418,9 +1425,15 @@ func (t *ipSlotTracker) allowed(key string, present []ipPresence, limit int, now
 	kept := map[string]bool{}
 	for _, e := range t.groups[key] {
 		p, isPresent := presentByIP[e.ip]
-		if isPresent && (p.bytes != e.lastBytes || p.latestStart.After(e.lastSeen)) {
-			e.lastSeen = now
-			e.lastBytes = p.bytes
+		if isPresent {
+			newConn := p.latestStart.After(e.lastStart)
+			if p.bytes != e.lastBytes || newConn {
+				e.lastSeen = now
+				e.lastBytes = p.bytes
+				if newConn {
+					e.lastStart = p.latestStart
+				}
+			}
 		}
 		switch {
 		case now.Sub(e.lastSeen) <= ipSlotGrace:
@@ -1436,7 +1449,7 @@ func (t *ipSlotTracker) allowed(key string, present []ipPresence, limit int, now
 	}
 	for _, p := range present {
 		if !kept[p.ip] {
-			entries = append(entries, ipSlotEntry{ip: p.ip, lastSeen: now, lastBytes: p.bytes})
+			entries = append(entries, ipSlotEntry{ip: p.ip, lastSeen: now, lastBytes: p.bytes, lastStart: p.latestStart})
 			kept[p.ip] = true
 		}
 	}
