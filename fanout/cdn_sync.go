@@ -234,6 +234,12 @@ func syncCDNIPs() *cdnSyncResult {
 			res.Failed[f.key] = f.err.Error()
 		} else {
 			ok[f.key] = f
+			if f.key == "cloudflare" {
+				// 拉到的官方段顺手落盘，CDN 节点 trusted_source_peers
+				// 复用这份（见 cloudflareTrustedPeers）；nft 应用成败
+				// 不影响这份数据本身的对错，校验已在解析时做过。
+				_ = saveCloudflareRanges(f.v4, f.v6)
+			}
 		}
 	}
 	if len(ok) > 0 {
@@ -319,4 +325,156 @@ func cdnLastUpdate() string {
 		return ""
 	}
 	return strings.TrimSpace(string(blob))
+}
+
+// ---- Cloudflare 官方 IP 段（CDN 节点 trusted_source_peers）----
+//
+// CDN 节点下发 trusted_source_header=CF-Connecting-IP 时必须同时
+// 下发 trusted_source_peers=Cloudflare 官方回源段，内核只对对端
+// 落在段内的连接采信头值，直连流量伪造头没用。段的来源按新旧：
+//  1. cf-ip-ranges.json 缓存：cdn_sync 三家同步拉到 Cloudflare
+//     段时落盘（syncCDNIPs），或后台刷新拉到时落盘；
+//  2. 内置快照（下方两表）：2026-12-24 从
+//     https://www.cloudflare.com/ips-v4 与 ips-v6 原样抄录。
+// 更新方式：缓存超过 24 小时且有 CDN 节点在用新字段时，对账
+// 后台异步重拉官方两表刷新缓存（maybeRefreshCloudflareRanges），
+// 拉不到就继续用旧缓存/内置快照，不挡对账；保存「仅 CDN IP」
+// 触发三家同步时也会顺手刷新。内置快照只在从没拉到过时兜底，
+// 发版时顺手核对官方两表更新快照日期。
+
+const cloudflareRangesSnapshotDate = "2026-12-24"
+
+var cloudflareRangesBuiltinV4 = []string{
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+	"103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+	"190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+	"198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+}
+
+var cloudflareRangesBuiltinV6 = []string{
+	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+	"2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29",
+	"2c0f:f248::/32",
+}
+
+// cloudflareRangesFile 是落盘缓存的格式。
+type cloudflareRangesFile struct {
+	FetchedAt string   `json:"fetched_at"` // RFC3339
+	IPv4      []string `json:"ipv4"`
+	IPv6      []string `json:"ipv6"`
+}
+
+func cloudflareRangesPath() string {
+	lp := panelPaths()
+	if lp.CFIPRangesFile != "" {
+		return lp.CFIPRangesFile
+	}
+	// 老布局（单测手工拼的）没这个字段：落在计数文件同目录。
+	return filepath.Join(filepath.Dir(lp.CDNCountsFile), "cf-ip-ranges.json")
+}
+
+// saveCloudflareRanges 把拉到的官方段落盘（先严格校验，垃圾不落）。
+func saveCloudflareRanges(v4, v6 []string) error {
+	cv4, err := validateCIDRs(v4, false)
+	if err != nil {
+		return err
+	}
+	cv6, err := validateCIDRs(v6, true)
+	if err != nil {
+		return err
+	}
+	blob, err := json.MarshalIndent(cloudflareRangesFile{
+		FetchedAt: time.Now().Format(time.RFC3339),
+		IPv4:      cv4,
+		IPv6:      cv6,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := cloudflareRangesPath()
+	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	return writeFileAtomic(path, append(blob, '\n'), 0644)
+}
+
+// loadCloudflareRanges 读落盘缓存；没有/坏了/比内置快照还旧都
+// 返回 ok=false，调用方用内置快照。
+func loadCloudflareRanges() (v4, v6 []string, fetchedAt time.Time, ok bool) {
+	blob, err := os.ReadFile(cloudflareRangesPath())
+	if err != nil {
+		return nil, nil, time.Time{}, false
+	}
+	var f cloudflareRangesFile
+	if json.Unmarshal(blob, &f) != nil {
+		return nil, nil, time.Time{}, false
+	}
+	if v4, err = validateCIDRs(f.IPv4, false); err != nil {
+		return nil, nil, time.Time{}, false
+	}
+	if v6, err = validateCIDRs(f.IPv6, true); err != nil {
+		return nil, nil, time.Time{}, false
+	}
+	fetchedAt, _ = time.Parse(time.RFC3339, f.FetchedAt)
+	if snap, err := time.Parse("2006-01-02", cloudflareRangesSnapshotDate); err == nil &&
+		fetchedAt.Before(snap) {
+		// 面板升级带了更新的内置快照，旧缓存别盖住它。
+		return nil, nil, time.Time{}, false
+	}
+	return v4, v6, fetchedAt, true
+}
+
+// cloudflareTrustedPeers 返回 CDN 节点要下发的 peers（v4+v6）。
+func cloudflareTrustedPeers() []string {
+	if v4, v6, _, ok := loadCloudflareRanges(); ok {
+		return append(v4, v6...)
+	}
+	out := append([]string{}, cloudflareRangesBuiltinV4...)
+	return append(out, cloudflareRangesBuiltinV6...)
+}
+
+// cloudflareRangesStale 缓存是否该刷新：没有可用缓存，或拉取
+// 时间超过 24 小时。
+func cloudflareRangesStale(now time.Time) bool {
+	_, _, fetchedAt, ok := loadCloudflareRanges()
+	if !ok {
+		return true
+	}
+	return now.Sub(fetchedAt) > 24*time.Hour
+}
+
+var cloudflareRefreshGate struct {
+	sync.Mutex
+	running     bool
+	lastAttempt time.Time
+}
+
+// maybeRefreshCloudflareRanges 缓存过期时后台异步重拉官方段。
+// 只在真有 CDN 节点要用 peers 时由对账调用；单飞 + 失败后 1 小时
+// 内不重试，绝不挡对账本身（拉取最长要等网络超时）。
+func maybeRefreshCloudflareRanges() {
+	now := time.Now()
+	if !cloudflareRangesStale(now) {
+		return
+	}
+	cloudflareRefreshGate.Lock()
+	if cloudflareRefreshGate.running ||
+		now.Sub(cloudflareRefreshGate.lastAttempt) < time.Hour {
+		cloudflareRefreshGate.Unlock()
+		return
+	}
+	cloudflareRefreshGate.running = true
+	cloudflareRefreshGate.lastAttempt = now
+	cloudflareRefreshGate.Unlock()
+	go func() {
+		defer func() {
+			cloudflareRefreshGate.Lock()
+			cloudflareRefreshGate.running = false
+			cloudflareRefreshGate.Unlock()
+		}()
+		v4, v6, err := fetchCDNVendor("cloudflare")
+		if err != nil {
+			return
+		}
+		_ = saveCloudflareRanges(v4, v6)
+	}()
 }

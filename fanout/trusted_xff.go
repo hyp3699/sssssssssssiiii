@@ -1,113 +1,293 @@
 package main
 
-// X-Forwarded-For 采信开关下发。
+// 真实 IP 还原字段下发（CDN / 隧道节点）。
 //
-// 新内核缺省不采信 XFF（来源 IP = TCP 对端），直连节点客户端
-// 伪造不了来源 IP，IP 限制认得准。经 CDN / 固定隧道 / 临时隧道
-// 进来的连接 TCP 对端是 Cloudflare 边缘，真实 IP 只在 XFF 里：
-// 这类节点显式下发 trusted_x_forwarded_for=true 还原真实 IP
-// （日志、路由 source 规则用；CDN 节点 IP 限制仍禁用，见
-// nodeIPLimitBlockReason，不因为能还原就解禁）。
-// 旧内核没有这个字段（下发会 FATAL），且旧内核采信客户端自带
-// XFF——HTTP 类传输节点设 IP 限制时给警告（nodeIPLimitWarn）。
+// 经 CDN / 固定隧道 / 临时隧道进来的连接 TCP 对端是 Cloudflare
+// 边缘或本机 cloudflared，真实 IP 只在 CF-Connecting-IP 头里。
+// 新内核（探到 trusted_source_header）下发
+// trusted_source_header="CF-Connecting-IP" +
+// trusted_source_peers=[对端网段]：只有对端落在 peers 内才采信
+// 头值——CDN 节点 peers=Cloudflare 官方段（cloudflareTrustedPeers），
+// 隧道节点 peers=回环（cloudflared 在本机回源）；同一节点既开
+// CDN 又开隧道就并集。直连流量对端不在段内，伪造头没用，所以
+// 这类节点 IP 限制解禁（nodeIPLimitBlockReason）。
+// 旧内核（只有 trusted_x_forwarded_for 布尔）保持下发旧布尔
+// 还原日志/路由的来源 IP，但布尔无对端校验、直连可伪造，IP
+// 限制保持禁用并说明需更新内核；再旧的内核连布尔都没有，
+// 什么都不下发（unknown field 会 FATAL）。
 //
-// 字段写在入站文件里：transport 类（http/ws/grpc/httpupgrade/
-// xhttp）在 transport.trusted_x_forwarded_for，naive 在入站顶层
-// 同名字段。CDN 开关只改链接文件、不碰入站，所以靠对账收敛：
-// 开/关 CDN、隧道后立刻对账一次，后台每分钟再对账（存量 CDN
-// 节点在内核升级后自动补上，内核降级 / 关 CDN 后自动摘掉，
-// 不留旧内核会 FATAL 的字段）。直连节点上的同名字段一律摘掉
-// （含手改的）：默认不信任是既定口径，要采信就得走面板的
-// CDN / 隧道标记。
+// 字段位置：transport 类（http/ws/grpc/httpupgrade/xhttp）在
+// transport 层，naive 在入站顶层。CDN/隧道开关只改链接文件、
+// 不碰入站，所以靠对账收敛：开/关 CDN、隧道后立刻对账一次，
+// 后台每分钟再对账（存量节点内核升级后自动换新字段、降级后
+// 自动退回旧布尔/摘干净，不留旧内核会 FATAL 的字段）。直连
+// 节点上的同名字段一律摘掉（含手改的）：默认不信任是既定口径，
+// 要采信就得走面板的 CDN / 隧道标记。同理手改的入站顶层
+// proxy_protocol 也摘掉——直连客户端能自带 PROXY 头伪造来源
+// IP；唯一例外是 SNI 分流偷自己节点，它与 nginx stream 形态
+// 绑定，由 syncSelfStealProxyForm 协调切换，这里不碰（内核
+// 降级到不支持时例外失效：字段留着旧内核直接 FATAL，必须摘，
+// stream 形态由同一轮对账的 syncSelfStealProxyForm 恢复剥头）。
 
 import (
 	"log"
 	"strings"
 )
 
-// xffTransportTypes 是支持 transport.trusted_x_forwarded_for 的传输。
+// xffTransportTypes 是支持 transport 层真实 IP 还原字段的传输。
 var xffTransportTypes = map[string]bool{
 	"http": true, "ws": true, "grpc": true, "httpupgrade": true, "xhttp": true,
 }
 
 // nodeBehindProxy 节点流量是否经 CDN / 隧道进来（TCP 对端不是
-// 真实客户端，真实 IP 只在 XFF 里）。
+// 真实客户端，真实 IP 只在 CF-Connecting-IP 头里）。非专用入站
+// 经 API 启的 Quick 隧道靠链接备注「临时隧道-」认（专用入站靠
+// Quick 标记），两种都算。
 func nodeBehindProxy(n *node) bool {
 	if len(n.CDNDomains) > 0 || n.Quick {
 		return true
 	}
 	for _, l := range n.Links {
-		if strings.Contains(l, "Tunnel-") {
+		if strings.Contains(l, "Tunnel-") || isQuickLink(l) {
 			return true
 		}
 	}
 	return false
 }
 
-// nodeWantsTrustedXFF 该节点入站要不要下发 trusted_x_forwarded_for=true。
-func nodeWantsTrustedXFF(n *node) bool {
-	return trustedXFFReady() && nodeBehindProxy(n)
+// nodeProxyKinds 把节点经的代理种类列出来（判定文案用）。
+func nodeProxyKinds(n *node) []string {
+	var kinds []string
+	if len(n.CDNDomains) > 0 {
+		kinds = append(kinds, "CDN")
+	}
+	quick, fixed := n.Quick, false
+	for _, l := range n.Links {
+		if strings.Contains(l, "Tunnel-") {
+			fixed = true
+		}
+		if isQuickLink(l) {
+			quick = true
+		}
+	}
+	if fixed {
+		kinds = append(kinds, "固定隧道")
+	}
+	if quick {
+		kinds = append(kinds, "cf 临时隧道")
+	}
+	return kinds
 }
 
-// applyTrustedXFF 按 want 改一份入站文档的采信开关，返回有没有改动。
-// want=false 时摘掉字段（回到缺省不采信）；没有 transport 的
-// 入站（tcp/quic 等）不碰，naive 字段在入站顶层。
-func applyTrustedXFF(doc map[string]any, want bool) bool {
+// nodeTrustedPeers 该节点新字段要下发的 peers；空 = 不是 CDN /
+// 隧道节点，不下发。CDN 给 Cloudflare 官方段，隧道（专用
+// Quick、非专用 Quick、固定隧道，cloudflared 都在本机回源）
+// 给回环，两样都有取并集。
+func nodeTrustedPeers(n *node) []string {
+	var peers []string
+	seen := map[string]bool{}
+	add := func(list []string) {
+		for _, p := range list {
+			if !seen[p] {
+				seen[p] = true
+				peers = append(peers, p)
+			}
+		}
+	}
+	if len(n.CDNDomains) > 0 {
+		add(cloudflareTrustedPeers())
+	}
+	kinds := nodeProxyKinds(n)
+	for _, k := range kinds {
+		if k == "固定隧道" || k == "cf 临时隧道" {
+			add([]string{"127.0.0.1/32", "::1/128"})
+			break
+		}
+	}
+	return peers
+}
+
+// trustedSourcePlan 是一份入站文档要落成的还原字段形态：
+// peers 非空 = 新字段；legacy = 旧布尔；都空 = 什么都不下发。
+type trustedSourcePlan struct {
+	peers  []string
+	legacy bool
+}
+
+// nodeTrustedSourcePlan 按内核能力定形态：新内核新字段、旧内核
+// 旧布尔、再旧什么都不下发；直连节点什么都不下发。
+func nodeTrustedSourcePlan(n *node) trustedSourcePlan {
+	peers := nodeTrustedPeers(n)
+	if len(peers) == 0 {
+		return trustedSourcePlan{}
+	}
+	if trustedSourceReady() {
+		return trustedSourcePlan{peers: peers}
+	}
+	if trustedXFFReady() {
+		return trustedSourcePlan{legacy: true}
+	}
+	return trustedSourcePlan{}
+}
+
+// strListEqual 比较文档里读回的 peers（[]any）与要下发的 []string。
+func strListEqual(v any, want []string) bool {
+	got := strList(v)
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// applyTrustedSource 按 plan 改一份入站文档的还原字段，返回有
+// 没有改动。transport 类写 transport 层、naive 写入站顶层；
+// 其余入站（tcp/quic 等）顶层/transport 里的同名字段是手改的，
+// 一律摘掉。stripProxy 为真时连入站顶层 proxy_protocol 一起摘
+// （手改伪造来源用；SNI 分流节点由调用方传 false 保护）。
+func applyTrustedSource(doc map[string]any, plan trustedSourcePlan, stripProxy bool) bool {
 	changed := false
-	for _, ib := range inboundsOf(doc) {
-		if str(ib["type"]) == "naive" {
-			if want {
-				if ib["trusted_x_forwarded_for"] != true {
-					ib["trusted_x_forwarded_for"] = true
-					changed = true
+	set := func(m map[string]any) {
+		if len(plan.peers) > 0 {
+			if m["trusted_source_header"] != "CF-Connecting-IP" {
+				m["trusted_source_header"] = "CF-Connecting-IP"
+				changed = true
+			}
+			if !strListEqual(m["trusted_source_peers"], plan.peers) {
+				peers := make([]any, len(plan.peers))
+				for i, p := range plan.peers {
+					peers[i] = p
 				}
-			} else if _, ok := ib["trusted_x_forwarded_for"]; ok {
-				delete(ib, "trusted_x_forwarded_for")
+				m["trusted_source_peers"] = peers
 				changed = true
 			}
-			continue
-		}
-		tr := obj(ib["transport"])
-		if tr == nil || !xffTransportTypes[str(tr["type"])] {
-			continue
-		}
-		if want {
-			if tr["trusted_x_forwarded_for"] != true {
-				tr["trusted_x_forwarded_for"] = true
+			if _, ok := m["trusted_x_forwarded_for"]; ok {
+				delete(m, "trusted_x_forwarded_for")
 				changed = true
 			}
-		} else if _, ok := tr["trusted_x_forwarded_for"]; ok {
-			delete(tr, "trusted_x_forwarded_for")
+			return
+		}
+		for _, k := range []string{"trusted_source_header", "trusted_source_peers"} {
+			if _, ok := m[k]; ok {
+				delete(m, k)
+				changed = true
+			}
+		}
+		if plan.legacy {
+			if m["trusted_x_forwarded_for"] != true {
+				m["trusted_x_forwarded_for"] = true
+				changed = true
+			}
+		} else if _, ok := m["trusted_x_forwarded_for"]; ok {
+			delete(m, "trusted_x_forwarded_for")
 			changed = true
+		}
+	}
+	strip := func(m map[string]any) {
+		for _, k := range []string{
+			"trusted_source_header", "trusted_source_peers", "trusted_x_forwarded_for",
+		} {
+			if _, ok := m[k]; ok {
+				delete(m, k)
+				changed = true
+			}
+		}
+	}
+	for _, ib := range inboundsOf(doc) {
+		if stripProxy {
+			if _, ok := ib["proxy_protocol"]; ok {
+				delete(ib, "proxy_protocol")
+				changed = true
+			}
+		}
+		if str(ib["type"]) == "naive" {
+			set(ib)
+			continue
+		}
+		// naive 以外入站顶层不该有还原字段（手改的摘掉）。
+		strip(ib)
+		tr := obj(ib["transport"])
+		if tr == nil {
+			continue
+		}
+		if xffTransportTypes[str(tr["type"])] {
+			set(tr)
+		} else {
+			strip(tr)
 		}
 	}
 	return changed
 }
 
-// syncTrustedXFF 对账全部节点的 XFF 采信开关：该开的补上、
-// 不该开的摘掉，改了的走 saveNodeDoc（check 不过回滚），
-// 有改动 reload 一次。单个节点失败只记日志，不挡别的节点。
-func syncTrustedXFF() {
+// selfStealProxyProtectedFile 返回 proxy_protocol 不能被对账随手
+// 摘掉的入站文件（SNI 分流正路由的偷自己节点，且内核支持该
+// 字段）；没有返回空。状态丢了先按盘上 stream 配置认回来再判。
+func selfStealProxyProtectedFile() string {
+	if !proxyProtocolReady() {
+		return ""
+	}
+	st := loadSelfStealState()
+	adoptSelfStealStreamState(&st)
+	if n := selfStealRoutedNode(st); n != nil {
+		return n.File
+	}
+	return ""
+}
+
+// syncTrustedSource 对账全部节点的真实 IP 还原字段：该开的补上、
+// 不该开的摘掉、新旧内核形态互换，改了的走 saveNodeDoc（check
+// 不过回滚），有改动 reload 一次。单个节点失败只记日志，不挡
+// 别的节点。存量已设 IP 限制后开 CDN/隧道的节点也在这里纳入：
+// 限制记录不动，新字段补上后限制按还原的真实 IP 继续生效；
+// 旧内核补不上时界面给警告（nodeIPLimitWarn）。
+func syncTrustedSource() {
+	// 有 CDN 节点且 CF 段缓存过期：后台刷新，不挡对账。
+	if trustedSourceReady() {
+		if nodes, err := listNodes(); err == nil {
+			for _, n := range nodes {
+				if len(n.CDNDomains) > 0 {
+					maybeRefreshCloudflareRanges()
+					break
+				}
+			}
+		}
+	}
 	confMu.Lock()
 	defer confMu.Unlock()
 	nodes, err := listNodes()
 	if err != nil {
 		return
 	}
+	protected := selfStealProxyProtectedFile()
 	changed := false
-	for _, n := range nodes {
-		doc, err := readNodeDoc(n.File)
-		if err != nil {
-			continue
+	// 两轮：降级时先处理的节点整目录 check 可能被后面节点还没
+	// 摘掉的新字段拖挂，失败的等一轮再试，别拖到下一分钟。
+	pending := nodes
+	for pass := 0; pass < 2 && len(pending) > 0; pass++ {
+		var failed []*node
+		for _, n := range pending {
+			doc, err := readNodeDoc(n.File)
+			if err != nil {
+				continue
+			}
+			if !applyTrustedSource(doc, nodeTrustedSourcePlan(n), n.File != protected) {
+				continue
+			}
+			if err := saveNodeDoc(n.File, doc); err != nil {
+				if pass == 1 {
+					log.Printf("同步 %s 的真实 IP 还原字段失败: %v", n.File, err)
+				} else {
+					failed = append(failed, n)
+				}
+				continue
+			}
+			changed = true
 		}
-		if !applyTrustedXFF(doc, nodeWantsTrustedXFF(n)) {
-			continue
-		}
-		if err := saveNodeDoc(n.File, doc); err != nil {
-			log.Printf("同步 %s 的 XFF 采信开关失败: %v", n.File, err)
-			continue
-		}
-		changed = true
+		pending = failed
 	}
 	if changed {
 		_ = applySingboxReload()
@@ -120,12 +300,32 @@ func nodeHTTPTransport(n *node) bool {
 	return xffTransportTypes[n.Transport] || n.Protocol == "naive" || n.Protocol == "http"
 }
 
-// nodeIPLimitWarn 旧内核期间的 IP 限制警告（空 = 无警告）。
-// 旧内核采信客户端自带的 X-Forwarded-For，HTTP 类传输的来源 IP
-// 可被伪造、限制可被绕过——是警告不是禁用：这类节点已有在用
-// 的限制，禁用会砸现有配置；换新内核（缺省不采信 XFF）后警告
-// 自动消失。已被 nodeIPLimitBlockReason 禁用的节点不重复警告。
+// nodeTrustedSourceCapable 节点传输能不能带真实 IP 还原字段
+// （transport 类或 naive；http 入站顶层不在字段契约里）。
+func nodeTrustedSourceCapable(n *node) bool {
+	return xffTransportTypes[n.Transport] || n.Protocol == "naive"
+}
+
+// nodeIPLimitWarn IP 限制的警告（空 = 无警告），两种：
+//  1. 存量已设上限、后来开了 CDN/隧道或 SNI 分流，但当前内核
+//     不支持还原真实 IP：限制记录还在、实际不生效，更新内核
+//     后对账自动恢复。此时设置入口是禁用态（block 非空），
+//     警告照样给，免得用户以为限制还在管。
+//  2. 旧内核（连 trusted_x_forwarded_for 都没有）采信客户端
+//     自带 XFF，HTTP 类传输来源 IP 可伪造、限制可绕过；是
+//     警告不是禁用（这类节点已有在用的限制），换新内核后
+//     警告自动消失。已被禁用的节点不重复这条。
 func nodeIPLimitWarn(n *node) string {
+	if n.IPLimit > 0 {
+		if nodeBehindProxy(n) && !trustedSourceReady() {
+			return "警告：该节点已设 IP 上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 " +
+				strings.Join(nodeProxyKinds(n), " / ") +
+				" 进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复"
+		}
+		if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
+			return "警告：该节点已设 IP 上限，但当前内核不支持 PROXY protocol 还原真实 IP，SNI 分流进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复"
+		}
+	}
 	if trustedXFFReady() || !nodeHTTPTransport(n) {
 		return ""
 	}

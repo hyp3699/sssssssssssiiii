@@ -38,8 +38,8 @@ var singboxPinnedHashes = map[string]string{
 	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
 	"v1.14.10-xhttp-limiter/linux-amd64": "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
 	"v1.14.10-xhttp-limiter/linux-arm64": "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
-	"v1.14.11-xhttp-limiter/linux-amd64": "313376f96200e983bbe1c57ee76b7f4f78d6c2723e5c0e83bd9ebf43bf4aa563",
-	"v1.14.11-xhttp-limiter/linux-arm64": "f92cec447a468b0aac5b12f2568911e7d7d077ca912b54e6a7fefe96c6620803",
+	"v1.14.11-xhttp-limiter/linux-amd64": "88c332d64afcc08ce48e2d1f363b79d9456d06eedb686c8e71f4215b6439912f",
+	"v1.14.11-xhttp-limiter/linux-arm64": "832b27d165420d0458f68c14f4341c8e1eb53c1e5d65456e47e95750c3156e07",
 }
 
 // verifySingboxTarball 校验下载的 tarball（S5），来源顺序：

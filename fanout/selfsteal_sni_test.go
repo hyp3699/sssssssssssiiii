@@ -708,3 +708,187 @@ func TestDefaultNginxSNIBusy443AndStateLoss(t *testing.T) {
 		}
 	})
 }
+
+// stream 两种形态渲染与端口读回：直连形态（新内核）域名直指
+// RealityPort、无 Reality 剥头 pair、伪装站 pair 保留；剥头
+// 形态照旧。parseSelfStealStreamPorts 两种都认得回。
+func TestSelfStealStreamProxyForms(t *testing.T) {
+	st := selfStealState{Enabled: true, Domain: "drive.example.com", NginxPort: 8443,
+		RealityPort: 18443, HTTPSPort: 18444, StripNginxPort: 18448, StripRealityPort: 18449}
+	direct := buildNginxStreamConf(st, true, true, true, true, nil)
+	for _, want := range []string{
+		`~*^drive\.example\.com\.?$ 127.0.0.1:18443;`,
+		`"" 127.0.0.1:18448;`,
+		"listen 127.0.0.1:18448 proxy_protocol;",
+		"proxy_pass 127.0.0.1:8443;",
+		"default 127.0.0.1:18444;",
+	} {
+		if !strings.Contains(direct, want) {
+			t.Fatalf("直连形态缺 %q:\n%s", want, direct)
+		}
+	}
+	if strings.Contains(direct, "18449") {
+		t.Fatalf("直连形态不应出现 Reality 剥头端口:\n%s", direct)
+	}
+	strip := buildNginxStreamConf(st, true, true, false, true, nil)
+	if !strings.Contains(strip, `~*^drive\.example\.com\.?$ 127.0.0.1:18449;`) ||
+		!strings.Contains(strip, "listen 127.0.0.1:18449 proxy_protocol;") ||
+		!strings.Contains(strip, "proxy_pass 127.0.0.1:18443;") {
+		t.Fatalf("剥头形态不对:\n%s", strip)
+	}
+	lp, _ := setupPanel(t)
+	for name, conf := range map[string]string{"direct": direct, "strip": strip} {
+		if err := os.WriteFile(lp.NginxStreamConf, []byte(conf), 0644); err != nil {
+			t.Fatal(err)
+		}
+		got := selfStealState{}
+		parseSelfStealStreamPorts(&got)
+		if got.NginxPort != 8443 || got.HTTPSPort != 18444 || got.RealityPort != 18443 ||
+			got.StripNginxPort != 18448 {
+			t.Fatalf("%s 形态端口读回不对: %+v", name, got)
+		}
+		wantStrip := 0
+		if name == "strip" {
+			wantStrip = 18449
+		}
+		if got.StripRealityPort != wantStrip {
+			t.Fatalf("%s 形态 StripRealityPort 应 %d: %+v", name, wantStrip, got)
+		}
+		// 形态检测与渲染一致。
+		d, ok := selfStealStreamRealityForm(selfStealState{RealityPort: 18443})
+		if !ok || d != (name == "direct") {
+			t.Fatalf("%s 形态检测不对: direct=%v ok=%v", name, d, ok)
+		}
+	}
+}
+
+// 形态对账集成：旧内核建 SNI 节点是剥头形态且 IP 限制禁用；
+// 换新内核对账切直连（stream 直指 + 入站 proxy_protocol:true）
+// 后解禁；降级切回剥头；nginx 事务失败双回滚停在旧形态；
+// 形态已对时对账不动 nginx。
+func TestSyncSelfStealProxyForm(t *testing.T) {
+	lp, fake := setupSelfStealSNIPanel(t)
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	n, err := createNode(nodeCreateSpec{
+		Kind: "vless-reality", SelfSteal: true,
+		Domain: "drive.example.com", SelfStealService: selfStealSpeedtest,
+	})
+	if err != nil {
+		t.Fatalf("建偷自己节点失败: %v", err)
+	}
+	st := loadSelfStealState()
+	stream := readFileString(t, lp.NginxStreamConf)
+	if !strings.Contains(stream, "listen 127.0.0.1:"+itoa(st.StripRealityPort)+" proxy_protocol;") {
+		t.Fatalf("旧内核应是剥头形态:\n%s", stream)
+	}
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("旧内核入站不应下发 proxy_protocol")
+	}
+	if got := nodeIPLimitBlockReason(n); got == "" {
+		t.Fatal("旧内核 SNI 节点 IP 限制应禁用")
+	}
+
+	// 升级新内核：对账切直连。
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	syncTrustedSource()
+	syncSelfStealProxyForm()
+	st = loadSelfStealState()
+	stream = readFileString(t, lp.NginxStreamConf)
+	if !strings.Contains(stream, "127.0.0.1:"+itoa(st.RealityPort)+";") ||
+		strings.Contains(stream, "proxy_pass 127.0.0.1:"+itoa(st.RealityPort)+";") {
+		t.Fatalf("新内核应切直连形态（域名直指 Reality、无剥头 pair）:\n%s", stream)
+	}
+	if !strings.Contains(stream, "proxy_pass 127.0.0.1:"+itoa(st.NginxPort)+";") {
+		t.Fatalf("伪装站剥头 pair 应保留:\n%s", stream)
+	}
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("新内核入站应下发 proxy_protocol:true")
+	}
+	loaded, _, err := loadNode(n.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.IPLimitBlock != "" {
+		t.Fatalf("新内核 SNI 节点 IP 限制应解禁，实际 %q", loaded.IPLimitBlock)
+	}
+	// 形态已对：再对账不动 nginx（不跑 nginx -t）。
+	calls := len(fake.calls)
+	syncSelfStealProxyForm()
+	if len(fake.calls) != calls {
+		t.Fatalf("形态已对时对账不应动 nginx，calls %d -> %d", calls, len(fake.calls))
+	}
+	// 对账的 trusted 同步不能把受保护的 proxy_protocol 摘掉。
+	syncTrustedSource()
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("syncTrustedSource 不应摘 SNI 节点的 proxy_protocol")
+	}
+
+	// 降级中间版：切回剥头，字段摘掉。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	syncTrustedSource()
+	syncSelfStealProxyForm()
+	st = loadSelfStealState()
+	stream = readFileString(t, lp.NginxStreamConf)
+	if !strings.Contains(stream, "listen 127.0.0.1:"+itoa(st.StripRealityPort)+" proxy_protocol;") ||
+		!strings.Contains(stream, "proxy_pass 127.0.0.1:"+itoa(st.RealityPort)+";") {
+		t.Fatalf("降级应切回剥头形态:\n%s", stream)
+	}
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("降级后入站 proxy_protocol 应摘掉")
+	}
+
+	// 再升级但 nginx -t 失败：stream 与入站字段都停在旧形态。
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	fake.fail = append(fake.fail, "nginx -t")
+	syncSelfStealProxyForm()
+	streamAfter := readFileString(t, lp.NginxStreamConf)
+	if streamAfter != stream {
+		t.Fatalf("nginx 事务失败 stream 应回滚原样:\n%s", streamAfter)
+	}
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("nginx 事务失败入站字段应改回（无 proxy_protocol）")
+	}
+	// 故障解除后下一轮对账切成功。
+	fake.fail = nil
+	syncSelfStealProxyForm()
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("故障解除后应对账切直连")
+	}
+	stream = readFileString(t, lp.NginxStreamConf)
+	if strings.Contains(stream, "proxy_pass 127.0.0.1:"+itoa(st.RealityPort)+";") {
+		t.Fatalf("故障解除后 stream 应直连:\n%s", stream)
+	}
+}
+
+// 新内核直接建 SNI 节点：建出来就是直连形态 + 入站字段，不等对账。
+func TestCreateSelfStealNodeSNIProxyProtocol(t *testing.T) {
+	lp, _ := setupSelfStealSNIPanel(t)
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	n, err := createNode(nodeCreateSpec{
+		Kind: "vless-reality", SelfSteal: true,
+		Domain: "drive.example.com", SelfStealService: selfStealSpeedtest,
+	})
+	if err != nil {
+		t.Fatalf("建偷自己节点失败: %v", err)
+	}
+	st := loadSelfStealState()
+	stream := readFileString(t, lp.NginxStreamConf)
+	if strings.Contains(stream, "proxy_pass 127.0.0.1:"+itoa(st.RealityPort)+";") ||
+		!strings.Contains(stream, "127.0.0.1:"+itoa(st.RealityPort)+";") {
+		t.Fatalf("新内核建节点应直连形态:\n%s", stream)
+	}
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("新内核建节点入站应带 proxy_protocol:true")
+	}
+	if n.IPLimitBlock != "" {
+		// createNode 返回的节点没走 fillNodeRuntime 的限制判定，
+		// 以 loadNode 为准。
+		loaded, _, err := loadNode(n.File)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.IPLimitBlock != "" {
+			t.Fatalf("新内核 SNI 节点应解禁: %q", loaded.IPLimitBlock)
+		}
+	}
+}

@@ -27,8 +27,9 @@ package main
 // 新内核下也保留作兜底。需要带 bandwidth-limiter 的内核
 // （与限速同一要求），
 // clash_api 由面板自动在 config.json 里开（127.0.0.1:9095 + 随机
-// secret）；已有 clash_api 配置时沿用现有的。经 CDN / SNI 分流
-// 且来源 IP 被剥成 127.0.0.1 的节点认不出真实 IP，限制对它不生效。
+// secret）；已有 clash_api 配置时沿用现有的。经 CDN / 隧道 /
+// SNI 分流的节点靠真实 IP 还原（trusted_source_header / PROXY
+// protocol，新内核才有）认连接，旧内核下认不出、限制不生效。
 //
 // 节点 IP 限制（整个节点总 IP 上限，2026-12-24 huang 拍板由
 // 「每用户在该节点上限」改过来，存量数值不变、直接按新语义生效）：
@@ -42,9 +43,11 @@ package main
 // 的全部用户仍进 limiter 占位名单（内核 users 策略按 auth_user
 // 找策略，名单外会被断开），无 auth_user 流量靠空名占位。
 // 与用户级限制叠加：两边都判定，任一超限就踢（实际取更严的）。
-// WireGuard（来源地址是隧道内 /32、认不出真实客户端 IP）、
-// cf 隧道 / CDN / 固定隧道（来源 IP 是 Cloudflare 边缘）、SNI 分流
-// 偷自己（来源 IP 被剥）不生效，设置入口禁用并报错，不存假限制。
+// WireGuard（来源地址是隧道内 /32、认不出真实客户端 IP）不
+// 生效，设置入口禁用并报错，不存假限制。cf 隧道 / CDN / 固定
+// 隧道靠 trusted_source_header+peers 还原真实 IP、SNI 分流偷
+// 自己靠 PROXY protocol 还原：新内核（探到对应标记）解禁可设，
+// 旧内核禁用并说明需更新内核（见 nodeIPLimitBlockReason）。
 
 import (
 	"crypto/rand"
@@ -217,27 +220,38 @@ func nodeIPLimitOf(file string) int {
 // metadata.type 能认出节点 tag，所以解禁。只有来源 IP 认不出真实
 // 客户端的节点设了也不生效，入口禁用并说明，不存假限制。
 func nodeIPLimitBlockReason(n *node) string {
-	switch {
-	case n.Kind == wgKind:
+	if n.Kind == wgKind {
 		// WG 是 endpoint，流量进 route 后来源地址是隧道内地址
 		// （每 peer 一个 /32，见 wireguard.go buildWGDoc），不是
 		// 客户端真实 IP：数不同来源地址数的是活跃 peer 数，
 		// 同一 peer 换真实 IP 仍算一个、多个 peer 各算一个，
 		// 与「节点总 IP 上限」不是一回事，不能拿来冒充。
 		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点总 IP 上限不支持"
-	case n.Quick:
-		return "cf 隧道进来的来源 IP 是 Cloudflare 边缘地址，认不出真实 IP，IP 限制不支持"
-	case len(n.CDNDomains) > 0:
-		return "该节点已开 CDN，来源 IP 是 Cloudflare 边缘地址，认不出真实 IP，IP 限制不支持；关掉 CDN 后可设"
-	case n.SelfStealMode == selfStealModeSNI:
-		return "SNI 分流的偷自己节点来源 IP 被剥成 127.0.0.1，认不出真实 IP，IP 限制不支持"
 	}
-	for _, l := range n.Links {
-		if strings.Contains(l, "Tunnel-") {
-			return "该节点已开固定隧道，来源 IP 是 Cloudflare 边缘地址，认不出真实 IP，IP 限制不支持"
+	var reasons []string
+	if nodeBehindProxy(n) {
+		// CDN / 固定隧道 / cf 临时隧道（含非专用入站经 API 启的
+		// Quick，链接备注「临时隧道-」）：新内核下发
+		// trusted_source_header+peers 还原真实 IP 后解禁；旧
+		// 内核只有无对端校验的旧布尔，直连流量能伪造头绕过，
+		// 保持禁用。传输带不了还原字段的（手改链接挂到 tcp
+		// 类入站上）新内核也解不了。
+		kinds := strings.Join(nodeProxyKinds(n), " / ")
+		switch {
+		case !nodeTrustedSourceCapable(n):
+			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，IP 限制不支持")
+		case !trustedSourceReady():
+			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设")
 		}
 	}
-	return ""
+	if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
+		// SNI 分流偷自己：新内核入站收 PROXY 头还原真实 IP 后
+		// 解禁（stream 改直指 Reality 入站，见
+		// syncSelfStealProxyForm）；旧内核只能剥头中转、来源
+		// 恒为 127.0.0.1，保持禁用。
+		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设")
+	}
+	return strings.Join(reasons, "；")
 }
 
 // setNodeIPLimit 设置节点总 IP 上限（0 = 关闭）。与用户级限制
@@ -257,6 +271,12 @@ func setNodeIPLimit(file string, limit int) error {
 		if !speedReady() {
 			return fmt.Errorf("当前 sing-box 内核不支持 IP 限制，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
 		}
+		// CDN/隧道/SNI 节点先把真实 IP 还原形态对账到位再存
+		// 限制，免得限制先生效、来源 IP 还是边缘/回环地址，
+		// 等下一轮分钟对账才认得准。对账失败只记日志，分钟
+		// 对账会重试。
+		syncTrustedSource()
+		syncSelfStealProxyForm()
 	}
 	userLimitMu.Lock()
 	st := loadUserLimits()
@@ -1055,6 +1075,11 @@ func setUserLimit(name, expireAt string, ipLimit int) error {
 	if ipLimit > 0 && !speedReady() {
 		return fmt.Errorf("当前 sing-box 内核不支持 IP 限制，请先换成带 bandwidth-limiter 的 -xhttp-limiter 版本")
 	}
+	if ipLimit > 0 {
+		// 同节点级：CDN/隧道/SNI 节点先对账真实 IP 还原形态。
+		syncTrustedSource()
+		syncSelfStealProxyForm()
+	}
 
 	userLimitMu.Lock()
 	st := loadUserLimits()
@@ -1561,9 +1586,14 @@ func startUserLimitLoop() {
 			if err := reconcileUserLimits(time.Now()); err != nil {
 				log.Printf("用户到期对账失败: %v", err)
 			}
-			// XFF 采信开关对账：存量 CDN 节点在内核升级后补上、
-			// 内核降级后摘掉（旧内核遇该字段 FATAL）。
-			syncTrustedXFF()
+			// 真实 IP 还原对账：存量 CDN/隧道节点内核升级后换
+			// 新字段、降级后退回旧布尔/摘干净（旧内核遇新字段
+			// FATAL）；SNI 偷自己随 PROXY 探针在直连/剥头形态
+			// 间切换，降级恢复剥头防节点全挂。顺序不能反：
+			// 降级时先摘 trusted_source_*，偷自己入站的整目录
+			// check 才不会被别的节点的新字段拖挂。
+			syncTrustedSource()
+			syncSelfStealProxyForm()
 			minute := time.NewTicker(time.Minute)
 			poll := time.NewTicker(ipPollInterval)
 			defer minute.Stop()
@@ -1574,7 +1604,8 @@ func startUserLimitLoop() {
 					if err := reconcileUserLimits(now); err != nil {
 						log.Printf("用户到期对账失败: %v", err)
 					}
-					syncTrustedXFF()
+					syncTrustedSource()
+					syncSelfStealProxyForm()
 				case <-poll.C:
 					pollIPLimits()
 				}

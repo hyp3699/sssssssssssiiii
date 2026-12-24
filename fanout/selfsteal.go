@@ -73,8 +73,11 @@ type selfStealState struct {
 	Mode        string `json:"mode,omitempty"`
 	RealityPort int    `json:"reality_port,omitempty"`
 	HTTPSPort   int    `json:"https_port,omitempty"`
-	// 443 上游一律带 PROXY protocol 头（真实客户端 IP）；Reality 与伪装站
-	// 收不了这个头，各自经这两个本机中转端口剥掉再转。
+	// 443 上游一律带 PROXY protocol 头（真实客户端 IP）；伪装站
+	// 收不了这个头，经 StripNginxPort 本机中转剥掉再转。Reality
+	// 旧内核同理经 StripRealityPort 剥头；新内核入站自己收头
+	// （proxy_protocol:true）stream 直指 RealityPort，这个端口
+	// 只留作降级切回剥头时沿用（被占就换新的）。
 	StripNginxPort   int                    `json:"strip_nginx_port,omitempty"`
 	StripRealityPort int                    `json:"strip_reality_port,omitempty"`
 	StreamInstalled  bool                   `json:"stream_installed,omitempty"`

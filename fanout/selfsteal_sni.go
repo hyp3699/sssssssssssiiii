@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -873,15 +874,20 @@ func detectNginxStreamSupport(mainContent string) nginxStreamSupport {
 // 默认分流（withSelfSteal=false）map 只有 default → 原有 https 站点回环端口，
 // 所有 443 TLS 流量都带 PROXY protocol 进 nginx 回环后端；
 // withSelfSteal=true 时再加入无 SNI 与伪装站域名规则：routeReality=true
-// 时域名转 Reality 入站（经剥头中转），否则转伪装站站点本身。
-func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, wrap bool, loadModules []string) string {
+// 时域名转 Reality 入站，否则转伪装站站点本身。Reality 那条有
+// 两种形态：realityProxy=true（新内核，入站下发
+// proxy_protocol:true 自己收 PROXY 头还原真实 IP）时 map 直指
+// RealityPort、不写剥头中转 pair；false（旧内核）经
+// StripRealityPort 剥头中转，来源 IP 被剥成 127.0.0.1。伪装站
+// 分支两种形态都保留剥头（nginx 伪装站 listen 没声明收头）。
+func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, realityProxy, wrap bool, loadModules []string) string {
 	domainRe := regexp.QuoteMeta(st.Domain)
 	noSNI := st.NginxPort
 	if st.StripNginxPort > 0 {
 		noSNI = st.StripNginxPort
 	}
 	reality := st.RealityPort
-	if st.StripRealityPort > 0 {
+	if !realityProxy && st.StripRealityPort > 0 {
 		reality = st.StripRealityPort
 	}
 	var b strings.Builder
@@ -897,7 +903,11 @@ func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, wrap b
 		b.WriteString("# 当前没有开启伪装站/偷自己节点，所有 TLS 流量默认进原有 https 站点。\n")
 	}
 	b.WriteString("# 443 上游一律带 PROXY protocol 头，原有 https 站点靠它拿真实客户端 IP；\n")
-	b.WriteString("# Reality 与伪装站收不了这个头，各自经本机中转端口剥掉再转。\n")
+	if realityProxy && routeReality {
+		b.WriteString("# Reality 入站自己收这个头还原真实 IP（proxy_protocol:true），伪装站经本机中转端口剥掉再转。\n")
+	} else {
+		b.WriteString("# Reality 与伪装站收不了这个头，各自经本机中转端口剥掉再转。\n")
+	}
 	if wrap {
 		for _, so := range loadModules {
 			fmt.Fprintf(&b, "load_module %s; # %s\n", so, selfStealStreamMarker)
@@ -934,7 +944,7 @@ func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, wrap b
 		// 中转层只剥 PROXY 头：转发给入口的连接不带 PROXY，因此这里必须
 		// listen … proxy_protocol（只接带头的连接），proxy_pass 不带头。
 		var pairs [][2]int
-		if routeReality && st.RealityPort > 0 && st.StripRealityPort > 0 {
+		if routeReality && !realityProxy && st.RealityPort > 0 && st.StripRealityPort > 0 {
 			pairs = append(pairs, [2]int{st.StripRealityPort, st.RealityPort})
 		}
 		if st.NginxPort > 0 && st.StripNginxPort > 0 {
@@ -955,11 +965,39 @@ func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, wrap b
 	return b.String()
 }
 
+// selfStealInboundProxyProtocol 读路由入站的 proxy_protocol 字段
+// 现状（true = 入站自己收 PROXY 头的直连形态）。
+func selfStealInboundProxyProtocol(file string) bool {
+	doc, err := readNodeDoc(file)
+	if err != nil {
+		return false
+	}
+	ib := firstInbound(doc)
+	return ib != nil && ib["proxy_protocol"] == true
+}
+
+// defaultSelfStealRealityProxy 普通渲染路径（开伪装站、默认分流
+// 等）该用哪种 Reality 形态：已有路由入站时以入站字段现状为
+// 准——形态切换只能由 syncSelfStealProxyForm 把 nginx 与入站
+// 一起切，普通路径抢先改一边会把节点弄挂到下一轮对账；还没有
+// 路由入站（建节点前预留）时按内核探针定，建节点时入站字段
+// 按同一探针下发（createNode），两边对得上。
+func defaultSelfStealRealityProxy(st selfStealState, routeReality bool) bool {
+	if !routeReality {
+		return false
+	}
+	if n := selfStealRoutedNode(st); n != nil {
+		return selfStealInboundProxyProtocol(n.File)
+	}
+	return proxyProtocolReady()
+}
+
 // buildSelfStealStreamConf 按状态渲染：开了伪装站就带伪装站规则，
 // 否则只有默认分流。
 func buildSelfStealStreamConf(st selfStealState, wrap bool, loadModules []string) string {
 	with := st.Enabled && st.Domain != "" && st.NginxPort > 0
-	return buildNginxStreamConf(st, with, with && st.RealityPort > 0, wrap, loadModules)
+	route := with && st.RealityPort > 0
+	return buildNginxStreamConf(st, with, route, defaultSelfStealRealityProxy(st, route), wrap, loadModules)
 }
 
 // stripSelfStealStreamMarkers 删掉主配置里我们加的 include / load_module 行。
@@ -1023,6 +1061,9 @@ func selfStealStreamPresent() bool {
 }
 
 // parseSelfStealStreamPorts 从 stream 文件里读回后端端口（状态丢失时恢复用）。
+// 两种形态都认：剥头形态 Reality 经中转 pair、直连形态（新内核
+// proxy_protocol）map 域名规则直指 RealityPort 且只有伪装站
+// 一个 pair。
 func parseSelfStealStreamPorts(st *selfStealState) {
 	blob, err := os.ReadFile(nginxStreamConfFile())
 	if err != nil {
@@ -1077,10 +1118,24 @@ func parseSelfStealStreamPorts(st *selfStealState) {
 			}
 		}
 	}
-	// 老配置（没有中转层）里 Reality 端口是 map 里剩下的那个回环端口。
+	// 直连形态（新内核）没有 Reality 中转 pair，Reality 端口在
+	// map 域名规则里直指；域名转伪装站时解析出来是 NginxPort，
+	// 不算。老配置（没有中转层）同理靠这条认。
+	if st.RealityPort == 0 {
+		if m := regexp.MustCompile(`~[^ \t]*\$\s+127\.0\.0\.1:(\d+);`).FindStringSubmatch(text); m != nil {
+			v, _ := strconv.Atoi(m[1])
+			if target := resolve(v); target != st.NginxPort && target != st.HTTPSPort {
+				st.RealityPort = target
+			}
+		}
+	}
+	// 还没认出来时 Reality 端口是 map 里剩下的那个回环端口
+	// （剥头中转的 listen 端口不算，别把伪装站中转误认成它）。
 	for _, m := range regexp.MustCompile(`127\.0\.0\.1:(\d+);`).FindAllStringSubmatch(text, -1) {
 		p, _ := strconv.Atoi(m[1])
-		if p != st.NginxPort && p != st.HTTPSPort && st.RealityPort == 0 {
+		if p != st.NginxPort && p != st.HTTPSPort &&
+			p != st.StripNginxPort && p != st.StripRealityPort &&
+			st.RealityPort == 0 {
 			st.RealityPort = p
 		}
 	}
@@ -1269,10 +1324,24 @@ func detectMovedHTTPSPort() int {
 // prepareNginxSNI 生成 SNI 分流安装/更新/切换的改动计划（不落盘，备份
 // 文件除外）。withSelfSteal 为真时 map 带伪装站无 SNI 与域名规则并预留
 // Reality/剥头中转端口；routeReality 为真时伪装站域名转 Reality 入站，
-// 否则转伪装站站点本身。st 的 RealityPort/HTTPSPort/剥头端口会被填好；
-// 调用方把计划改动与伪装站配置一起走 applyNginxChanges，成功后再把
-// Backups 存进状态。
+// 否则转伪装站站点本身。Reality 形态（直连收 PROXY 头 / 剥头
+// 中转）普通路径按 defaultSelfStealRealityProxy 定，不抢跑；
+// 形态切换对账走 prepareNginxSNIForm 显式指定。st 的
+// RealityPort/HTTPSPort/剥头端口会被填好；调用方把计划改动与
+// 伪装站配置一起走 applyNginxChanges，成功后再把 Backups 存进状态。
 func prepareNginxSNI(st *selfStealState, withSelfSteal, routeReality bool) (*selfStealSNIPlan, error) {
+	return prepareNginxSNIForm(st, withSelfSteal, routeReality, nil)
+}
+
+// prepareNginxSNIForm 同 prepareNginxSNI，realityProxy 非空时
+// 强制 Reality 形态（syncSelfStealProxyForm 切换用）。
+func prepareNginxSNIForm(st *selfStealState, withSelfSteal, routeReality bool, realityProxy *bool) (*selfStealSNIPlan, error) {
+	proxyForm := false
+	if realityProxy != nil {
+		proxyForm = *realityProxy && routeReality
+	} else {
+		proxyForm = defaultSelfStealRealityProxy(*st, routeReality)
+	}
 	mainPath := canonicalNginxPath(nginxMainConfFile())
 	mainBlob, err := os.ReadFile(mainPath)
 	if err != nil {
@@ -1337,7 +1406,11 @@ func prepareNginxSNI(st *selfStealState, withSelfSteal, routeReality bool) (*sel
 	reserved[hp] = true
 	if withSelfSteal {
 		// 剥 PROXY 头的中转端口：更新时优先沿用（此时 nginx 正听着它们，
-		// 端口“被占”是我们自己）。
+		// 端口“被占”是我们自己）。Reality 那头只在剥头形态挑；
+		// 直连形态保留状态里的旧值，降级切回时能沿用就沿用。
+		// 但直连期间没人听这个端口、可能已被别的程序占走：只有
+		// 现 stream 文件里真有它的 listen 才算“占用是自己的”，
+		// 被别人占了就换空闲端口，别让 nginx reload 绑不上。
 		stripReuse := st.StreamInstalled
 		sn, err := pickSelfStealBackendPort(0, st.StripNginxPort, reserved, stripReuse)
 		if err != nil {
@@ -1345,8 +1418,15 @@ func prepareNginxSNI(st *selfStealState, withSelfSteal, routeReality bool) (*sel
 		}
 		reserved[sn] = true
 		st.StripNginxPort = sn
-		if routeReality && st.RealityPort > 0 {
-			sr, err := pickSelfStealBackendPort(0, st.StripRealityPort, reserved, stripReuse)
+		if routeReality && !proxyForm && st.RealityPort > 0 {
+			reuse := false
+			if st.StripRealityPort > 0 {
+				if blob, err := os.ReadFile(nginxStreamConfFile()); err == nil {
+					reuse = strings.Contains(string(blob),
+						"listen 127.0.0.1:"+strconv.Itoa(st.StripRealityPort)+" proxy_protocol;")
+				}
+			}
+			sr, err := pickSelfStealBackendPort(0, st.StripRealityPort, reserved, reuse)
 			if err != nil {
 				return nil, err
 			}
@@ -1434,7 +1514,7 @@ func prepareNginxSNI(st *selfStealState, withSelfSteal, routeReality bool) (*sel
 		}
 	}
 	streamPath := nginxStreamConfFile()
-	streamConf := buildNginxStreamConf(*st, withSelfSteal, routeReality, wrap, support.LoadModules)
+	streamConf := buildNginxStreamConf(*st, withSelfSteal, routeReality, proxyForm, wrap, support.LoadModules)
 	oldStream, readErr := os.ReadFile(streamPath)
 	if readErr != nil || string(oldStream) != streamConf {
 		plan.Changes = append(plan.Changes, nginxFileChange{
@@ -1584,4 +1664,134 @@ func ensureDefaultNginxSNILocked() error {
 		}
 	}
 	return nil
+}
+
+// selfStealStreamRealityForm 看现 stream 文件里 Reality 那条是
+// 直连形态（map 直指 RealityPort）还是剥头形态（经中转 pair）。
+// ok=false 是认不出来（文件没了、域名规则没了、端口对不上），
+// 调用方走完整 prepare 修复。
+func selfStealStreamRealityForm(st selfStealState) (direct, ok bool) {
+	blob, err := os.ReadFile(nginxStreamConfFile())
+	if err != nil || st.RealityPort <= 0 {
+		return false, false
+	}
+	text := string(blob)
+	// 剥头 pair：listen … proxy_protocol 的 server 里 proxy_pass
+	// 指 RealityPort。
+	listenRe := regexp.MustCompile(`listen\s+127\.0\.0\.1:\d+\s+proxy_protocol;`)
+	for _, chunk := range strings.Split(text, "server {") {
+		if listenRe.MatchString(chunk) &&
+			strings.Contains(chunk, "proxy_pass 127.0.0.1:"+strconv.Itoa(st.RealityPort)+";") {
+			return false, true
+		}
+	}
+	// 直连：map 域名规则直指 RealityPort。
+	if m := regexp.MustCompile(`~[^ \t]*\$\s+127\.0\.0\.1:(\d+);`).FindStringSubmatch(text); m != nil {
+		if v, _ := strconv.Atoi(m[1]); v == st.RealityPort {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// syncSelfStealProxyForm 对账 SNI 分流偷自己的 Reality 形态与
+// 内核能力：新内核（探到 fanout_proxy_protocol_v1）切直连——
+// stream 域名规则直指 Reality 入站、入站下发
+// proxy_protocol:true 自己收 PROXY 头还原真实 IP（IP 限制
+// 解禁）；旧内核切回剥头——stream 经中转 pair、入站摘字段，
+// 防降级后入站收不了头/字段 FATAL 把节点弄挂。启动与每分钟
+// 跑（仿 syncTrustedSource），形态已对就什么都不动。
+//
+// 切换顺序入站先行：先改字段（saveNodeDoc 整目录 check 不过
+// 就不动 nginx）并 reload，再走 nginx 多文件事务切 stream；
+// nginx 事务失败（内部已回滚）就把入站字段改回去。两步之间
+// 有个短暂窗口新连接会被拒（严格模式没头/有头对不上），
+// 秒级，换来任一步失败都停在旧形态而不是半新半旧。
+func syncSelfStealProxyForm() {
+	if !nginxInstalled() {
+		return
+	}
+	// 锁序 confMu → selfStealMu，与 deleteNode 一致防死锁。
+	confMu.Lock()
+	defer confMu.Unlock()
+	selfStealMu.Lock()
+	defer selfStealMu.Unlock()
+	st := loadSelfStealState()
+	adoptSelfStealStreamState(&st)
+	if !st.StreamInstalled || !st.Enabled || st.Domain == "" || st.NginxPort <= 0 {
+		return
+	}
+	routed := selfStealRoutedNode(st)
+	if routed == nil {
+		return
+	}
+	desired := proxyProtocolReady()
+	inbound := selfStealInboundProxyProtocol(routed.File)
+	if direct, ok := selfStealStreamRealityForm(st); ok &&
+		inbound == desired && direct == desired {
+		return
+	}
+	plan, err := prepareNginxSNIForm(&st, true, true, &desired)
+	if err != nil {
+		log.Printf("SNI 分流形态对账：生成 nginx 计划失败（保持现状，下一轮重试）: %v", err)
+		return
+	}
+	setField := func(want bool) error {
+		doc, err := readNodeDoc(routed.File)
+		if err != nil {
+			return err
+		}
+		ib := firstInbound(doc)
+		if ib == nil {
+			return fmt.Errorf("%s 里没有入站", routed.File)
+		}
+		if want {
+			if ib["proxy_protocol"] == true {
+				return nil
+			}
+			ib["proxy_protocol"] = true
+		} else {
+			if _, ok := ib["proxy_protocol"]; !ok {
+				return nil
+			}
+			delete(ib, "proxy_protocol")
+		}
+		if err := saveNodeDoc(routed.File, doc); err != nil {
+			return err
+		}
+		return applySingboxReload()
+	}
+	if err := setField(desired); err != nil {
+		log.Printf("SNI 分流形态对账：改 %s 的 proxy_protocol 失败（nginx 未动，下一轮重试）: %v", routed.File, err)
+		return
+	}
+	var tx *nginxTransaction
+	if len(plan.Changes) > 0 {
+		tx, err = applyNginxChanges(plan.Changes)
+		if err != nil {
+			log.Printf("SNI 分流形态对账：切 nginx stream 失败（已回滚，入站字段改回）: %v", err)
+			if rerr := setField(inbound); rerr != nil {
+				log.Printf("SNI 分流形态对账：入站字段改回也失败，下一轮对账继续修: %v", rerr)
+			}
+			return
+		}
+	}
+	st.StreamInstalled = true
+	st.Mode = selfStealModeSNI
+	st.SNIBackups = plan.Backups
+	if err := saveSelfStealState(st); err != nil {
+		log.Printf("SNI 分流形态对账：存状态失败（回滚 nginx 与入站字段）: %v", err)
+		if tx != nil {
+			_ = tx.rollback()
+		}
+		if rerr := setField(inbound); rerr != nil {
+			log.Printf("SNI 分流形态对账：入站字段改回也失败，下一轮对账继续修: %v", rerr)
+		}
+		return
+	}
+	if desired {
+		log.Printf("SNI 分流偷自己已切直连形态：Reality 入站收 PROXY 头还原真实 IP，IP 限制可设")
+	} else {
+		log.Printf("SNI 分流偷自己已切回剥头形态：当前内核不支持 PROXY protocol 还原，IP 限制暂禁用")
+	}
 }

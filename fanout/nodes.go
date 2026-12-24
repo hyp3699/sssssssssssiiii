@@ -2109,6 +2109,19 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+	// 真实 IP 还原字段建节点时就下发对，别等分钟对账：专用
+	// Quick 隧道 cloudflared 本机回源，peers=回环（旧内核退
+	// 旧布尔）；SNI 分流偷自己新内核入站收 PROXY 头（stream
+	// 已按同一探针渲染直连形态，见 defaultSelfStealRealityProxy）。
+	if spec.Quick {
+		applyTrustedSource(doc, nodeTrustedSourcePlan(&node{Quick: true}), true)
+	}
+	if spec.SelfSteal && spec.PublicPort == 443 && spec.Listen == "127.0.0.1" &&
+		proxyProtocolReady() {
+		if ib := firstInbound(doc); ib != nil {
+			ib["proxy_protocol"] = true
+		}
+	}
 	file := fmt.Sprintf("%s-%d.json", info.Kind, number)
 	lp := panelPaths()
 	if pathExists(filepath.Join(lp.ConfDir, file)) {

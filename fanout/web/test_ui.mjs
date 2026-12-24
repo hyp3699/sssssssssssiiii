@@ -192,6 +192,27 @@ assert(ipWarnSheet.includes('约 3 秒内断开'), '旧内核说明是轮询踢�
 const ipConnSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], { ip_limit: 2, conn_ip_limit: true }), '{}');
 assert(ipConnSheet.includes('建立时直接拒绝') && ipConnSheet.includes('90 秒宽限'), '新内核说明是连接时拒绝口径');
 assert(!ipConnSheet.includes('X-Forwarded-For'), '新内核无 XFF 警告');
+// CDN/隧道/SNI 解禁说明：还原真实 IP 后同样受限制，CDN 直连
+// 流量按直连真实 IP 计；旧内核禁用原因由后端文案说明。
+assert(ipSheet.includes('还原真实 IP') && ipSheet.includes('同样受此限制') &&
+  ipSheet.includes('CDN 节点直连') && ipSheet.includes('按直连的真实 IP 计'),
+  'IP 限制说明 CDN/隧道/SNI 还原后受限制、直连按真实 IP 计');
+assert(!ipSheet.includes('不受此限制'), '旧文案「经 CDN 不受此限制」应删掉');
+const ipOldCDNSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], {
+  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设',
+}), '{}');
+assert(ipOldCDNSheet.includes('trusted_source_header') && ipOldCDNSheet.includes('更新到新版') &&
+  ipOldCDNSheet.includes('id="nIPLimitSave" disabled'), '旧内核 CDN 节点禁用并说明需更新内核');
+// 存量已设上限 + 旧内核禁用：回显存量值、警告不生效、可填 0 关闭。
+const ipStaleSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[0], {
+  ip_limit: 3,
+  ip_limit_block: '该节点已开 CDN，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，IP 限制暂不支持；更新到新版 -xhttp-limiter 内核后可设',
+  ip_limit_warn: '警告：该节点已设 IP 上限，但当前内核不支持真实 IP 还原（trusted_source_header），经 CDN 进来的流量认不出真实 IP、限制暂时不生效；更新到新版 -xhttp-limiter 内核后对账自动恢复',
+}), '{}');
+assert(ipStaleSheet.includes('存量上限 3 当前不生效') && ipStaleSheet.includes('可填 0 关闭') &&
+  ipStaleSheet.includes('value="3"') && !ipStaleSheet.includes('id="nIPLimitSave" disabled'),
+  '存量限制旧内核下回显并可关闭');
+assert(ipStaleSheet.includes('限制暂时不生效'), '存量限制旧内核显示不生效警告');
 
 // ---- 后端详情面板 ----
 const sheet = ctx.nodeSheetHTML(ctx.nodesState.nodes[0], '{}');

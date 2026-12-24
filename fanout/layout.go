@@ -52,6 +52,7 @@ type panelLayout struct {
 	CFCredsFile       string // 多凭证列表（命名凭证 + 各域名默认凭证，0600）
 	CDNCountsFile     string // CDN IP 段数计数（/etc/sing-box/cdn-ip-counts，与脚本共用）
 	CDNLastUpdateFile string // CDN IP 上次全同步时间（/etc/sing-box/cdn-ip-last-update，与脚本共用）
+	CFIPRangesFile    string // Cloudflare 官方 IP 段缓存（/etc/sing-box/cf-ip-ranges.json，CDN 节点 trusted_source_peers 用）
 	WarpFile          string // WARP 节点身份列表（/etc/sing-box/warp-nodes.json，0600，含私钥）
 	WGPeersFile       string // WireGuard 入站 peer 身份（/etc/sing-box/wg-peers.json，0600，含私钥）
 	SelfStealFile     string // 偷自己伪装站状态（/etc/sing-box/selfsteal.json，0600，含网盘密码）
@@ -103,6 +104,7 @@ func panelPaths() panelLayout {
 		CFCredsFile:          filepath.Join(base, "cf-creds.json"),
 		CDNCountsFile:        filepath.Join(base, "cdn-ip-counts"),
 		CDNLastUpdateFile:    filepath.Join(base, "cdn-ip-last-update"),
+		CFIPRangesFile:       filepath.Join(base, "cf-ip-ranges.json"),
 		WarpFile:             filepath.Join(base, "warp-nodes.json"),
 		WGPeersFile:          filepath.Join(base, "wg-peers.json"),
 		SelfStealFile:        filepath.Join(base, "selfsteal.json"),

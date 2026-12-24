@@ -1045,9 +1045,16 @@ function nodeSheetHTML(n, config){
     + '<div class="sec"><h3>IP 限制</h3><div class="fgrp">'
     + (n.ip_limit_block
       ? '<div class="hintline">' + esc(n.ip_limit_block) + '</div>'
-        + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled style="flex:1;min-width:110px">'
-        + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>'
-      : '<div class="hintline">整个节点同时在线 IP 总上限（0 不限）：该节点全部用户合计不同来源 IP 不超过这个数。注意存量数值含义已变——以前这里是每个用户的上限，现在数值不变、改按全节点合计生效，原来填的数可能需要调大。' + (n.conn_ip_limit ? '超限的新连接在建立时直接拒绝，已有连接不踢（名额释放有 90 秒宽限）；' : '检测到超限后约 3 秒内断开超限 IP 的连接；') + '与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN / 隧道进来的流量认不出真实 IP，不受此限制。</div>'
+        + (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
+        // 存量已设上限但当前不能新设（旧内核开了 CDN/隧道/SNI）：
+        // 回显存量值并允许填 0 关闭，更新内核后自动恢复生效。
+        + (n.ip_limit
+          ? '<div class="hintline">存量上限 ' + esc(n.ip_limit) + ' 当前不生效；可填 0 关闭，更新内核后会自动恢复生效。</div>'
+            + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit) + '" placeholder="不限" style="flex:1;min-width:110px">'
+            + '<button class="primary" id="nIPLimitSave">保存</button></div>'
+          : '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled style="flex:1;min-width:110px">'
+            + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>')
+      : '<div class="hintline">整个节点同时在线 IP 总上限（0 不限）：该节点全部用户合计不同来源 IP 不超过这个数。注意存量数值含义已变——以前这里是每个用户的上限，现在数值不变、改按全节点合计生效，原来填的数可能需要调大。' + (n.conn_ip_limit ? '超限的新连接在建立时直接拒绝，已有连接不踢（名额释放有 90 秒宽限）；' : '检测到超限后约 3 秒内断开超限 IP 的连接；') + '与用户管理里的用户 IP 上限叠加，两边都生效、取更严的。经 CDN、隧道（固定与临时两种）或 SNI 分流偷自己进来的流量会先还原真实 IP，同样受此限制；CDN 节点直连进来的流量按直连的真实 IP 计（自带的 CF 头不采信，伪造没用）。旧内核不支持真实 IP 还原，这类节点入口会禁用并说明需更新内核。</div>'
         + (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
         + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限" style="flex:1;min-width:110px">'
         + '<button class="primary" id="nIPLimitSave">保存</button></div>')

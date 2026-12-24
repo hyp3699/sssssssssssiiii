@@ -71,7 +71,7 @@ func TestV1745StreamProxyBridge(t *testing.T) {
 		t.Fatalf("无中转端口时不应写中转 server：\n%s", plain)
 	}
 	// 默认分流（没有伪装站）map 只有 default，不带任何伪装站规则。
-	def := buildNginxStreamConf(selfStealState{HTTPSPort: 18444}, false, false, true, nil)
+	def := buildNginxStreamConf(selfStealState{HTTPSPort: 18444}, false, false, false, true, nil)
 	if !strings.Contains(def, "default 127.0.0.1:18444;") || strings.Contains(def, `""`) ||
 		strings.Contains(def, "~*^") || strings.Contains(def, "listen 127.0.0.1:") {
 		t.Fatalf("默认分流映射不对：\n%s", def)

@@ -335,6 +335,22 @@ func connIPLimitReady() bool { return kernelHas("inbound_ip_limits") }
 // 自带的 XFF，HTTP 类传输的来源 IP 可被伪造。
 func trustedXFFReady() bool { return kernelHas("trusted_x_forwarded_for") }
 
+// trustedSourceReady 看内核支不支持 trusted_source_header /
+// trusted_source_peers：只有 TCP 对端落在 peers 网段内才采信
+// CF-Connecting-IP 头还原真实 IP。支持时 CDN / 隧道节点改下发
+// 这两个字段（摘掉旧 trusted_x_forwarded_for 布尔）并解禁 IP
+// 限制；不支持（旧内核）保持旧布尔还原日志 IP，IP 限制仍禁用
+// ——旧布尔无对端校验，直连流量也能伪造头绕过限制。
+func trustedSourceReady() bool { return kernelHas("trusted_source_header") }
+
+// proxyProtocolReady 看内核支不支持入站顶层 proxy_protocol:true
+// （listen 层接收 PROXY v1/v2 头、严格模式）。标记字符串是内核
+// 补丁专门埋的 fanout_proxy_protocol_v1，别拿字段名本身探——
+// proxy_protocol 在上游代码里到处都是，探了也分不清新旧。
+// 支持时 SNI 分流偷自己改直连形态并解禁 IP 限制；不支持保持
+// 剥头中转形态、绝不下发该字段（旧内核 unknown field FATAL）。
+func proxyProtocolReady() bool { return kernelHas("fanout_proxy_protocol_v1") }
+
 func fileContains(path string, needle []byte) bool {
 	f, err := os.Open(path)
 	if err != nil {

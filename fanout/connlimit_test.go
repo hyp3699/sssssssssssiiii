@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeFakeKernel 在 lp.Bin 放一个假内核：带标记字符串的 shell
@@ -19,21 +20,37 @@ func writeFakeKernel(t *testing.T, lp panelLayout, markers ...string) {
 	}
 }
 
-const newKernelMarkers = "bandwidth-limiter inbound_ip_limits trusted_x_forwarded_for"
+// newKernelMarkers 是带真实 IP 还原（trusted_source_header +
+// PROXY protocol）的新内核；midKernelMarkers 是只有旧
+// trusted_x_forwarded_for 布尔的中间版。
+const newKernelMarkers = "bandwidth-limiter inbound_ip_limits trusted_x_forwarded_for trusted_source_header fanout_proxy_protocol_v1"
+const midKernelMarkers = "bandwidth-limiter inbound_ip_limits trusted_x_forwarded_for"
 
 // 内核探针：标记在才算支持；换内核（大小变）缓存失效重探。
 func TestKernelProbeMarkers(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeFakeKernel(t, lp, "bandwidth-limiter")
-	if !speedReady() || connIPLimitReady() || trustedXFFReady() {
-		t.Fatalf("旧内核应只有 speedReady: %v %v %v", speedReady(), connIPLimitReady(), trustedXFFReady())
+	if !speedReady() || connIPLimitReady() || trustedXFFReady() ||
+		trustedSourceReady() || proxyProtocolReady() {
+		t.Fatalf("旧内核应只有 speedReady: %v %v %v %v %v",
+			speedReady(), connIPLimitReady(), trustedXFFReady(),
+			trustedSourceReady(), proxyProtocolReady())
+	}
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	if !trustedXFFReady() || trustedSourceReady() || proxyProtocolReady() {
+		t.Fatalf("中间版应只有旧布尔: xff=%v source=%v proxy=%v",
+			trustedXFFReady(), trustedSourceReady(), proxyProtocolReady())
 	}
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
-	if !speedReady() || !connIPLimitReady() || !trustedXFFReady() {
-		t.Fatalf("新内核三标记都应命中: %v %v %v", speedReady(), connIPLimitReady(), trustedXFFReady())
+	if !speedReady() || !connIPLimitReady() || !trustedXFFReady() ||
+		!trustedSourceReady() || !proxyProtocolReady() {
+		t.Fatalf("新内核标记都应命中: %v %v %v %v %v",
+			speedReady(), connIPLimitReady(), trustedXFFReady(),
+			trustedSourceReady(), proxyProtocolReady())
 	}
 	_ = os.Remove(lp.Bin)
-	if speedReady() || connIPLimitReady() || trustedXFFReady() {
+	if speedReady() || connIPLimitReady() || trustedXFFReady() ||
+		trustedSourceReady() || proxyProtocolReady() {
 		t.Fatal("内核文件不存在时探针应全 false")
 	}
 }
@@ -137,71 +154,142 @@ func TestPythonSyncConnIPLimitFields(t *testing.T) {
 	}
 }
 
-// XFF 开关下发判定：CDN / 固定隧道 / 临时隧道节点 + 新内核才下发，
-// 直连不下发，旧内核不下发。
-func TestNodeWantsTrustedXFF(t *testing.T) {
+// 真实 IP 还原下发判定：新内核 CDN 给 CF 官方段、隧道给回环、
+// 两样都有取并集；中间版退旧布尔；再旧什么都不下发；直连
+// 永远不下发。非专用 Quick 靠链接备注「临时隧道-」认。
+func TestNodeTrustedSourcePlan(t *testing.T) {
 	lp, _ := setupPanel(t)
 	cdn := &node{Kind: "vless-ws", Transport: "ws", CDNDomains: []string{"cdn.example.com"}}
 	direct := &node{Kind: "vless-ws", Transport: "ws"}
 	tunnel := &node{Kind: "vless-ws", Transport: "ws", Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}}
 	quick := &node{Kind: "vless-ws", Transport: "ws", Quick: true}
+	quickLink := &node{Kind: "vless-ws", Transport: "ws",
+		Links: []string{"vless://x@h:443?type=ws#" + urlEscape("🌐临时隧道-vless-ws-1")}}
+	both := &node{Kind: "vless-ws", Transport: "ws", CDNDomains: []string{"cdn.example.com"},
+		Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}}
 
+	if !nodeBehindProxy(quickLink) {
+		t.Error("非专用 Quick 链接（备注临时隧道-）应算经代理")
+	}
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
-	if !nodeWantsTrustedXFF(cdn) || !nodeWantsTrustedXFF(tunnel) || !nodeWantsTrustedXFF(quick) {
-		t.Error("新内核下 CDN/隧道节点应下发 XFF 开关")
+	plan := nodeTrustedSourcePlan(cdn)
+	if plan.legacy || len(plan.peers) != len(cloudflareRangesBuiltinV4)+len(cloudflareRangesBuiltinV6) {
+		t.Fatalf("CDN peers 应是 CF 官方 v4+v6: %v", plan.peers)
 	}
-	if nodeWantsTrustedXFF(direct) {
-		t.Error("直连节点不应下发 XFF 开关（默认不采信）")
+	for _, want := range []string{"173.245.48.0/20", "104.16.0.0/13", "2400:cb00::/32", "2c0f:f248::/32"} {
+		found := false
+		for _, peer := range plan.peers {
+			if peer == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("CDN peers 缺官方段 %s", want)
+		}
 	}
+	for name, n := range map[string]*node{"固定隧道": tunnel, "专用Quick": quick, "非专用Quick": quickLink} {
+		plan = nodeTrustedSourcePlan(n)
+		if strings.Join(plan.peers, ",") != "127.0.0.1/32,::1/128" || plan.legacy {
+			t.Errorf("%s peers 应只有回环: %+v", name, plan)
+		}
+	}
+	plan = nodeTrustedSourcePlan(both)
+	joined := strings.Join(plan.peers, ",")
+	if !strings.Contains(joined, "173.245.48.0/20") || !strings.Contains(joined, "127.0.0.1/32") {
+		t.Errorf("CDN+隧道 peers 应取并集: %v", plan.peers)
+	}
+	if plan = nodeTrustedSourcePlan(direct); len(plan.peers) != 0 || plan.legacy {
+		t.Errorf("直连节点不应下发还原字段: %+v", plan)
+	}
+	// 中间版（只有旧布尔）：退旧布尔，不下发新字段。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	for _, n := range []*node{cdn, tunnel, quick, quickLink} {
+		if plan = nodeTrustedSourcePlan(n); !plan.legacy || len(plan.peers) != 0 {
+			t.Errorf("中间版应退旧布尔: %+v", plan)
+		}
+	}
+	// 再旧（连布尔都没有）：什么都不下发。
 	writeFakeKernel(t, lp, "bandwidth-limiter")
-	if nodeWantsTrustedXFF(cdn) {
-		t.Error("旧内核不应下发 XFF 开关（unknown field FATAL）")
+	if plan = nodeTrustedSourcePlan(cdn); plan.legacy || len(plan.peers) != 0 {
+		t.Errorf("旧内核不应下发任何还原字段: %+v", plan)
 	}
 }
 
-// applyTrustedXFF：transport 类写 transport 层，naive 写入站顶层，
-// 无 transport / quic 不碰；want=false 摘掉。
-func TestApplyTrustedXFF(t *testing.T) {
+// applyTrustedSource：新字段 transport 类写 transport 层、naive
+// 写入站顶层，旧布尔摘除；legacy 只留布尔；空 plan 摘干净；
+// 无 transport / quic 里的手改字段摘掉；proxy_protocol 按
+// stripProxy 摘或保留。
+func TestApplyTrustedSource(t *testing.T) {
 	doc := map[string]any{"inbounds": []any{
-		map[string]any{"type": "vless", "tag": "a", "transport": map[string]any{"type": "ws", "path": "/x"}},
+		map[string]any{"type": "vless", "tag": "a", "proxy_protocol": true,
+			"transport": map[string]any{"type": "ws", "path": "/x", "trusted_x_forwarded_for": true}},
 		map[string]any{"type": "naive", "tag": "b"},
-		map[string]any{"type": "vless", "tag": "c"},
-		map[string]any{"type": "vless", "tag": "d", "transport": map[string]any{"type": "quic"}},
-		map[string]any{"type": "trojan", "tag": "e", "transport": map[string]any{"type": "grpc", "trusted_x_forwarded_for": true}},
+		map[string]any{"type": "vless", "tag": "c", "trusted_source_header": "X-Real-IP"},
+		map[string]any{"type": "vless", "tag": "d",
+			"transport": map[string]any{"type": "quic", "trusted_source_peers": []any{"0.0.0.0/0"}}},
+		map[string]any{"type": "trojan", "tag": "e",
+			"transport": map[string]any{"type": "grpc", "trusted_x_forwarded_for": true}},
 	}}
-	if !applyTrustedXFF(doc, true) {
+	peers := []string{"127.0.0.1/32", "::1/128"}
+	if !applyTrustedSource(doc, trustedSourcePlan{peers: peers}, true) {
 		t.Fatal("应有改动")
 	}
 	ibs := inboundsOf(doc)
-	if obj(ibs[0]["transport"])["trusted_x_forwarded_for"] != true {
-		t.Errorf("ws transport 应带开关: %v", ibs[0])
+	tr := obj(ibs[0]["transport"])
+	if tr["trusted_source_header"] != "CF-Connecting-IP" ||
+		!strListEqual(tr["trusted_source_peers"], peers) {
+		t.Errorf("ws transport 应带新字段: %v", tr)
 	}
-	if ibs[1]["trusted_x_forwarded_for"] != true {
-		t.Errorf("naive 入站顶层应带开关: %v", ibs[1])
+	if _, ok := tr["trusted_x_forwarded_for"]; ok {
+		t.Errorf("新字段下发时旧布尔应摘掉: %v", tr)
 	}
-	if _, ok := ibs[2]["trusted_x_forwarded_for"]; ok {
-		t.Errorf("无 transport 入站不应被碰: %v", ibs[2])
+	if _, ok := ibs[0]["proxy_protocol"]; ok {
+		t.Errorf("手改 proxy_protocol 应摘掉: %v", ibs[0])
 	}
-	if _, ok := obj(ibs[3]["transport"])["trusted_x_forwarded_for"]; ok {
-		t.Errorf("quic transport 不应带开关: %v", ibs[3])
+	if ibs[1]["trusted_source_header"] != "CF-Connecting-IP" ||
+		!strListEqual(ibs[1]["trusted_source_peers"], peers) {
+		t.Errorf("naive 入站顶层应带新字段: %v", ibs[1])
 	}
-	if applyTrustedXFF(doc, true) {
+	if _, ok := ibs[2]["trusted_source_header"]; ok {
+		t.Errorf("无 transport 入站顶层手改字段应摘掉: %v", ibs[2])
+	}
+	if _, ok := obj(ibs[3]["transport"])["trusted_source_peers"]; ok {
+		t.Errorf("quic transport 手改字段应摘掉: %v", ibs[3])
+	}
+	if applyTrustedSource(doc, trustedSourcePlan{peers: peers}, true) {
 		t.Error("幂等：第二次不应再改")
 	}
-	if !applyTrustedXFF(doc, false) {
-		t.Fatal("摘除应有改动")
+	// stripProxy=false 保留 proxy_protocol（SNI 分流节点）。
+	ibs[0]["proxy_protocol"] = true
+	if applyTrustedSource(doc, trustedSourcePlan{peers: peers}, false) {
+		t.Error("保护 proxy_protocol 时不应改动")
+	}
+	// legacy：只留旧布尔，新字段摘干净。
+	if !applyTrustedSource(doc, trustedSourcePlan{legacy: true}, true) {
+		t.Fatal("退 legacy 应有改动")
 	}
 	blob, _ := json.Marshal(doc)
-	if strings.Contains(string(blob), "trusted_x_forwarded_for") {
-		t.Errorf("want=false 应摘干净: %s", blob)
+	if strings.Contains(string(blob), "trusted_source_") ||
+		!strings.Contains(string(blob), `"trusted_x_forwarded_for":true`) {
+		t.Errorf("legacy 应只有旧布尔: %s", blob)
 	}
-	if applyTrustedXFF(doc, false) {
+	// 空 plan：全部摘干净。
+	if !applyTrustedSource(doc, trustedSourcePlan{}, true) {
+		t.Fatal("摘除应有改动")
+	}
+	blob, _ = json.Marshal(doc)
+	if strings.Contains(string(blob), "trusted_") || strings.Contains(string(blob), "proxy_protocol") {
+		t.Errorf("空 plan 应摘干净: %s", blob)
+	}
+	if applyTrustedSource(doc, trustedSourcePlan{}, true) {
 		t.Error("幂等：摘干净后不应再改")
 	}
 }
 
-// 对账集成：CDN 节点补开关、关 CDN 摘开关、直连节点不下发。
-func TestSyncTrustedXFFReconcile(t *testing.T) {
+// 对账集成：CDN 节点补新字段、非专用 Quick 补回环 peers、直连
+// 节点手改字段摘掉、关 CDN 摘字段、内核降级退旧布尔再升级
+// 回新字段；存量 IP 限制记录不动。
+func TestSyncTrustedSourceReconcile(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
 	wsNode := `{"inbounds":[{"type":"vless","tag":"vless-ws-1","listen":"::","listen_port":23456,` +
@@ -209,14 +297,28 @@ func TestSyncTrustedXFFReconcile(t *testing.T) {
 		`"transport":{"type":"ws","path":"/alicepath"}}]}`
 	writeTestNode(t, lp, "vless-ws-1.json", wsNode)
 	directNode := strings.Replace(wsNode, "vless-ws-1", "vless-ws-2", 1)
+	directNode = strings.Replace(directNode, `"transport":{"type":"ws","path":"/alicepath"}`,
+		`"proxy_protocol":true,"transport":{"type":"ws","path":"/alicepath","trusted_source_header":"CF-Connecting-IP","trusted_source_peers":["0.0.0.0/0"]}`, 1)
 	writeTestNode(t, lp, "vless-ws-2.json", directNode)
-	// vless-ws-1 开了 CDN（链接带 _cdn），vless-ws-2 直连
+	quickNode := strings.Replace(wsNode, "vless-ws-1", "vless-ws-3", 1)
+	writeTestNode(t, lp, "vless-ws-3.json", quickNode)
 	cdnLink := "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&type=ws&host=cdn.example.com&path=/alicepath#%F0%9F%8C%90_vless-ws_cdn\n"
 	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"), []byte(cdnLink), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-2.txt"),
 		[]byte("vless://11111111-2222-3333-4444-555555555555@example.com:23456#vless-ws-2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	quickLink := "vless://11111111-2222-3333-4444-555555555555@h:443?type=ws#" +
+		urlEscape("🌐临时隧道-vless-ws-3") + "\n"
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-3.txt"), []byte(quickLink), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// 存量已设限制后开 CDN：限制记录保留，对账补字段让它生效。
+	st := &userLimitStore{Users: map[string]*userLimitEntry{},
+		Nodes: map[string]int{"vless-ws-1.json": 2}}
+	if err := saveUserLimits(st); err != nil {
 		t.Fatal(err)
 	}
 	read := func(file string) string {
@@ -226,26 +328,82 @@ func TestSyncTrustedXFFReconcile(t *testing.T) {
 		}
 		return string(blob)
 	}
-	syncTrustedXFF()
-	if !strings.Contains(read("vless-ws-1.json"), `"trusted_x_forwarded_for": true`) {
-		t.Errorf("CDN 节点应补上 XFF 开关: %s", read("vless-ws-1.json"))
+	syncTrustedSource()
+	got := read("vless-ws-1.json")
+	if !strings.Contains(got, `"trusted_source_header": "CF-Connecting-IP"`) ||
+		!strings.Contains(got, `"173.245.48.0/20"`) ||
+		strings.Contains(got, "trusted_x_forwarded_for") {
+		t.Errorf("CDN 节点应补新字段（CF 段 peers、无旧布尔）: %s", got)
 	}
-	if strings.Contains(read("vless-ws-2.json"), "trusted_x_forwarded_for") {
-		t.Errorf("直连节点不应下发 XFF 开关: %s", read("vless-ws-2.json"))
+	if got = read("vless-ws-3.json"); !strings.Contains(got, `"127.0.0.1/32"`) ||
+		strings.Contains(got, "173.245.48.0/20") {
+		t.Errorf("非专用 Quick 应补回环 peers: %s", got)
 	}
-	// 关 CDN 后对账摘掉
+	if got = read("vless-ws-2.json"); strings.Contains(got, "trusted_") ||
+		strings.Contains(got, "proxy_protocol") {
+		t.Errorf("直连节点手改字段应摘干净: %s", got)
+	}
+	if nodeIPLimitOf("vless-ws-1.json") != 2 {
+		t.Error("对账不应动存量 IP 限制记录")
+	}
+	// 内核降级到中间版：退旧布尔，新字段摘掉。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	syncTrustedSource()
+	if got = read("vless-ws-1.json"); !strings.Contains(got, `"trusted_x_forwarded_for": true`) ||
+		strings.Contains(got, "trusted_source_") {
+		t.Errorf("降级后应退旧布尔: %s", got)
+	}
+	// 再升级回新内核：新字段回来，旧布尔摘掉。
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	syncTrustedSource()
+	if got = read("vless-ws-1.json"); !strings.Contains(got, "trusted_source_header") ||
+		strings.Contains(got, "trusted_x_forwarded_for") {
+		t.Errorf("升级后应回新字段: %s", got)
+	}
+	// 关 CDN 后对账摘掉。
 	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"),
 		[]byte("vless://11111111-2222-3333-4444-555555555555@example.com:23456#vless-ws-1\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	syncTrustedXFF()
-	if strings.Contains(read("vless-ws-1.json"), "trusted_x_forwarded_for") {
-		t.Errorf("关 CDN 后应摘掉 XFF 开关: %s", read("vless-ws-1.json"))
+	syncTrustedSource()
+	if got = read("vless-ws-1.json"); strings.Contains(got, "trusted_") {
+		t.Errorf("关 CDN 后应摘掉还原字段: %s", got)
 	}
 }
 
-// 旧内核警告条件：HTTP 类传输 + 能设限制才警告；新内核无警告；
-// 非 HTTP 传输无警告；已被禁用的（CDN）不重复警告。
+// CF 段缓存：落盘后 peers 用缓存；坏缓存/比内置快照旧的缓存
+// 回退内置；cdn_sync 拉到时落盘复用（saveCloudflareRanges）。
+func TestCloudflareTrustedPeersCache(t *testing.T) {
+	lp, _ := setupPanel(t)
+	_ = lp
+	if peers := cloudflareTrustedPeers(); len(peers) !=
+		len(cloudflareRangesBuiltinV4)+len(cloudflareRangesBuiltinV6) {
+		t.Fatalf("无缓存应内置快照: %v", peers)
+	}
+	if err := saveCloudflareRanges([]string{"203.0.113.0/24"}, []string{"2001:db8::/32"}); err != nil {
+		t.Fatal(err)
+	}
+	if peers := cloudflareTrustedPeers(); strings.Join(peers, ",") != "203.0.113.0/24,2001:db8::/32" {
+		t.Fatalf("有缓存应优先用缓存: %v", peers)
+	}
+	if cloudflareRangesStale(time.Now()) {
+		t.Error("刚落盘的缓存不该算过期")
+	}
+	// 垃圾段不落盘。
+	if err := saveCloudflareRanges([]string{"not-a-cidr"}, []string{"2001:db8::/32"}); err == nil {
+		t.Error("非法 CIDR 应拒绝落盘")
+	}
+	// 坏缓存回退内置。
+	if err := os.WriteFile(cloudflareRangesPath(), []byte("{bad"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if peers := cloudflareTrustedPeers(); len(peers) < 10 {
+		t.Fatalf("坏缓存应回退内置: %v", peers)
+	}
+}
+
+// 旧内核警告：HTTP 类传输可伪造 XFF；存量限制 + CDN/SNI +
+// 旧内核警告不生效；新内核无警告。
 func TestNodeIPLimitWarn(t *testing.T) {
 	lp, _ := setupPanel(t)
 	ws := &node{Kind: "vless-ws", Transport: "ws", Protocol: "vless"}
@@ -254,6 +412,10 @@ func TestNodeIPLimitWarn(t *testing.T) {
 	reality := &node{Kind: "vless-reality", Protocol: "vless"}
 	hy2 := &node{Kind: "hysteria2", Protocol: "hysteria2"}
 	cdnWS := &node{Kind: "vless-ws", Transport: "ws", Protocol: "vless", CDNDomains: []string{"cdn.example.com"}}
+	cdnLimited := &node{Kind: "vless-ws", Transport: "ws", Protocol: "vless",
+		CDNDomains: []string{"cdn.example.com"}, IPLimit: 2}
+	sniLimited := &node{Kind: "vless-reality", Protocol: "vless",
+		SelfSteal: true, SelfStealMode: selfStealModeSNI, IPLimit: 2}
 
 	writeFakeKernel(t, lp, "bandwidth-limiter")
 	for _, n := range []*node{ws, grpc, naive} {
@@ -267,8 +429,25 @@ func TestNodeIPLimitWarn(t *testing.T) {
 			t.Errorf("旧内核 %s 不应警告，实际 %q", n.Kind, w)
 		}
 	}
+	if w := nodeIPLimitWarn(cdnLimited); !strings.Contains(w, "不生效") ||
+		!strings.Contains(w, "trusted_source_header") {
+		t.Errorf("存量限制+CDN+旧内核应警告不生效，实际 %q", w)
+	}
+	if w := nodeIPLimitWarn(sniLimited); !strings.Contains(w, "不生效") ||
+		!strings.Contains(w, "PROXY") {
+		t.Errorf("存量限制+SNI+旧内核应警告不生效，实际 %q", w)
+	}
+	// 中间版直连 ws 不再警告伪造（缺省不采信 XFF），但 CDN
+	// 存量限制仍不生效。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	if w := nodeIPLimitWarn(ws); w != "" {
+		t.Errorf("中间版直连不应警告伪造，实际 %q", w)
+	}
+	if w := nodeIPLimitWarn(cdnLimited); !strings.Contains(w, "不生效") {
+		t.Errorf("中间版 CDN 存量限制仍应警告，实际 %q", w)
+	}
 	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
-	for _, n := range []*node{ws, grpc, naive} {
+	for _, n := range []*node{ws, grpc, naive, cdnLimited, sniLimited} {
 		if w := nodeIPLimitWarn(n); w != "" {
 			t.Errorf("新内核 %s 不应警告，实际 %q", n.Kind, w)
 		}

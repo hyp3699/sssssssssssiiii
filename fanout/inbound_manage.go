@@ -629,6 +629,9 @@ func handleQuickAction(w http.ResponseWriter, r *http.Request) {
 			c.failNode(err)
 			return
 		}
+		// 非专用入站启隧道后链接带「临时隧道-」备注，立刻对账
+		// 补真实 IP 还原字段（peers=回环），存量 IP 限制靠它生效。
+		syncTrustedSource()
 		c.ok(map[string]any{"node": n})
 	case "restart":
 		// 重启就是强制再跑一次启动（systemctl restart，换新域名），与节点
@@ -641,6 +644,7 @@ func handleQuickAction(w http.ResponseWriter, r *http.Request) {
 			c.failNode(err)
 			return
 		}
+		syncTrustedSource()
 		c.ok(map[string]any{"node": n})
 	case "reload":
 		dom, err := quickReload(body.File)
@@ -657,6 +661,8 @@ func handleQuickAction(w http.ResponseWriter, r *http.Request) {
 			c.failNode(err)
 			return
 		}
+		// 隧道停了摘还原字段（专用入站仍只听回环，peers 保留）。
+		syncTrustedSource()
 		c.ok(nil)
 	case "reset_creds":
 		id, path, err := quickResetCreds(body.File)
@@ -673,6 +679,7 @@ func handleQuickAction(w http.ResponseWriter, r *http.Request) {
 			c.failNode(err)
 			return
 		}
+		syncTrustedSource()
 		c.ok(map[string]any{"node": n})
 	case "probe":
 		n, _, err := loadNode(body.File)

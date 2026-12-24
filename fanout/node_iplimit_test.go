@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -186,11 +187,11 @@ func TestLimiterDocNodeTotalNoAuthNodes(t *testing.T) {
 	}
 }
 
-// 设置拦截：WG / CDN / 隧道 / SNI 分流不存假限制，Snell / SS 单
-// 用户已解禁；无 limiter 内核明确报错；范围校验。
+// 设置拦截：WG 永远不存假限制；CDN / 隧道 / SNI 分流新内核
+// （真实 IP 还原探针命中）解禁、旧内核禁用并说明需更新；
+// Snell / SS 单用户已解禁；无 limiter 内核明确报错；范围校验。
 func TestSetNodeIPLimitGuards(t *testing.T) {
 	lp := setupExpiryUser(t)
-	_ = lp
 	if err := setNodeIPLimit("vless-1.json", 101); err == nil {
 		t.Fatal("上限超范围应报错")
 	}
@@ -208,31 +209,62 @@ func TestSetNodeIPLimitGuards(t *testing.T) {
 	if err := setNodeIPLimit("vless-1.json", 0); err != nil {
 		t.Fatalf("关闭限制应允许: %v", err)
 	}
-	// 拦截口径逐项
-	cases := []struct {
-		n    *node
-		want string
-	}{
-		{&node{Kind: wgKind}, "隧道内地址"},
-		{&node{Kind: "vless-ws", Quick: true}, "cf 隧道"},
-		{&node{Kind: "vless-ws", CDNDomains: []string{"cdn.example.com"}}, "CDN"},
-		{&node{Kind: "vless-ws", Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}}, "固定隧道"},
-		{&node{Kind: "vless-reality", SelfSteal: true, SelfStealMode: selfStealModeSNI}, "SNI 分流"},
-		{&node{Kind: "snell"}, ""},
-		{&node{Kind: "shadowsocks", Method: "none"}, ""},
-		{&node{Kind: "shadowsocks", Method: "2022-blake3-chacha20-poly1305"}, ""},
-		{&node{Kind: "vless-reality"}, ""},
-		{&node{Kind: "hysteria2"}, ""},
-		{&node{Kind: "shadowsocks", Method: "aes-256-gcm"}, ""},
+	quickLinkNode := &node{Kind: "vless-ws", Transport: "ws",
+		Links: []string{"vless://x@h:443?type=ws#" + urlEscape("🌐临时隧道-vless-ws-1")}}
+	proxyCases := []*node{
+		{Kind: "vless-ws", Transport: "ws", Quick: true},
+		{Kind: "vless-ws", Transport: "ws", CDNDomains: []string{"cdn.example.com"}},
+		{Kind: "vless-ws", Transport: "ws", Links: []string{"vless://x@h:443#🌐Tunnel-vless-ws"}},
+		quickLinkNode,
 	}
-	for _, c := range cases {
-		got := nodeIPLimitBlockReason(c.n)
-		if c.want == "" && got != "" {
-			t.Errorf("%s 不应被拦: %s", c.n.Kind, got)
+	sniNode := &node{Kind: "vless-reality", SelfSteal: true, SelfStealMode: selfStealModeSNI}
+	// 无新内核：CDN/隧道/SNI 全禁用，文案说明需更新内核；WG 禁用。
+	for _, n := range proxyCases {
+		got := nodeIPLimitBlockReason(n)
+		if !strings.Contains(got, "trusted_source_header") || !strings.Contains(got, "更新") {
+			t.Errorf("旧内核 %v 应禁用并说明需更新，实际 %q", nodeProxyKinds(n), got)
 		}
-		if c.want != "" && !strings.Contains(got, c.want) {
-			t.Errorf("%s 应被拦（%s），实际 %q", c.n.Kind, c.want, got)
+	}
+	if got := nodeIPLimitBlockReason(sniNode); !strings.Contains(got, "PROXY") ||
+		!strings.Contains(got, "更新") {
+		t.Errorf("旧内核 SNI 应禁用并说明需更新，实际 %q", got)
+	}
+	if got := nodeIPLimitBlockReason(&node{Kind: wgKind}); !strings.Contains(got, "隧道内地址") {
+		t.Errorf("WG 应禁用，实际 %q", got)
+	}
+	for _, n := range []*node{
+		{Kind: "snell"},
+		{Kind: "shadowsocks", Method: "none"},
+		{Kind: "shadowsocks", Method: "2022-blake3-chacha20-poly1305"},
+		{Kind: "vless-reality"},
+		{Kind: "hysteria2"},
+		{Kind: "shadowsocks", Method: "aes-256-gcm"},
+	} {
+		if got := nodeIPLimitBlockReason(n); got != "" {
+			t.Errorf("%s 不应被拦: %s", n.Kind, got)
 		}
+	}
+	// 中间版（只有旧布尔）：CDN/隧道/SNI 仍禁用。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	for _, n := range append(proxyCases, sniNode) {
+		if got := nodeIPLimitBlockReason(n); got == "" {
+			t.Errorf("中间版 %s 应仍禁用", n.Kind)
+		}
+	}
+	// 新内核：CDN/隧道/非专用 Quick/SNI 全解禁，WG 仍禁用，
+	// 传输带不了还原字段的 CDN 节点仍禁用。
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	for _, n := range append(proxyCases, sniNode) {
+		if got := nodeIPLimitBlockReason(n); got != "" {
+			t.Errorf("新内核 %s 应解禁，实际 %q", n.Kind, got)
+		}
+	}
+	if got := nodeIPLimitBlockReason(&node{Kind: wgKind}); got == "" {
+		t.Error("新内核 WG 仍应禁用")
+	}
+	tcpCDN := &node{Kind: "vless-tcp", Transport: "tcp", CDNDomains: []string{"cdn.example.com"}}
+	if got := nodeIPLimitBlockReason(tcpCDN); !strings.Contains(got, "带不了") {
+		t.Errorf("tcp 传输 CDN 节点应禁用，实际 %q", got)
 	}
 	// WG 节点走完整设置路径也拦（不依赖内核检查顺序）
 	writeTestNode(t, lp, "wireguard-1.json",
@@ -240,8 +272,44 @@ func TestSetNodeIPLimitGuards(t *testing.T) {
 	if err := setNodeIPLimit("wireguard-1.json", 2); err == nil || !strings.Contains(err.Error(), "WireGuard") {
 		t.Fatalf("WG 节点设上限应报错，实际 %v", err)
 	}
-	// Snell / SS 单用户走完整设置路径不再被拦：测试环境无 limiter
-	// 内核，报错应是内核不支持而不是协议不支持，且不落盘。
+	// CDN 节点走完整设置路径：新内核可设且入站补上还原字段；
+	// 降级中间版后新设被拦（存量记录保留、警告见 warn 测试）。
+	writeTestNode(t, lp, "vless-ws-1.json",
+		`{"inbounds":[{"type":"vless","tag":"vless-ws-1","listen":"::","listen_port":23456,`+
+			`"users":[{"name":"alice","uuid":"11111111-2222-3333-4444-555555555555"}],`+
+			`"transport":{"type":"ws","path":"/alicepath"}}]}`)
+	cdnLink := "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&type=ws&host=cdn.example.com&path=/alicepath#%F0%9F%8C%90_vless-ws_cdn\n"
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"), []byte(cdnLink), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := setNodeIPLimit("vless-ws-1.json", 2); err != nil {
+		t.Fatalf("新内核 CDN 节点应可设上限: %v", err)
+	}
+	if got := nodeIPLimitOf("vless-ws-1.json"); got != 2 {
+		t.Fatalf("CDN 节点上限应落盘，实际 %d", got)
+	}
+	blob, err := os.ReadFile(filepath.Join(lp.ConfDir, "vless-ws-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(blob), "trusted_source_header") {
+		t.Errorf("设上限时应先对账补还原字段: %s", blob)
+	}
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	if err := setNodeIPLimit("vless-ws-1.json", 3); err == nil ||
+		!strings.Contains(err.Error(), "更新") {
+		t.Fatalf("中间版 CDN 节点新设上限应被拦并说明更新，实际 %v", err)
+	}
+	if got := nodeIPLimitOf("vless-ws-1.json"); got != 2 {
+		t.Fatalf("被拦后存量上限应保留，实际 %d", got)
+	}
+	// 关闭存量限制永远允许（旧内核下也能关）。
+	if err := setNodeIPLimit("vless-ws-1.json", 0); err != nil {
+		t.Fatalf("关闭存量限制应允许: %v", err)
+	}
+	// Snell / SS 单用户走完整设置路径不再被协议拦：无 limiter
+	// 内核时报错应是内核不支持而不是协议不支持，且不落盘。
+	_ = os.Remove(lp.Bin)
 	writeTestNode(t, lp, "snell-1.json",
 		`{"inbounds":[{"type":"snell","tag":"snell-1","listen":"::","listen_port":23458,"psk":"test-psk","version":6}]}`)
 	writeTestNode(t, lp, "shadowsocks-1.json",
