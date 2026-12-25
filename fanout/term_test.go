@@ -479,3 +479,41 @@ func TestEnsurePanelWebSocket(t *testing.T) {
 		t.Fatal("应幂等")
 	}
 }
+
+// 面板站点不在 fanout-panel.conf（自建/证书站点在 sites-enabled）、
+// 且文件里别的 location 已有升级头时，面板 location 也要补上
+// Upgrade/Host 头，否则终端全员秒断（2026-12-25 真机报告）。
+func TestEnsurePanelWebSocketOtherSiteFile(t *testing.T) {
+	lp, _ := setupPanel(t)
+	old := panelNginxConf
+	panelNginxConf = filepath.Join(lp.NginxConfDir, "fanout-panel.conf")
+	t.Cleanup(func() { panelNginxConf = old })
+	if err := os.MkdirAll(lp.NginxSitesEnabledDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(lp.NginxSitesEnabledDir, "panel.example.com")
+	conf := "server {\n    listen 443 ssl;\n" +
+		"    location /ws-other/ {\n        proxy_pass http://127.0.0.1:9000;\n        proxy_set_header Upgrade $http_upgrade;\n    }\n" +
+		"    location / {\n        proxy_pass http://127.0.0.1:8899;\n    }\n}\n"
+	if err := os.WriteFile(site, []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePanelWebSocket(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(site)
+	s := string(b)
+	if strings.Count(s, "proxy_set_header Upgrade $http_upgrade;") != 2 {
+		t.Fatalf("面板 location 应补上 Upgrade 头:\n%s", s)
+	}
+	if !strings.Contains(s, "proxy_set_header Host $host;") {
+		t.Fatalf("面板 location 应补上 Host 头:\n%s", s)
+	}
+	if err := ensurePanelWebSocket(); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := os.ReadFile(site)
+	if string(b2) != s {
+		t.Fatal("应幂等")
+	}
+}

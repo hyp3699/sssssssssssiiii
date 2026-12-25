@@ -678,78 +678,198 @@ var panelNginxConf = "/etc/nginx/conf.d/fanout-panel.conf"
 
 var reProxyLocal = regexp.MustCompile(`proxy_pass http://127\.0\.0\.1:[0-9]+;`)
 
+// rePanelProxy 只匹配指向面板端口的 proxy_pass，避免给别的本地
+// 服务（测速/网盘伪装站等）的反代乱加头。面板端口取不到时
+// 回退到任意本地端口（旧行为）。
+func rePanelProxy() *regexp.Regexp {
+	if port, err := panelWebPort(); err == nil {
+		return regexp.MustCompile(fmt.Sprintf(`proxy_pass http://127\.0\.0\.1:%d;`, port))
+	}
+	return reProxyLocal
+}
+
+// panelSiteFiles 列出可能反代面板的 nginx 站点文件：脚本写的
+// fanout-panel.conf，加上 conf.d/*.conf 与 sites-enabled 下的站点
+// （自建/证书/订阅域名站点都可能指向面板，只补 fanout-panel.conf
+// 会漏掉它们，终端 WS 升级头缺失时全员秒断且无报错）。
+func panelSiteFiles() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(path string) {
+		if fi, err := os.Stat(path); err != nil || fi.IsDir() {
+			return
+		}
+		canon := canonicalNginxPath(path)
+		if seen[canon] {
+			return
+		}
+		seen[canon] = true
+		out = append(out, canon)
+	}
+	add(panelNginxConf)
+	for _, path := range subIncludeFiles() {
+		add(path)
+	}
+	return out
+}
+
+// patchPanelSiteFiles 对每个站点文件跑 transform，写回有变化的，
+// 再 reload nginx；reload 失败把所有文件还原。transform 返回 nil
+// 表示该文件不动。
+func patchPanelSiteFiles(transform func(blob []byte, re *regexp.Regexp) []byte) error {
+	type change struct {
+		path string
+		old  []byte
+	}
+	var changed []change
+	rollback := func() {
+		for _, c := range changed {
+			_ = writeFileAtomic(c.path, c.old, 0644)
+		}
+	}
+	for _, path := range panelSiteFiles() {
+		blob, err := os.ReadFile(path)
+		// 脚本写的 fanout-panel.conf 里任意本地端口都是面板（改端口后
+		// 可能还没 repoint）；别的站点只认面板端口，不误伤其它本地服务。
+		re := rePanelProxy()
+		if path == canonicalNginxPath(panelNginxConf) {
+			re = reProxyLocal
+		}
+		if err != nil || !re.Match(blob) {
+			continue
+		}
+		next := transform(blob, re)
+		if next == nil || bytes.Equal(next, blob) {
+			continue
+		}
+		if err := writeFileAtomic(path, next, 0644); err != nil {
+			rollback()
+			return err
+		}
+		changed = append(changed, change{path, blob})
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if err := nginxApply(); err != nil {
+		rollback()
+		_ = nginxApply()
+		return err
+	}
+	return nil
+}
+
+// nginxBlockFlags 记录每个 proxy_pass 所在块已有哪些指令。
+// 返回 proxy_pass 行号 -> 该块是否已有 Upgrade 头 / Host 头。
+// 按块判断而不是按文件：别的 location 有升级头不能算面板 location 有。
+func nginxBlockFlags(lines []string, re *regexp.Regexp) (hasUpgrade, hasHost map[int]bool) {
+	hasUpgrade = map[int]bool{}
+	hasHost = map[int]bool{}
+	type block struct {
+		proxyLines []int
+		upgrade    bool
+		host       bool
+	}
+	var stack []*block
+	flush := func(b *block) {
+		for _, ln := range b.proxyLines {
+			hasUpgrade[ln] = b.upgrade
+			hasHost[ln] = b.host
+		}
+	}
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasSuffix(t, "{") {
+			stack = append(stack, &block{})
+			continue
+		}
+		if t == "}" {
+			if n := len(stack); n > 0 {
+				flush(stack[n-1])
+				stack = stack[:n-1]
+			}
+			continue
+		}
+		if len(stack) == 0 {
+			continue
+		}
+		top := stack[len(stack)-1]
+		switch {
+		case re.MatchString(ln):
+			top.proxyLines = append(top.proxyLines, i)
+		case strings.Contains(ln, "proxy_set_header Upgrade"):
+			top.upgrade = true
+		case strings.Contains(ln, "proxy_set_header Host"):
+			top.host = true
+		}
+	}
+	for _, b := range stack {
+		flush(b)
+	}
+	return hasUpgrade, hasHost
+}
+
 // ensurePanelProxyKey 保证面板反代配置里带上 X-Fanout-Proxy 密钥（S3）：
 // 面板只采信 nginx 加上的这个头，客户端自带的 X-Forwarded-* 一律忽略。
 // 密钥每次启动换一个，这里把新密钥写进配置并重载 nginx。
-// 没配面板反代（文件不存在）就不动；密钥还没生成（Auth 未建好）也不动。
+// 没配面板反代就不动；密钥还没生成（Auth 未建好）也不动。
+// 扫描全部站点文件（见 panelSiteFiles），不只 fanout-panel.conf。
 func ensurePanelProxyKey() error {
 	key := currentProxyKey()
 	if key == "" {
 		return nil
 	}
-	blob, err := os.ReadFile(panelNginxConf)
-	if err != nil {
-		return nil
-	}
 	want := "proxy_set_header X-Fanout-Proxy " + key + ";"
-	if strings.Contains(string(blob), want) {
-		return nil
-	}
-	// 删掉旧密钥行（上次启动的），再在每个 proxy_pass 前插新密钥。
-	lines := strings.Split(string(blob), "\n")
-	var out []string
-	for _, ln := range lines {
-		if strings.Contains(ln, "X-Fanout-Proxy") {
-			continue
+	return patchPanelSiteFiles(func(blob []byte, re *regexp.Regexp) []byte {
+		if strings.Contains(string(blob), want) {
+			return nil
 		}
-		if reProxyLocal.MatchString(ln) {
-			indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-			out = append(out, indent+want)
+		// 删掉旧密钥行（上次启动的），再在每个 proxy_pass 前插新密钥。
+		var out []string
+		for _, ln := range strings.Split(string(blob), "\n") {
+			if strings.Contains(ln, "X-Fanout-Proxy") {
+				continue
+			}
+			if re.MatchString(ln) {
+				indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
+				out = append(out, indent+want)
+			}
+			out = append(out, ln)
 		}
-		out = append(out, ln)
-	}
-	next := []byte(strings.Join(out, "\n"))
-	if bytes.Equal(next, blob) {
-		return nil
-	}
-	if err := writeFileAtomic(panelNginxConf, next, 0644); err != nil {
-		return err
-	}
-	return nginxApply()
+		return []byte(strings.Join(out, "\n"))
+	})
 }
 
 // ensurePanelWebSocket 给面板反代补 WebSocket 升级头（v1.7.0 网页终端要用）：
-// 每个指向面板的 proxy_pass 前加 Upgrade / Connection 头和 1 小时读超时。
-// 已有 Upgrade 头、或没配面板反代就不动；nginx -t 不过就还原。
+// 每个指向面板的 proxy_pass 所在块缺 Upgrade 头时，加 Upgrade / Connection
+// 头和 1 小时读超时；块里缺 Host 头时补 Host $host（不补的话 nginx 传
+// 127.0.0.1:端口，终端 Origin 校验对不上直接 403 秒断）。
+// 扫描全部站点文件、按块判断；nginx -t 不过就还原全部文件。
 func ensurePanelWebSocket() error {
-	blob, err := os.ReadFile(panelNginxConf)
-	if err != nil || strings.Contains(string(blob), "$http_upgrade") {
-		return nil
-	}
-	var out []string
-	for _, ln := range strings.Split(string(blob), "\n") {
-		if reProxyLocal.MatchString(ln) {
-			indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-			out = append(out, indent+"proxy_http_version 1.1;", indent+"proxy_set_header Upgrade $http_upgrade;",
-				indent+"proxy_set_header Connection $http_connection;", indent+"proxy_read_timeout 3600s;")
+	return patchPanelSiteFiles(func(blob []byte, re *regexp.Regexp) []byte {
+		lines := strings.Split(string(blob), "\n")
+		hasUpgrade, hasHost := nginxBlockFlags(lines, re)
+		var out []string
+		for i, ln := range lines {
+			if re.MatchString(ln) {
+				indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
+				if !hasUpgrade[i] {
+					out = append(out, indent+"proxy_http_version 1.1;", indent+"proxy_set_header Upgrade $http_upgrade;",
+						indent+"proxy_set_header Connection $http_connection;", indent+"proxy_read_timeout 3600s;")
+				}
+				if !hasHost[i] {
+					out = append(out, indent+"proxy_set_header Host $host;")
+				}
+			}
+			out = append(out, ln)
 		}
-		out = append(out, ln)
-	}
-	next := []byte(strings.Join(out, "\n"))
-	if bytes.Equal(next, blob) {
-		return nil
-	}
-	// 原来就有 proxy_http_version / proxy_read_timeout 的，去掉重复（nginx 不许同一指令写两次）
-	next = dedupeNginxDirectives(next, "proxy_http_version", "proxy_read_timeout")
-	if err := writeFileAtomic(panelNginxConf, next, 0644); err != nil {
-		return err
-	}
-	if err := nginxApply(); err != nil {
-		_ = writeFileAtomic(panelNginxConf, blob, 0644)
-		_ = nginxApply()
-		return err
-	}
-	return nil
+		next := []byte(strings.Join(out, "\n"))
+		if bytes.Equal(next, blob) {
+			return nil
+		}
+		// 原来就有 proxy_http_version / proxy_read_timeout 的，去掉重复（nginx 不许同一指令写两次）
+		return dedupeNginxDirectives(next, "proxy_http_version", "proxy_read_timeout")
+	})
 }
 
 // dedupeNginxDirectives 同一个块里同名指令只留第一条。
