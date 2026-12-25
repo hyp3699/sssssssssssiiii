@@ -9,10 +9,14 @@ package main
 //     Reserved 的 iso=0 不算），合并相邻同下标段后落成本面板自己的紧凑
 //     二进制库（cn_province_db.bin，魔数 FCPDB3：IPv4 段 9 字节 +
 //     IPv6 段 33 字节，二分查找微秒级，零额外下载）。
-//     源地址（按顺序尝试，IPv4 与 IPv6 各自独立回退）：
-//       IPv4：cdn.jsdelivr.net → raw.githubusercontent.com → fastly.jsdelivr.net → gh-proxy.com
-//       IPv6：raw.githubusercontent.com → gh-proxy.com → cdn.jsdelivr.net → fastly.jsdelivr.net
-//       （IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限，实测 jsDelivr 403）
+//     源地址（多镜像按顺序尝试，IPv4 与 IPv6 各自独立回退，实测均 HTTP 200
+//     且字节数与官方一致；清单见 provinceDBSources / provinceDBSourcesV6）：
+//       IPv4：jsDelivr 四边缘（cdn/fastly/gcore/testingcf）→ raw.githubusercontent.com
+//             → github.com/raw → gh-proxy 系列/ghproxy.imciel.com/ghfile.geekertao.top
+//             → jsDelivr 第三方镜像 → ghproxy.net
+//       IPv6：raw.githubusercontent.com → github.com/raw → gh-proxy 系列 → ghproxy.imciel.com
+//             → ghfile.geekertao.top → ghproxy.net
+//       （IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限，实测 jsDelivr 均 403）
 //     纯 Go 自己解析 xdb（不往 go.mod 加依赖）；下载后严格校验（魔数、CRC32、
 //     段数、省份覆盖数、段数骤降）才原子替换，坏数据 / 拉取失败保留旧文件；
 //     只有 IPv6 拉取失败时保留旧 IPv6 段表（绝不覆盖成空表），日志与状态里
@@ -39,6 +43,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -925,22 +930,63 @@ func isISOAlpha2(code string) bool {
 
 // ---- 离线库下载 / 刷新 ----
 
-// 真实拉取源（按顺序尝试，成功一个即停）。
+// 真实拉取源（按顺序尝试，成功一个即停；实测均为 HTTP 200 且字节数与官方
+// 一致：v4 = 11,124,956 字节 sha256 6521281f…，v6 = 37,283,723 字节 sha256
+// ff19d609…）。同一行是同一平台的多个边缘域名，用于应对单域名不可达/DNS 污染。
 var provinceDBSources = []string{
+	// jsDelivr 四组边缘域名（v4 在 20MB 上限内，实测均 200）
 	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
-	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://gcore.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://testingcf.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	// GitHub 官方直出（raw 与 github.com/raw 跳转两条线路）
+	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v4.xdb",
+	// 公开 GitHub 代理镜像
+	"https://gh-proxy.org/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 	"https://gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://edgeone.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://hk.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://v6.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://ghproxy.imciel.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://ghfile.geekertao.top/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	// jsDelivr 第三方镜像（较慢，兜底）
+	"https://jsd.onmicrosoft.cn/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://cdn.jsdmirror.com/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://ghproxy.net/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 }
 
-// IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限（实测 cdn.jsdelivr.net /
-// fastly.jsdelivr.net 均 403），所以官方 raw.githubusercontent.com 打头，
-// gh-proxy.com 镜像随后，jsDelivr 放最后（将来若放宽上限可直接生效）。
+// IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限（实测 cdn/fastly/gcore/
+// testingcf.jsdelivr.net、cdn.jsdmirror.com、jsd.onmicrosoft.cn 均 403，故不列入）。
+// 以下均为实测 HTTP 200 且完整下载的源，官方 raw/github 直出在前，代理镜像在后。
 var provinceDBSourcesV6 = []string{
 	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v6.xdb",
+	"https://gh-proxy.org/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
 	"https://gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
-	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v6.xdb",
-	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v6.xdb",
+	"https://hk.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://edgeone.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://v6.gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://ghproxy.imciel.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://ghfile.geekertao.top/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://ghproxy.net/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+}
+
+// provinceDBHTTPClient 用于下载 xdb：连接/首包超时收紧（死域名/被墙域名 ~10-30s
+// 内失败，不会把整个刷新预算耗在一个镜像上），但读体本身允许慢速大文件（读超时由
+// 单次请求 ctx 控制 180s）。
+var provinceDBHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
 }
 
 var (
@@ -1055,7 +1101,7 @@ func defaultProvinceFetch(ctx context.Context, raw string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "fanout-province-db/2")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := provinceDBHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

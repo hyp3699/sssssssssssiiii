@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1444,4 +1445,33 @@ func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
 	if !fake.has(lp.Bin + " check") {
 		t.Error("重建后应跑 sing-box check 再 reload")
 	}
+}
+
+// 下载源清单体检：URL 指向正确文件名、无重复、域名数量足够（多备几个不同
+// 域名/线路的镜像）。
+func TestProvinceDBSourcesSanity(t *testing.T) {
+	check := func(name string, list []string, wantFile string, minHosts int) {
+		seen := map[string]bool{}
+		hosts := map[string]bool{}
+		for _, raw := range list {
+			if !strings.HasSuffix(raw, "/"+wantFile) {
+				t.Errorf("%s 源 %q 不是 %s", name, raw, wantFile)
+			}
+			if seen[raw] {
+				t.Errorf("%s 源 %q 重复", name, raw)
+			}
+			seen[raw] = true
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+				t.Errorf("%s 源 %q URL 无效", name, raw)
+				continue
+			}
+			hosts[u.Host] = true
+		}
+		if len(hosts) < minHosts {
+			t.Errorf("%s 源只有 %d 个不同域名，至少需要 %d 个", name, len(hosts), minHosts)
+		}
+	}
+	check("IPv4", provinceDBSources, "ip2region_v4.xdb", 8)
+	check("IPv6", provinceDBSourcesV6, "ip2region_v6.xdb", 6)
 }
