@@ -100,6 +100,9 @@ type UsersView struct {
 	TrafficReady bool `json:"traffic_ready"`
 	// SpeedReady 表示 sing-box 内核带 bandwidth-limiter
 	SpeedReady bool `json:"speed_ready"`
+	// UserIPLimitWarn 已有用户启用设备连接数量限制、但 CDN / 隧道 / SNI 偷自己
+	// 节点在当前内核下认不回真实 IP 时的诚实警告（空 = 无警告）。
+	UserIPLimitWarn string `json:"user_ip_limit_warn,omitempty"`
 }
 
 // ---- 换算 ----
@@ -471,6 +474,12 @@ func listUsers() UsersView {
 	limits := limitFiles()
 	speeds := loadSpeedStore()
 	userLimits := loadUserLimits().Users
+	for _, e := range userLimits {
+		if e != nil && e.IPLimit > 0 {
+			view.UserIPLimitWarn = userIPLimitWarn()
+			break
+		}
+	}
 	// 到量被停用的用户已经不在入站里，也要列出来，才能解除
 	var extra []string
 	for u := range limits {

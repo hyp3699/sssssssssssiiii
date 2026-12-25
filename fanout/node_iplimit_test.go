@@ -605,3 +605,64 @@ func TestIPLimitPollIntervalAndIdleSkip(t *testing.T) {
 		t.Fatalf("清掉限制后不应再拉 clash_api，实际共 %d 次", got)
 	}
 }
+
+// ShadowTLS 节点：节点级设备连接数量上限与省份白名单都被拦并说明原因
+// （detour 改写入站 tag，按该节点 tag 不生效；用户级上限仍可用）。
+func TestShadowTLSNodeLimitsBlocked(t *testing.T) {
+	lp := setupExpiryUser(t)
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	writeTestShadowTLSNode(t, lp, 22411)
+
+	for _, n := range []*node{
+		{Kind: "shadowtls", Protocol: "shadowtls"},
+		{Kind: "shadowtls"},
+		{Protocol: "shadowtls"},
+	} {
+		got := nodeIPLimitBlockReason(n)
+		if !strings.Contains(got, "ShadowTLS") || !strings.Contains(got, "detour") ||
+			!strings.Contains(got, "用户级") || !strings.Contains(got, "省份") {
+			t.Errorf("ShadowTLS 应被拦并说明原因，实际 %q", got)
+		}
+	}
+	if err := setNodeIPLimit("shadowtls-1.json", 2); err == nil ||
+		!strings.Contains(err.Error(), "ShadowTLS") || !strings.Contains(err.Error(), "用户级") {
+		t.Fatalf("ShadowTLS 设节点上限应报错，实际 %v", err)
+	}
+	if got := nodeIPLimitOf("shadowtls-1.json"); got != 0 {
+		t.Fatalf("被拦后不应落盘节点上限: %d", got)
+	}
+	if err := setNodeProvinces("shadowtls-1.json", []string{"广东"}); err == nil ||
+		!strings.Contains(err.Error(), "ShadowTLS") {
+		t.Fatalf("ShadowTLS 设省份白名单应报错，实际 %v", err)
+	}
+	if got := nodeAllowedProvincesOf("shadowtls-1.json"); len(got) != 0 {
+		t.Fatalf("被拦后不应落盘省份白名单: %v", got)
+	}
+	// 关闭（0 / 空）永远允许，不产生假限制。
+	if err := setNodeIPLimit("shadowtls-1.json", 0); err != nil {
+		t.Fatalf("关闭节点上限应允许: %v", err)
+	}
+	if err := setNodeProvinces("shadowtls-1.json", nil); err != nil {
+		t.Fatalf("关闭省份白名单应允许: %v", err)
+	}
+	// 节点列表/详情把阻止原因同时暴露在 ip_limit_block 与 province_limit_block。
+	mux := newAdminMux()
+	_, out := callAPI(t, mux, http.MethodGet, "/api/nodes", "")
+	nodes, _ := out["nodes"].([]any)
+	found := false
+	for _, raw := range nodes {
+		m, _ := raw.(map[string]any)
+		if m["file"] == "shadowtls-1.json" {
+			found = true
+			if b, _ := m["ip_limit_block"].(string); !strings.Contains(b, "ShadowTLS") {
+				t.Errorf("列表 ip_limit_block 应含 ShadowTLS 说明: %v", m["ip_limit_block"])
+			}
+			if b, _ := m["province_limit_block"].(string); !strings.Contains(b, "ShadowTLS") {
+				t.Errorf("列表 province_limit_block 应含 ShadowTLS 说明: %v", m["province_limit_block"])
+			}
+		}
+	}
+	if !found {
+		t.Fatal("节点列表应包含 shadowtls-1.json")
+	}
+}

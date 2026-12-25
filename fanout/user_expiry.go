@@ -234,6 +234,14 @@ func nodeIPLimitBlockReason(n *node) string {
 		// 与「节点总 IP 上限」不是一回事，不能拿来冒充。
 		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点设备连接数量上限不支持"
 	}
+	if n.Protocol == "shadowtls" || n.Kind == "shadowtls" {
+		// ShadowTLS 入站 detour 到内层 SS 入站，真实流量由内层 SS 的
+		// 入站 tag 承载（见 nodes_shadowtls.go）：limiter 的 inbound /
+		// inbound_ip_limits / inbound_allowed_provinces 都按入站 tag 匹配，
+		// 按 ShadowTLS 节点自己的 tag 判定不会命中，设了也不生效。
+		// 用户级设备连接数量上限按 auth_user 判，不受影响。
+		return "ShadowTLS 通过 detour 改写入站 tag，节点级设备连接数量上限与省份白名单无法按该节点 tag 生效（用户级设备连接数量上限仍可用）"
+	}
 	var reasons []string
 	if nodeBehindProxy(n) {
 		// CDN / 固定隧道 / cf 临时隧道（含非专用入站经 API 启的

@@ -453,3 +453,79 @@ func TestNodeIPLimitWarn(t *testing.T) {
 		}
 	}
 }
+
+// 用户级设备连接数量限制挂在 CDN / 隧道 / SNI 偷自己节点上的诚实警告：
+// 旧内核认不回真实 IP 时给出警告；新内核支持还原后不警告也不阻断；
+// 传输带不了还原字段的 CDN 节点新内核下仍警告。/api/users 只在有用户
+// 启用用户级 ip_limit 时带上警告。
+func TestUserIPLimitWarnOnProxyNodes(t *testing.T) {
+	lp, _ := setupPanel(t)
+	cdn := &node{Kind: "vless-ws", Transport: "ws", Protocol: "vless", CDNDomains: []string{"cdn.example.com"}}
+	tunnel := &node{Kind: "vless-ws", Transport: "ws", Protocol: "vless", Quick: true}
+	sni := &node{Kind: "vless-reality", Protocol: "vless", SelfSteal: true, SelfStealMode: selfStealModeSNI,
+		Tag: "vless-reality-1", File: "vless-reality-1.json"}
+	direct := &node{Kind: "vless-reality", Protocol: "vless"}
+	tcpCDN := &node{Kind: "vless-tcp", Transport: "tcp", Protocol: "vless", CDNDomains: []string{"cdn.example.com"}}
+
+	writeFakeKernel(t, lp, "bandwidth-limiter")
+	if w := userIPLimitWarnFor([]*node{direct}); w != "" {
+		t.Errorf("直连节点不应警告: %q", w)
+	}
+	if w := userIPLimitWarnFor([]*node{cdn, direct}); !strings.Contains(w, "CDN") ||
+		!strings.Contains(w, "Cloudflare") || !strings.Contains(w, "127.0.0.1") ||
+		!strings.Contains(w, "trusted_source_header") || !strings.Contains(w, "误拒") {
+		t.Errorf("旧内核 CDN 节点应警告来源 IP 可能误拒/误并: %q", w)
+	}
+	if w := userIPLimitWarnFor([]*node{tunnel}); !strings.Contains(w, "cf 临时隧道") || !strings.Contains(w, "127.0.0.1") {
+		t.Errorf("旧内核隧道节点应警告 127.0.0.1: %q", w)
+	}
+	if w := userIPLimitWarnFor([]*node{sni}); !strings.Contains(w, "SNI") ||
+		!strings.Contains(w, "PROXY protocol") || !strings.Contains(w, "127.0.0.1") {
+		t.Errorf("旧内核 SNI 偷自己节点应警告 127.0.0.1: %q", w)
+	}
+	if w := userIPLimitWarnFor([]*node{cdn, sni}); !strings.Contains(w, "CDN") || !strings.Contains(w, "SNI") {
+		t.Errorf("CDN + SNI 应合并警告: %q", w)
+	}
+
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	if w := userIPLimitWarnFor([]*node{cdn}); !strings.Contains(w, "trusted_source_header") {
+		t.Errorf("中间版 CDN 仍应警告: %q", w)
+	}
+
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	for _, n := range []*node{cdn, tunnel, sni, direct} {
+		if w := userIPLimitWarnFor([]*node{n}); w != "" {
+			t.Errorf("新内核已支持还原，%s 不应警告: %q", n.Kind, w)
+		}
+	}
+	if w := userIPLimitWarnFor([]*node{tcpCDN}); !strings.Contains(w, "带不了") {
+		t.Errorf("tcp 传输 CDN 节点新内核也应警告: %q", w)
+	}
+
+	// /api/users 集成：有用户启用 ip_limit + 旧内核 CDN 节点才带警告。
+	writeFakeKernel(t, lp, "bandwidth-limiter")
+	wsNode := `{"inbounds":[{"type":"vless","tag":"vless-ws-1","listen":"::","listen_port":23456,` +
+		`"users":[{"name":"alice","uuid":"11111111-2222-3333-4444-555555555555"}],` +
+		`"transport":{"type":"ws","path":"/alicepath"}}]}`
+	writeTestNode(t, lp, "vless-ws-1.json", wsNode)
+	cdnLink := "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?security=tls&sni=cdn.example.com&type=ws&host=cdn.example.com&path=/alicepath#%F0%9F%8C%90_vless-ws_cdn\n"
+	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"), []byte(cdnLink), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st := &userLimitStore{Users: map[string]*userLimitEntry{"alice": {IPLimit: 2}},
+		Nodes: map[string]int{}, NodeProvinces: map[string][]string{}}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	view := listUsers()
+	if !strings.Contains(view.UserIPLimitWarn, "CDN") || !strings.Contains(view.UserIPLimitWarn, "trusted_source_header") {
+		t.Fatalf("有用户级上限 + 旧内核 CDN 节点时 /api/users 应带警告: %+v", view)
+	}
+	st.Users = map[string]*userLimitEntry{}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if view := listUsers(); view.UserIPLimitWarn != "" {
+		t.Fatalf("没有用户启用用户级上限时不应警告: %+v", view)
+	}
+}

@@ -6316,6 +6316,17 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     '弹窗有到期/设备连接数量输入与保存/清除按钮');
   const appJsExp = fs.readFileSync('web/app.js', 'utf8');
   assert(appJsExp.includes("userPost('/api/users/limit'"), '保存到期/设备连接数量走 /api/users/limit');
+  // 用户级设备连接数量挂在 CDN / 隧道 / SNI 节点上的诚实警告（旧内核）：
+  // 用户列表与弹窗提示都显示。
+  vm.runInContext('users = ' + JSON.stringify({ users: [{
+    name: 'carol', inbounds: [], missing: true, total: 0, period_total: 0, rules: 0,
+    expire_at: '2026-12-01', expired: true, days_left: 0, ip_limit: 2, online_ips: ['1.1.1.1'],
+  }], traffic_ready: true, speed_ready: true,
+  user_ip_limit_warn: '警告：已有用户启用设备连接数量上限，但节点开了 CDN，当前内核不支持真实 IP 还原（trusted_source_header）' }), ctx);
+  ctx.renderUsers();
+  assert(el('#users').innerHTML.includes('警告：已有用户启用设备连接数量上限'), '用户列表显示设备连接数量警告');
+  ctx.fillUser();
+  assert(el('#uexpcur').textContent.includes('警告：已有用户启用设备连接数量上限'), '用户弹窗设备连接数量提示显示警告');
 }
 
 // ---- v1.7.63：自签指纹展示 / 添加节点缺项 / 分组折叠卡片 ----

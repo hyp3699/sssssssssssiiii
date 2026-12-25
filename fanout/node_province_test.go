@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -203,6 +205,7 @@ func setupProvinceTest(t *testing.T) panelLayout {
 		provinceOnlineCacheTTL = oldMaxTtl
 		setProvinceLastErr("")
 		setProvinceLastWarn("")
+		resetProvinceLastSource()
 		invalidateProvinceDBCache()
 		resetProvinceOnline()
 	})
@@ -211,6 +214,7 @@ func setupProvinceTest(t *testing.T) panelLayout {
 	resetProvinceOnline()
 	setProvinceLastErr("")
 	setProvinceLastWarn("")
+	resetProvinceLastSource()
 	invalidateProvinceDBCache()
 	return lp
 }
@@ -576,7 +580,7 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 
 	// 2e) 旧库是 FCPDB2（无 IPv6 表）且 IPv6 拉取失败 → 成功，IPv6 表为空（
 	// IPv6 暂走在线复核）并带 warning
-	legacy2 := encodeProvinceDBLegacy(provinceDBMagicV2, time.Now(), time.Now(), []provinceRange{
+	legacy2 := encodeProvinceDBLegacy(provinceDBMagicV2, time.Now(), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), []provinceRange{
 		{start: ip4(1, 0, 0, 0), end: ip4(1, 0, 0, 255), prov: 0},
 		{start: ip4(2, 0, 0, 0), end: ip4(2, 0, 0, 255), prov: 1},
 	})
@@ -614,7 +618,7 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 		bigRanges = append(bigRanges, provinceRange{start: 100 + i*2, end: 101 + i*2, prov: 0})
 	}
 	if err := os.WriteFile(provinceDBPath(), encodeProvinceDB(provinceDBContent{
-		updated: time.Now(), built4: time.Now(), ranges4: bigRanges,
+		updated: time.Now(), built4: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), ranges4: bigRanges,
 	}), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -675,6 +679,9 @@ func TestProvinceDBRefreshRejectsBadData(t *testing.T) {
 func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 	setupProvinceTest(t)
 	installSampleDB(t)
+	oldAllowAPI := provinceOnlineAllowHTTPIPAPI
+	provinceOnlineAllowHTTPIPAPI = false
+	t.Cleanup(func() { provinceOnlineAllowHTTPIPAPI = oldAllowAPI })
 
 	var mu sync.Mutex
 	clock := time.Date(2026, 12, 24, 22, 0, 0, 0, time.Local)
@@ -843,7 +850,31 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 		t.Fatalf("美国 IP 就算勾满 34 省也应踢: %v %q", kick, reason)
 	}
 
-	// 第一个源失败 → 第二个源（ip-api.com）兜底成功
+	// 6.6.6.6：第一个源 ipwho.is 返回 success=false → 默认关闭的 ip-api.com 不请求，
+	// 在线复核失败按 fail-open 放行（不把客户端公网 IP 明文发给 http 源）。
+	mu.Lock()
+	apiBefore66, whoBefore66 := apiCalls, whoCalls
+	mu.Unlock()
+	if kick, _ := provinceVerdict("6.6.6.6", []string{"广东"}); kick {
+		t.Fatal("未命中首轮应放行")
+	}
+	waitProvinceCond(t, func() bool { _, hit := onlineCacheGet("6.6.6.6", clock); return hit })
+	if kick, _ := provinceVerdict("6.6.6.6", []string{"北京"}); kick {
+		t.Fatal("默认不启用 ip-api.com：ipwho 无结果应 fail-open 放行")
+	}
+	time.Sleep(30 * time.Millisecond)
+	mu.Lock()
+	if apiCalls != apiBefore66 {
+		t.Fatalf("默认不应请求明文 http://ip-api.com: apiCalls %d → %d", apiBefore66, apiCalls)
+	}
+	if whoCalls != whoBefore66+1 {
+		t.Fatalf("默认应只请求一次 https ipwho.is: whoCalls %d → %d", whoBefore66, whoCalls)
+	}
+	mu.Unlock()
+	// 显式开启 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI 后，ipwho 失败才由 ip-api.com 兜底。
+	provinceOnlineAllowHTTPIPAPI = true
+	resetProvinceOnline()
+	clock = clock.Add(time.Minute)
 	if kick, _ := provinceVerdict("6.6.6.6", []string{"广东"}); kick {
 		t.Fatal("未命中首轮应放行")
 	}
@@ -854,15 +885,23 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 	if kick, _ := provinceVerdict("6.6.6.6", []string{"北京"}); !kick {
 		t.Fatal("ip-api 兜底查出广东、允许北京应踢")
 	}
+	mu.Lock()
+	if apiCalls != apiBefore66+1 {
+		mu.Unlock()
+		t.Fatalf("显式开启后应请求 ip-api 兜底一次: apiCalls=%d", apiCalls)
+	}
+	mu.Unlock()
+	provinceOnlineAllowHTTPIPAPI = false
+	resetProvinceOnline()
 
 	// 在线失败：fail-open 放行，失败缓存 5 分钟（期间不重复查），过期后再查
+	mu.Lock()
+	whoBeforeFail := whoCalls
+	mu.Unlock()
 	if kick, _ := provinceVerdict("8.8.4.4", []string{"广东"}); kick {
 		t.Fatal("未命中首轮应放行")
 	}
 	waitProvinceCond(t, func() bool { _, hit := onlineCacheGet("8.8.4.4", clock); return hit })
-	mu.Lock()
-	apiBefore := apiCalls
-	mu.Unlock()
 	if kick, _ := provinceVerdict("8.8.4.4", []string{"广东"}); kick {
 		t.Fatal("在线失败应放行（fail-open）")
 	}
@@ -871,8 +910,9 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 	}
 	time.Sleep(30 * time.Millisecond)
 	mu.Lock()
-	if apiCalls != apiBefore {
-		t.Fatalf("失败缓存 5 分钟内不应重复查询: %d → %d", apiBefore, apiCalls)
+	if whoCalls != whoBeforeFail+1 {
+		mu.Unlock()
+		t.Fatalf("失败缓存 5 分钟内不应重复查询: whoCalls %d → %d", whoBeforeFail, whoCalls)
 	}
 	mu.Unlock()
 	clock = clock.Add(6 * time.Minute)
@@ -882,7 +922,7 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 	waitProvinceCond(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return apiCalls > apiBefore
+		return whoCalls > whoBeforeFail+1
 	})
 	waitProvinceCond(t, func() bool { _, hit := onlineCacheGet("8.8.4.4", clock); return hit })
 
@@ -930,7 +970,6 @@ func TestProvinceOnlineFallbackAndCache(t *testing.T) {
 		defer mu.Unlock()
 		return whoCalls == beforeWho+2
 	})
-	_ = apiBefore
 
 	// 缓存上限淘汰：最旧到期的一条被删
 	oldMax := provinceOnlineCacheMax
@@ -1445,6 +1484,20 @@ func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
 	if !fake.has(lp.Bin + " check") {
 		t.Error("重建后应跑 sing-box check 再 reload")
 	}
+	// 重载失败透传：check 失败导致 syncLimiterAndReload 报错时，刷新本身
+	// 仍成功（文件已更新），但 status.warning 要带上重载失败原因。
+	fake.fail = []string{lp.Bin + " check"}
+	st2, err := refreshProvinceDB(context.Background())
+	fake.fail = nil
+	if err != nil {
+		t.Fatalf("重载失败不应把已更新的文件判成刷新失败: %v", err)
+	}
+	if !strings.Contains(st2.Warning, "离线库已更新，但重载内核失败") {
+		t.Fatalf("warning 应透传重载失败: %+v", st2)
+	}
+	if !strings.Contains(getProvinceLastWarn(), "重载内核失败") {
+		t.Fatalf("provinceLastWarn 应保留重载失败信息: %q", getProvinceLastWarn())
+	}
 }
 
 // 下载源清单体检：URL 指向正确文件名、无重复、域名数量足够（多备几个不同
@@ -1462,8 +1515,8 @@ func TestProvinceDBSourcesSanity(t *testing.T) {
 			}
 			seen[raw] = true
 			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-				t.Errorf("%s 源 %q URL 无效", name, raw)
+			if err != nil || u.Host == "" || u.Scheme != "https" {
+				t.Errorf("%s 源 %q 必须是 https:// 且域名有效", name, raw)
 				continue
 			}
 			hosts[u.Host] = true
@@ -1474,4 +1527,344 @@ func TestProvinceDBSourcesSanity(t *testing.T) {
 	}
 	check("IPv4", provinceDBSources, "ip2region_v4.xdb", 8)
 	check("IPv6", provinceDBSourcesV6, "ip2region_v6.xdb", 6)
+}
+
+// 畸形/截断输入：解析与解码只返回 error，绝不 panic。覆盖 endPtr == len-1、
+// startPtr == len-2、超大 dptr、dlen=0、截断、非法 ip_version 等。
+func TestProvinceDBMalformedInputsNoPanic(t *testing.T) {
+	v4 := sampleProvinceXDB(t)
+	idxOff4 := int(binary.LittleEndian.Uint32(v4[8:12]))
+	v6 := sampleProvinceXDB6(t)
+	idxOff6 := int(binary.LittleEndian.Uint32(v6[8:12]))
+	mut4 := func(f func(b []byte)) []byte {
+		b := append([]byte(nil), v4...)
+		f(b)
+		return b
+	}
+	mut6 := func(f func(b []byte)) []byte {
+		b := append([]byte(nil), v6...)
+		f(b)
+		return b
+	}
+	cases4 := []struct {
+		name string
+		blob []byte
+	}{
+		{"v4 endPtr=len-1", mut4(func(b []byte) {
+			// startPtr 与 endPtr 差 14（段大小），count=2，最后一段从 len-1 开始
+			binary.LittleEndian.PutUint32(b[12:16], uint32(len(b)-1))
+			binary.LittleEndian.PutUint32(b[8:12], uint32(len(b)-15))
+		})},
+		{"v4 startPtr=len-2", mut4(func(b []byte) {
+			binary.LittleEndian.PutUint32(b[8:12], uint32(len(b)-2))
+			binary.LittleEndian.PutUint32(b[12:16], uint32(len(b)-1))
+		})},
+		{"v4 dptr huge", mut4(func(b []byte) { binary.LittleEndian.PutUint32(b[idxOff4+10:], 0xfffffff0) })},
+		{"v4 dlen zero", mut4(func(b []byte) { binary.LittleEndian.PutUint16(b[idxOff4+8:], 0) })},
+		{"v4 endPtr wrap", mut4(func(b []byte) { binary.LittleEndian.PutUint32(b[12:16], 0xffffffff) })},
+		{"v4 startPtr zero", mut4(func(b []byte) { binary.LittleEndian.PutUint32(b[8:12], 0) })},
+		{"v4 startPtr huge", mut4(func(b []byte) { binary.LittleEndian.PutUint32(b[8:12], 0xffffffff) })},
+		{"v4 truncated last byte", v4[:len(v4)-1]},
+		{"v4 truncated half", v4[:len(v4)/2]},
+		{"v4 empty", []byte{}},
+		{"v4 ip_version 6", mut4(func(b []byte) { binary.LittleEndian.PutUint16(b[16:18], 6) })},
+		{"v4 ip_version 5", mut4(func(b []byte) { binary.LittleEndian.PutUint16(b[16:18], 5) })},
+		{"v4 version 9", mut4(func(b []byte) { binary.LittleEndian.PutUint16(b[0:2], 9) })},
+	}
+	for _, c := range cases4 {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: parseIP2RegionXDB 不应 panic: %v", c.name, r)
+				}
+			}()
+			if r, _, err := parseIP2RegionXDB(c.blob); err == nil {
+				t.Errorf("%s: 应返回 error，实际 ranges=%d", c.name, len(r))
+			}
+		}()
+	}
+	cases6 := []struct {
+		name string
+		blob []byte
+	}{
+		{"v6 endPtr=len-1", mut6(func(b []byte) {
+			// 差 38（段大小），count=2，最后一段从 len-1 开始
+			binary.LittleEndian.PutUint32(b[12:16], uint32(len(b)-1))
+			binary.LittleEndian.PutUint32(b[8:12], uint32(len(b)-39))
+		})},
+		{"v6 startPtr=len-2", mut6(func(b []byte) {
+			binary.LittleEndian.PutUint32(b[8:12], uint32(len(b)-2))
+			binary.LittleEndian.PutUint32(b[12:16], uint32(len(b)-1))
+		})},
+		{"v6 dptr huge", mut6(func(b []byte) { binary.LittleEndian.PutUint32(b[idxOff6+34:], 0xfffffff0) })},
+		{"v6 dlen zero", mut6(func(b []byte) { binary.LittleEndian.PutUint16(b[idxOff6+32:], 0) })},
+		{"v6 endPtr wrap", mut6(func(b []byte) { binary.LittleEndian.PutUint32(b[12:16], 0xffffffff) })},
+		{"v6 startPtr huge", mut6(func(b []byte) { binary.LittleEndian.PutUint32(b[8:12], 0xffffffff) })},
+		{"v6 truncated last byte", v6[:len(v6)-1]},
+		{"v6 truncated half", v6[:len(v6)/2]},
+		{"v6 empty", []byte{}},
+		{"v6 ip_version 4", mut6(func(b []byte) { binary.LittleEndian.PutUint16(b[16:18], 4) })},
+		{"v6 ip_version 0", mut6(func(b []byte) { binary.LittleEndian.PutUint16(b[16:18], 0) })},
+		{"v6 version 9", mut6(func(b []byte) { binary.LittleEndian.PutUint16(b[0:2], 9) })},
+	}
+	for _, c := range cases6 {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: parseIP2RegionXDB6 不应 panic: %v", c.name, r)
+				}
+			}()
+			if r, _, err := parseIP2RegionXDB6(c.blob); err == nil {
+				t.Errorf("%s: 应返回 error，实际 ranges=%d", c.name, len(r))
+			}
+		}()
+	}
+	// 索引尾部附近的每一种截断长度都只能报错/返回，不能 panic。
+	for n := len(v4) - 30; n <= len(v4); n++ {
+		if n < 0 {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("v4 截断到 %d 不应 panic: %v", n, r)
+				}
+			}()
+			_, _, _ = parseIP2RegionXDB(v4[:n])
+		}()
+	}
+	for n := len(v6) - 50; n <= len(v6); n++ {
+		if n < 0 {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("v6 截断到 %d 不应 panic: %v", n, r)
+				}
+			}()
+			_, _, _ = parseIP2RegionXDB6(v6[:n])
+		}()
+	}
+
+	// 离线库解码：任意截断/计数异常只能报错，不能 panic。
+	base := encodeProvinceDB(provinceDBContent{updated: time.Now(), built4: time.Now(),
+		ranges4: []provinceRange{{start: 1, end: 2, prov: 0}},
+		ranges6: []provinceRangeV6{{start: ip6("240e::"), end: ip6("240e::ffff"), prov: 0}}})
+	for n := 0; n <= len(base); n++ {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("decodeProvinceDB 截断到 %d 不应 panic: %v", n, r)
+				}
+			}()
+			_, _ = decodeProvinceDB(base[:n])
+		}()
+	}
+	dbCases := []struct {
+		name string
+		blob []byte
+	}{
+		{"db count4 zero", func() []byte { b := append([]byte(nil), base...); binary.BigEndian.PutUint32(b[31:35], 0); return b }()},
+		{"db count4 huge", func() []byte {
+			b := append([]byte(nil), base...)
+			binary.BigEndian.PutUint32(b[31:35], 0xffffffff)
+			return b
+		}()},
+		{"db count6 huge", func() []byte {
+			b := append([]byte(nil), base...)
+			binary.BigEndian.PutUint32(b[35:39], 0xffffffff)
+			return b
+		}()},
+		{"db count4 over max", func() []byte {
+			b := append([]byte(nil), base...)
+			binary.BigEndian.PutUint32(b[31:35], provinceDBMaxCount+1)
+			return b
+		}()},
+	}
+	for _, c := range dbCases {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: decodeProvinceDB 不应 panic: %v", c.name, r)
+				}
+			}()
+			if _, err := decodeProvinceDB(c.blob); err == nil {
+				t.Errorf("%s: 应返回 error", c.name)
+			}
+		}()
+	}
+}
+
+// built 防回滚：IPv4 新库旧超过 1 天→拒绝替换、旧文件不动；IPv6 回滚→
+// 保留旧 IPv6 段表并记 warning，不清楚掉旧表。
+func TestProvinceDBRollbackRejected(t *testing.T) {
+	setupProvinceTest(t)
+	newer := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	writeOld := func(built4, built6 time.Time) {
+		t.Helper()
+		blob := encodeProvinceDB(provinceDBContent{updated: newer, built4: built4, built6: built6,
+			ranges4: []provinceRange{{start: ip4(1, 0, 0, 0), end: ip4(1, 0, 0, 255), prov: 0}},
+			ranges6: []provinceRangeV6{{start: ip6("240e:1::"), end: ip6("240e:1::ffff"), prov: 0}}})
+		if err := os.WriteFile(provinceDBPath(), blob, 0600); err != nil {
+			t.Fatal(err)
+		}
+		bumpModTime(t, provinceDBPath())
+		if cur := provinceDBCurrent(); !cur.loaded || len(cur.ranges) != 1 || len(cur.rangesV6) != 1 {
+			t.Fatalf("旧库应加载: %+v", cur)
+		}
+	}
+	provinceFetch = sampleProvinceFetch(t)
+
+	// IPv4 回滚：旧库 built4 = 2026-12-25，样本 built4 = 2026-12-22，早超过 1 天。
+	writeOld(newer, newer)
+	before, err := os.ReadFile(provinceDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := refreshProvinceDB(context.Background()); err == nil || !strings.Contains(err.Error(), "回滚") {
+		t.Fatalf("IPv4 回滚应被拒绝，实际 %v", err)
+	}
+	after, _ := os.ReadFile(provinceDBPath())
+	if !bytes.Equal(before, after) {
+		t.Fatal("回滚被拒后旧库文件不应改动")
+	}
+	if cur := provinceDBCurrent(); len(cur.ranges) != 1 || len(cur.rangesV6) != 1 {
+		t.Fatalf("旧库应保留: %+v", cur)
+	}
+
+	// IPv6 回滚：旧库 v4 较旧（接受样本 12-22），旧库 v6 较新（样本 12-17 回滚）→
+	// 刷新成功，IPv4 更新，IPv6 保留旧表并记 warning。
+	writeOld(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), newer)
+	st, err := refreshProvinceDB(context.Background())
+	if err != nil {
+		t.Fatalf("仅 IPv6 回滚应部分刷新成功: %v", err)
+	}
+	if !strings.Contains(st.Warning, "回滚") || !strings.Contains(st.Warning, "沿用旧 IPv6 段表") {
+		t.Fatalf("IPv6 回滚应记 warning 并沿用旧表: %+v", st)
+	}
+	if st.Count != 6 || st.CountV6 != 1 || st.ForeignCountV6 != 0 {
+		t.Fatalf("IPv4 应更新为样本 6 段、IPv6 应保留旧 1 段: %+v", st)
+	}
+	if cur := provinceDBCurrent(); len(cur.rangesV6) != 1 || compareIP16(cur.rangesV6[0].start, ip6("240e:1::")) != 0 {
+		t.Fatalf("旧 IPv6 表应原样保留: %+v", cur.rangesV6)
+	}
+	if st.SourceV4 == "" || st.SourceV6 != "" {
+		t.Fatalf("来源记录不对: %+v", st)
+	}
+}
+
+// 下载源强制 https：非 https 源不进入 fetch，明确报错。
+func TestProvinceDBSourcesHTTPSOnlyRejected(t *testing.T) {
+	setupProvinceTest(t)
+	oldSources4, oldSources6 := provinceDBSources, provinceDBSourcesV6
+	oldFetch := provinceFetch
+	oldAllowAPI := provinceOnlineAllowHTTPIPAPI
+	t.Cleanup(func() {
+		provinceDBSources, provinceDBSourcesV6 = oldSources4, oldSources6
+		provinceFetch = oldFetch
+		provinceOnlineAllowHTTPIPAPI = oldAllowAPI
+	})
+	called := 0
+	provinceFetch = func(ctx context.Context, src string) ([]byte, error) {
+		called++
+		return nil, fmt.Errorf("不应被调用")
+	}
+	provinceDBSources = []string{"http://example.com/ip2region_v4.xdb"}
+	provinceDBSourcesV6 = []string{"http://example.com/ip2region_v6.xdb"}
+	if _, _, _, err := fetchProvinceRangesV4(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("非 HTTPS IPv4 源应被拒绝，实际 %v", err)
+	}
+	if _, _, _, err := fetchProvinceRangesV6(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("非 HTTPS IPv6 源应被拒绝，实际 %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("非 HTTPS 源不应进入 fetch（called=%d）", called)
+	}
+	if _, err := defaultProvinceFetch(context.Background(), "http://example.com/x.xdb"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("defaultProvinceFetch 应拒绝非 HTTPS: %v", err)
+	}
+	provinceOnlineAllowHTTPIPAPI = false
+	if _, err := defaultProvinceOnlineFetch(context.Background(), "http://ip-api.com/json/1.1.1.1"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("默认应拒绝明文 ip-api: %v", err)
+	}
+	// http:// 但目标不是 ip-api 的也不允（即使开了开关）。
+	provinceOnlineAllowHTTPIPAPI = true
+	if _, err := defaultProvinceOnlineFetch(context.Background(), "http://example.com/geo"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("开启开关也只应放行 ip-api.com: %v", err)
+	}
+}
+
+// 成功刷新后状态记录来源域名（source_v4 / source_v6）。
+func TestProvinceDBSourceStatus(t *testing.T) {
+	setupProvinceTest(t)
+	installSampleDB(t)
+	st := provinceDBStatusNow()
+	if st.SourceV4 != "cdn.jsdelivr.net" || st.SourceV6 != "raw.githubusercontent.com" {
+		t.Fatalf("应记录首选源域名: %+v", st)
+	}
+	_, out := callAPI(t, newAdminMux(), http.MethodGet, "/api/nodes", "")
+	db, _ := out["province_db"].(map[string]any)
+	if db["source_v4"] != "cdn.jsdelivr.net" || db["source_v6"] != "raw.githubusercontent.com" {
+		t.Fatalf("/api/nodes 的 province_db 应含来源域名: %+v", db)
+	}
+}
+
+// 后台自动刷新：panic 被 recover 不会把进程带崩，写入 last_error，
+// 失败后至少退避 1 小时（期间不重复拉取），退避过后正常刷新成功。
+func TestMaybeAutoRefreshRecoversAndBacksOff(t *testing.T) {
+	setupProvinceTest(t)
+	provinceAutoRefreshGate.mu.Lock()
+	provinceAutoRefreshGate.last = time.Time{}
+	provinceAutoRefreshGate.mu.Unlock()
+	t.Cleanup(func() {
+		provinceAutoRefreshGate.mu.Lock()
+		provinceAutoRefreshGate.last = time.Time{}
+		provinceAutoRefreshGate.mu.Unlock()
+		setProvinceLastErr("")
+	})
+	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{},
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东"}}}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	provinceFetch = func(ctx context.Context, src string) ([]byte, error) {
+		calls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		panic("boom-xdb")
+	}
+	t0 := time.Now()
+	maybeAutoRefreshProvinceDB()
+	waitProvinceCond(t, func() bool { return strings.Contains(getProvinceLastErr(), "boom-xdb") })
+	if !strings.Contains(getProvinceLastErr(), "异常") {
+		t.Fatalf("panic 应被恢复并记到 last_error: %q", getProvinceLastErr())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("应只尝试一个源就 panic: %d", calls.Load())
+	}
+	provinceAutoRefreshGate.mu.Lock()
+	last := provinceAutoRefreshGate.last
+	provinceAutoRefreshGate.mu.Unlock()
+	if last.Sub(t0) < 10*time.Millisecond || time.Since(last) > time.Second {
+		t.Fatalf("失败后应从失败结束时刻重新计退避：t0=%v last=%v", t0, last)
+	}
+	if pathExists(provinceDBPath()) {
+		t.Fatal("panic 后不应写出损坏的离线库")
+	}
+	maybeAutoRefreshProvinceDB()
+	time.Sleep(60 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("退避期内不应重复拉取: calls=%d", calls.Load())
+	}
+	// 模拟退避 1 小时已到：清零 gate 后正常源刷新成功。
+	provinceAutoRefreshGate.mu.Lock()
+	provinceAutoRefreshGate.last = time.Time{}
+	provinceAutoRefreshGate.mu.Unlock()
+	provinceFetch = sampleProvinceFetch(t)
+	maybeAutoRefreshProvinceDB()
+	waitProvinceCond(t, func() bool {
+		cur := provinceDBCurrent()
+		return cur.loaded && len(cur.ranges) == 6 && len(cur.rangesV6) == 6
+	})
 }

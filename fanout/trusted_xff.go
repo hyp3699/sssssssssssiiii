@@ -306,6 +306,74 @@ func nodeTrustedSourceCapable(n *node) bool {
 	return xffTransportTypes[n.Transport] || n.Protocol == "naive"
 }
 
+// userIPLimitWarnFor 用户级设备连接数量限制挂在 CDN / 隧道 / SNI 偷自己节点
+// 上的诚实警告（空 = 无警告）。用户级限制按来源 IP 计设备数，而当前内核
+// 缺少对应的真实 IP 还原能力时：CDN 节点的来源 IP 会是 Cloudflare 边缘
+// 地址、隧道节点是 127.0.0.1、SNI 分流偷自己是 127.0.0.1，可能把同一用户
+// 的多条边缘连接当成多台设备而误拒本人，也可能把不同用户误并；已支持新
+// 内核（trusted_source_header / PROXY protocol）且传输带得了还原字段的
+// 节点不受影响，不误报也不阻断。
+func userIPLimitWarnFor(nodes []*node) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	var proxyKinds []string
+	seenKind := map[string]bool{}
+	proxyUnfixable := false
+	sniNodes := []string{}
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if nodeBehindProxy(n) && (!nodeTrustedSourceCapable(n) || !trustedSourceReady()) {
+			if !nodeTrustedSourceCapable(n) {
+				proxyUnfixable = true
+			}
+			for _, k := range nodeProxyKinds(n) {
+				if !seenKind[k] {
+					seenKind[k] = true
+					proxyKinds = append(proxyKinds, k)
+				}
+			}
+		}
+		if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
+			label := n.Tag
+			if label == "" {
+				label = n.File
+			}
+			if label != "" {
+				sniNodes = append(sniNodes, label)
+			}
+		}
+	}
+	var parts []string
+	if len(proxyKinds) > 0 {
+		reason := "当前内核不支持真实 IP 还原（trusted_source_header）"
+		if proxyUnfixable {
+			reason = "其中部分传输带不了真实 IP 还原字段"
+		}
+		parts = append(parts, "节点开了 "+strings.Join(proxyKinds, " / ")+"，"+reason+
+			"，来源 IP 会按 Cloudflare 边缘 IP 或 127.0.0.1 计，可能误拒用户自己或误把不同用户并成同一台设备")
+	}
+	if len(sniNodes) > 0 {
+		parts = append(parts, "节点 "+strings.Join(sniNodes, "、")+" 开了 SNI 分流偷自己，当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 恒为 127.0.0.1，可能误拒用户自己")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "警告：已有用户启用设备连接数量上限，但" + strings.Join(parts, "；") +
+		"；在系统页更新 sing-box 内核后可解（同版本号也要重装最新包），直连节点不受影响"
+}
+
+// userIPLimitWarn 读当前所有节点后给出用户级限制警告（/api/users 展示用）。
+func userIPLimitWarn() string {
+	nodes, err := listNodes()
+	if err != nil || len(nodes) == 0 {
+		return ""
+	}
+	return userIPLimitWarnFor(nodes)
+}
+
 // nodeIPLimitWarn IP 限制的警告（空 = 无警告），两种：
 //  1. 存量已设上限、后来开了 CDN/隧道或 SNI 分流，但当前内核
 //     不支持还原真实 IP：限制记录还在、实际不生效，更新内核

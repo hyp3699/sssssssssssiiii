@@ -272,7 +272,9 @@ function renderUsers(){
     box.innerHTML = '<div class="empty small">配置目录里的入站还没有用户。</div>';
     return;
   }
-  box.innerHTML = list.map(u => {
+  const uipWarn = (users.user_ip_limit_warn && list.some(u => u.ip_limit))
+    ? '<div class="hintline">' + esc(users.user_ip_limit_warn) + '</div>' : '';
+  box.innerHTML = uipWarn + list.map(u => {
     const ins = u.missing
       ? '<span class="chip static miss" title="不在任何入站里（可能已到量停用）">不在入站</span>'
       : (u.inbounds || []).map(t => '<span class="chip static">' + esc(t) + '</span>').join('');
@@ -336,7 +338,8 @@ function fillUser(){
     + '　｜　' + (u.ip_limit
       ? '设备连接数量上限 ' + u.ip_limit + ((u.online_ips || []).length ? '，当前在线 ' + u.online_ips.join('、') : '')
       : '设备连接数量不限')
-    + (users.speed_ready ? '' : '　｜　当前内核不支持设备连接数量，需要 -xhttp-limiter 版 sing-box');
+    + (users.speed_ready ? '' : '　｜　当前内核不支持设备连接数量，需要 -xhttp-limiter 版 sing-box')
+    + ((u.ip_limit && users.user_ip_limit_warn) ? '　｜　' + users.user_ip_limit_warn : '');
   $('#uexpdel').disabled = !u.expire_at && !u.ip_limit;
 }
 

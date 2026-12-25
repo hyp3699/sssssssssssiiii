@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -1084,8 +1085,8 @@ func (c *halfCloseConn) CloseRead() error  { c.closeReads++; return nil }
 func (c *halfCloseConn) CloseWrite() error { c.closeWrites++; return nil }
 
 // TestIPLimitConnWrapperHalfClose: CloseRead / CloseWrite are passed
-// through when the underlying conn supports them, and are harmless
-// no-ops when it does not.
+// through when the underlying conn supports them, and report an error
+// (os.ErrInvalid) instead of faking success when it does not.
 func TestIPLimitConnWrapperHalfClose(t *testing.T) {
 	base, basePeer := net.Pipe()
 	defer basePeer.Close()
@@ -1109,11 +1110,11 @@ func TestIPLimitConnWrapperHalfClose(t *testing.T) {
 	plain, plainPeer := net.Pipe()
 	defer plainPeer.Close()
 	plainWrapped := wrapConnIPLimit(plain, func() {}, func() {})
-	if err := plainWrapped.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
-		t.Fatalf("CloseWrite on non-supporting conn = %v, want nil", err)
+	if err := plainWrapped.(interface{ CloseWrite() error }).CloseWrite(); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("CloseWrite on non-supporting conn = %v, want os.ErrInvalid", err)
 	}
-	if err := plainWrapped.(interface{ CloseRead() error }).CloseRead(); err != nil {
-		t.Fatalf("CloseRead on non-supporting conn = %v, want nil", err)
+	if err := plainWrapped.(interface{ CloseRead() error }).CloseRead(); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("CloseRead on non-supporting conn = %v, want os.ErrInvalid", err)
 	}
 }
 

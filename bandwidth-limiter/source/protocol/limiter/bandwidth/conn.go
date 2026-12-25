@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"sync"
 
 	"github.com/sagernet/sing-box/common/onclose"
@@ -189,19 +190,22 @@ func (conn *connWithIPLimitActivity) Close() error {
 
 // CloseRead / CloseWrite pass TCP half-close through to the wrapped
 // connection when it supports them, so wrapping for IP-limit activity
-// bookkeeping does not break half-close handling.
+// bookkeeping does not break half-close handling. When the underlying
+// connection does not support half-close, report os.ErrInvalid instead
+// of returning nil (a fake success would tell callers the write side
+// was shut down when nothing happened).
 func (conn *connWithIPLimitActivity) CloseRead() error {
 	if closeReader, isCloseReader := conn.Conn.(interface{ CloseRead() error }); isCloseReader {
 		return closeReader.CloseRead()
 	}
-	return nil
+	return os.ErrInvalid
 }
 
 func (conn *connWithIPLimitActivity) CloseWrite() error {
 	if closeWriter, isCloseWriter := conn.Conn.(interface{ CloseWrite() error }); isCloseWriter {
 		return closeWriter.CloseWrite()
 	}
-	return nil
+	return os.ErrInvalid
 }
 
 // ipLimitCopyBufferPool reuses the 32 KiB copy buffer for ReadFrom /
