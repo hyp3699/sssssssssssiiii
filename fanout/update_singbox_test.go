@@ -140,7 +140,7 @@ func TestCheckSingboxUpdate(t *testing.T) {
 		t.Errorf("同版本缺 fanout_proxy_protocol_v1 标记应提示重装，实际 has=%v reinstall=%v", st.HasUpdate, st.Reinstall)
 	}
 	// 标记齐全的同版本最新构建：不提示更新，但允许手动重装同版本。
-	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
+	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits inbound_allowed_provinces trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	st, err = checkSingboxUpdate()

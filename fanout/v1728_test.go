@@ -186,7 +186,7 @@ func TestV1728SameVersionRebuildOffered(t *testing.T) {
 		t.Error("同版本缺其余能力标记：应提示重装最新包")
 	}
 	// 标记齐全：不提示更新，但允许手动重装同版本。
-	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
+	if err := os.WriteFile(lp.Bin, []byte("inbound_ip_limits inbound_allowed_provinces trusted_source_header fanout_proxy_protocol_v1"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ = checkSingboxUpdate(); st.HasUpdate || !st.Reinstall {

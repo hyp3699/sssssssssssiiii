@@ -364,7 +364,7 @@ func proxyProtocolReady() bool { return kernelHas("fanout_proxy_protocol_v1") }
 // 探针标记，这里同步加上。
 func kernelMissingMarkers() bool {
 	return !visionEncSupported() || !connIPLimitReady() ||
-		!trustedSourceReady() || !proxyProtocolReady()
+		!provinceLimitReady() || !trustedSourceReady() || !proxyProtocolReady()
 }
 
 func fileContains(path string, needle []byte) bool {
