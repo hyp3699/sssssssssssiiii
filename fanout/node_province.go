@@ -1483,6 +1483,17 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 			warnMsg += "离线库已更新，但重载内核失败：" + rerr.Error()
 		}
 	}
+	// 端口级连接地区限制（nftables 集合/规则，见 port_province_nft.go）
+	// 同样读这份离线库：有启用的端口限制就按新库自动重建并原子重载。
+	if len(portAllowedProvinces()) > 0 {
+		if perr := syncAllPortProvinceNft(); perr != nil {
+			log.Printf("离线分省库更新后重建端口连接地区限制失败: %v", perr)
+			if warnMsg != "" {
+				warnMsg += "；"
+			}
+			warnMsg += "离线库已更新，但重建端口连接地区限制失败：" + perr.Error()
+		}
+	}
 	setProvinceLastWarn(warnMsg)
 	return provinceDBStatusNow(), nil
 }
@@ -1493,7 +1504,7 @@ var provinceAutoRefreshGate rateGate
 // maybeAutoRefreshProvinceDB 后台低频检查：有节点开了省份限制，且离线库没加载
 // 或超过 7 天没更新，就异步刷新（不阻塞轮询）。
 func maybeAutoRefreshProvinceDB() {
-	if len(nodeAllowedProvinces()) == 0 {
+	if len(nodeAllowedProvinces()) == 0 && len(portAllowedProvinces()) == 0 {
 		return
 	}
 	st := provinceDBStatusNow()

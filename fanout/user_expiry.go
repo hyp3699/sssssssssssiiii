@@ -106,6 +106,10 @@ type userLimitStore struct {
 	// NodeProvinces 是节点连接限制（中国省份白名单）：入站文件名 → 规范省份简称列表；
 	// 空/缺失 = 不限（见 node_province.go）。
 	NodeProvinces map[string][]string `json:"node_provinces,omitempty"`
+	// PortProvinces 是端口级连接地区限制（防火墙 nftables 层，按端口对任意服务
+	// 生效，与节点级 node_provinces 互相独立）：端口号字符串 → 规范省份简称列表；
+	// 空/缺失 = 不限（见 port_province_nft.go）。
+	PortProvinces map[string][]string `json:"port_provinces,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
 	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
 	// 缺失/false = 关闭，保持旧行为。
@@ -124,7 +128,7 @@ func userLimitsPath() string {
 var userLimitMu sync.Mutex
 
 func loadUserLimits() *userLimitStore {
-	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{}, NodeProvinces: map[string][]string{}}
+	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{}, NodeProvinces: map[string][]string{}, PortProvinces: map[string][]string{}}
 	blob, err := os.ReadFile(userLimitsPath())
 	if err != nil {
 		return st
@@ -137,6 +141,9 @@ func loadUserLimits() *userLimitStore {
 	}
 	if st.NodeProvinces == nil {
 		st.NodeProvinces = map[string][]string{}
+	}
+	if st.PortProvinces == nil {
+		st.PortProvinces = map[string][]string{}
 	}
 	return st
 }

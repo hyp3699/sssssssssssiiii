@@ -28,13 +28,19 @@ func nftChain(chain string) string {
 }
 
 // nftPortOpen 判断某个端口在链里是否已经 accept。
-// 用词界匹配，删/查 80 时不会误中 8080。
+// 用词界匹配，删/查 80 时不会误中 8080；按行判断且必须是 accept 规则，
+// 免得把端口级地区限制的 drop 规则（同样带 dport）当成已放行。
 func nftPortOpen(chain string, port int, proto string) bool {
 	if chain == "" || port <= 0 {
 		return false
 	}
 	pat := regexp.MustCompile(`(^|[[:space:]])` + proto + ` dport ` + strconv.Itoa(port) + `([[:space:],;]|$)`)
-	return pat.MatchString(chain)
+	for _, line := range strings.Split(chain, "\n") {
+		if pat.MatchString(line) && strings.Contains(line, "accept") {
+			return true
+		}
+	}
+	return false
 }
 
 // ensureNftBase 建好 inet filter 表和 script_input 链（脚本 ensure_nft_env 的最小版）。
@@ -116,6 +122,7 @@ func purgePortRules(port int) {
 		}
 	}
 	_ = saveNftRules()
+	cleanupPortProvincesIfClosed(port)
 }
 
 // saveNftRules 把当前规则集写进 /etc/nftables.conf，重启后还在。
@@ -267,6 +274,10 @@ type allowedPort struct {
 	TCPIP   ipRestrict `json:"tcp_ip"`
 	UDPIP   ipRestrict `json:"udp_ip"`
 	Process string     `json:"process"` // 监听该端口的程序名（ss 看到的；取不到为空）
+	// 端口级连接地区限制（nftables 层，见 port_province_nft.go）：允许的中国省份，空 = 不限。
+	AllowedProvinces []string `json:"allowed_provinces,omitempty"`
+	// 设错地区可能把自己锁在外面的醒目提示（SSH / 面板 / 网页端口）。
+	RiskHint string `json:"risk_hint,omitempty"`
 }
 
 // cdnVendor 是一家 CDN 的两个集合。
@@ -506,6 +517,8 @@ func listAllowedPorts() []allowedPort {
 			continue
 		}
 		ap.Process = combineProcess(listeners["tcp:"+strconv.Itoa(ap.Port)], listeners["udp:"+strconv.Itoa(ap.Port)], ap.TCP, ap.UDP)
+		ap.AllowedProvinces = portAllowedProvincesOf(ap.Port)
+		ap.RiskHint = portProvinceRiskHint(ap.Port, ap.Process)
 		kept = append(kept, ap)
 	}
 	return kept
@@ -1010,6 +1023,8 @@ func closePortProto(port int, proto string) error {
 		_ = saveNftRules()
 		return fmt.Errorf("保存 nft 规则失败，已回滚: %w", err)
 	}
+	// 该端口已没有任何放行协议：同步清掉它的端口级地区限制规则与集合。
+	cleanupPortProvincesIfClosed(port)
 	return nil
 }
 

@@ -146,6 +146,9 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 		"basepath":  currentBasePath(),
 		"cf_global": pathExists(panelPaths().CFGlobalFile),
 		"cf_token":  pathExists(panelPaths().CFTokenFile),
+		// 已放行端口「管理 → 连接地区限制」复用离线分省库状态与全局开关（避免弹窗先闪一下缺库）。
+		"province_db":       provinceDBStatusNow(),
+		"province_settings": loadProvinceSettings(),
 	}
 	writeJSON(w, http.StatusOK, out)
 }

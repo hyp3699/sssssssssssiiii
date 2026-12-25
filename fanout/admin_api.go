@@ -237,6 +237,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/system/logs", handleSystemLogs)
 	mux.HandleFunc("/api/system/oplog", handleOPLog)
 	mux.HandleFunc("/api/firewall", handleFirewall)
+	mux.HandleFunc("/api/firewall/provinces", apiFirewallProvinces)
 	mux.HandleFunc("/api/fwmgr", handleFwMgr)
 	mux.HandleFunc("/api/fwmgr/keys", handleFwKeys)
 }

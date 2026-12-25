@@ -6834,3 +6834,70 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(webGoProv.includes('id="nProvClear"') && webGoProv.includes('id="nProvSave"'), '连接限制弹窗底栏有清空/保存');
   ctx.closeModal('nodeprov');
 }
+
+// ---- 已放行端口「管理 #fwmanage」→ 端口级连接地区限制（nftables，按端口统一生效）----
+{
+  const fwRisk = '这是面板/网页服务端口：设错省份可能导致管理页面或站点打不开，请先确认自己所在省份再保存';
+  // 前面终端复制用例把 body.appendChild 换成了空实现；这里恢复回去好验弹窗叠层。
+  ctx.document.body.appendChild = function(c){ this.children.push(c); };
+  ctx.sysState = ctx.sysState || {};
+  ctx.sysState.firewall = { allowed: [
+    { port: 443, tcp: true, udp: true, tcp_ip: { mode: 'none', detail: '' }, udp_ip: { mode: 'none', detail: '' }, process: 'nginx / sing-box',
+      allowed_provinces: ['广东', '北京'], risk_hint: fwRisk },
+    { port: 8443, tcp: true, udp: false, tcp_ip: { mode: 'none', detail: '' }, udp_ip: { mode: 'none', detail: '' }, process: 'nginx',
+      allowed_provinces: [] },
+  ], cdn: {} };
+  ctx.openFwManage(443);
+  const fwHtml = el('#fwmbody').innerHTML;
+  assert(fwHtml.includes('<h3>连接地区限制</h3>'), '#fwmanage 有「连接地区限制」区块');
+  assert(fwHtml.indexOf('<h3>连接地区限制</h3>') > fwHtml.indexOf('id="fwmSave"'), '「连接地区限制」在「保存 IP 限制」下方');
+  assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
+  assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');
+  assert(!fwHtml.includes('data-provopen') && (fwHtml.match(/id="fwmProvSec"/g) || []).length === 1, '不按节点列多行，只有一个连接地区限制区块');
+  assert(fwHtml.includes('通过防火墙（nftables）按端口统一限制') && fwHtml.includes('节点 / SSH / 网页等') &&
+    fwHtml.includes('不在库内的新号段需更新离线库'), '#fwmanage 显示按端口 nftables 说明');
+  assert(fwHtml.includes(fwRisk), '#fwmanage 显示面板/网页端口防锁死提示');
+  // 非节点端口（网页端口 8443）同样显示该区块，未设置时状态为未限制
+  ctx.openFwManage(8443);
+  const fwHtml2 = el('#fwmbody').innerHTML;
+  assert(fwHtml2.includes('<h3>连接地区限制</h3>') && fwHtml2.includes('id="fwmProvStatus">未限制'), '普通网页端口也有连接地区限制，未设置时显示未限制');
+  // 回到 443：点「连接地区限制」打开 #nodeprov 按端口模式
+  ctx.openFwManage(443);
+  responses['api/firewall/provinces'] = { ok: true, port_provinces: { '443': ['广东', '北京'] },
+    province_db: { loaded: true, count: 34861, foreign_count: 9451, count_v6: 13676, foreign_count_v6: 5725, updated_at: '2026-12-24T22:00:00+08:00' },
+    province_settings: { offline_only: false, official_sources_only: false } };
+  const openP = el('#fwmProvOpen').onclick();
+  if (openP && typeof openP.then === 'function') await openP;
+  assert(el('#nodeprov').classList.contains('open'), '点连接地区限制打开 #nodeprov');
+  assert(el('#nodeprovtitle').textContent === '连接地区限制 · 端口 443', '按端口模式标题显示端口 443');
+  const provBody = el('#nodeprovbody').innerHTML;
+  assert(provBody.includes('按端口统一生效') && provBody.includes('nftables') && provBody.includes('端口 443'), '按端口模式说明按端口 nftables 生效');
+  assert(provBody.includes('已选 2 个') && (provBody.match(/data-prov="/g) || []).length === 34, '复用 34 省多选并回显已选');
+  assert(provBody.includes('id="nProvDBRefresh"') && provBody.includes('id="nProvOfflineOnly"') && provBody.includes('id="nProvOfficialOnly"'), '按端口模式复用离线库更新与两个开关');
+  assert(provBody.includes(fwRisk), '按端口模式显示防锁死醒目提示');
+  // 弹窗叠层：#nodeprov 后追加到 body，盖在 #fwmanage 上面
+  const bodyKids = ctx.document.body.children;
+  assert(bodyKids.lastIndexOf(el('#nodeprov')) > bodyKids.lastIndexOf(el('#fwmanage')), '#nodeprov 叠在 #fwmanage 上面');
+  // 改选省份后保存：POST /api/firewall/provinces，关 #nodeprov、保留 #fwmanage 并刷新状态
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  let fwProvBodies = [];
+  const realFetchFwProv = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if (url === 'api/firewall/provinces' && opts && opts.body) fwProvBodies.push(opts.body);
+    return realFetchFwProv(url, opts);
+  };
+  responses['api/firewall/provinces'] = { ok: true, port_provinces: { '443': ['广东'] },
+    province_db: { loaded: true, count: 34861 }, province_settings: { offline_only: false, official_sources_only: false } };
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  ctx.fetch = realFetchFwProv;
+  assert(fwProvBodies.length === 1 && JSON.parse(fwProvBodies[0]).port === 443 &&
+    JSON.stringify(JSON.parse(fwProvBodies[0]).provinces) === JSON.stringify(['广东']), '保存端口地区限制走 /api/firewall/provinces 且带 port/provinces');
+  assert(!el('#nodeprov').classList.contains('open'), '保存后关闭 #nodeprov');
+  assert(el('#fwmanage').classList.contains('open'), '保存后 #fwmanage 保持打开');
+  assert(el('#fwmProvWrap').innerHTML.includes('仅允许 广东 的中国 IP 连接'), '保存后 #fwmanage 状态同步刷新');
+  assert(el('#toast').textContent.includes('端口 443 连接地区限制已保存'), '保存后 toast 提示端口地区限制');
+  assert(adminJs.includes("postJSON('/api/firewall/provinces', {port, provinces: list})"), '前端保存端口地区限制接口路径正确');
+  ctx.closeModal('nodeprov');
+  ctx.closeModal('fwmanage');
+}
