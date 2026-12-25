@@ -25,7 +25,10 @@ func setupPortProvTest(t *testing.T) (panelLayout, *fakeExec) {
 	oldMaxTtl := provinceOnlineCacheTTL
 	oldConf := nftablesConfPath
 	nftablesConfPath = filepath.Join(t.TempDir(), "nftables.conf")
-	fakeNftChains(t, fake, "", "", fwTestInputChain, fwTestRuleset)
+	// 默认 443/8443 已放行（新开地区限制只允许已放行端口）。
+	fakeNftChains(t, fake,
+		"\t\ttcp dport 443 accept comment \"ScriptManaged\"\n\t\tudp dport 8443 accept comment \"ScriptManaged\"\n",
+		"", fwTestInputChain, fwTestRuleset)
 	t.Cleanup(func() {
 		provinceDBMinRanges, provinceDBMinProvinces, provinceDBMaxShrinkPct = oldMinR, oldMinP, oldShrink
 		provinceDBMinForeignRanges = oldMinF
@@ -261,20 +264,24 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 		v6:            v6,
 		set4Exists:    false,
 		set6Exists:    true,
+		chainExists:   false,
 		deleteHandles: []string{"12", "13"},
+		legacyHandles: []string{"99"},
 	})
 	for _, want := range []string{
+		"add chain inet filter fanout_prov_input { type filter hook input priority -10; policy accept; }\n",
 		"add set inet filter prov_v4_443 { type ipv4_addr; flags interval; auto-merge; }\n",
 		"flush set inet filter prov_v4_443\n",
 		"add element inet filter prov_v4_443 { 1.0.0.0/23, 2.0.0.0/24 }\n",
 		"flush set inet filter prov_v6_443\n",
 		"add element inet filter prov_v6_443 { 240e:1::/32 }\n",
-		"delete rule inet filter script_input handle 12\n",
-		"delete rule inet filter script_input handle 13\n",
-		"insert rule inet filter script_input iifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iifname != \"lo\" ip saddr != @prov_v4_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
+		"delete rule inet filter fanout_prov_input handle 12\n",
+		"delete rule inet filter fanout_prov_input handle 13\n",
+		"delete rule inet filter script_input handle 99\n",
+		"add rule inet filter fanout_prov_input iifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
+		"add rule inet filter fanout_prov_input iifname != \"lo\" ip saddr != @prov_v4_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
+		"add rule inet filter fanout_prov_input iifname != \"lo\" ip6 saddr != @prov_v6_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
+		"add rule inet filter fanout_prov_input iifname != \"lo\" ip6 saddr != @prov_v6_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("脚本缺: %q\n脚本:\n%s", want, script)
@@ -286,18 +293,24 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 	if strings.Contains(script, "flush chain") || strings.Contains(script, "delete chain") || strings.Contains(script, "flush ruleset") {
 		t.Errorf("脚本不该清空链或整个 ruleset:\n%s", script)
 	}
-	if strings.Count(script, "insert rule") != 4 || strings.Count(script, "delete rule inet filter script_input handle") != 2 {
+	if strings.Count(script, "add rule inet filter fanout_prov_input") != 4 || strings.Count(script, "delete rule") != 3 {
 		t.Errorf("规则条数不对:\n%s", script)
 	}
-	if strings.Contains(script, "dport 80 ") || strings.Contains(script, "accept") {
+	if strings.Contains(script, "insert rule inet filter script_input") {
+		t.Errorf("drop 不该再插 script_input（开启拦截的 accept 会插到它前面绕过）:\n%s", script)
+	}
+	if false {
+		t.Errorf("规则条数不对:\n%s", script)
+	}
+	if strings.Contains(script, "dport 80 ") || strings.Contains(script, " accept comment") {
 		t.Errorf("脚本不该动别的端口或写 accept:\n%s", script)
 	}
 	// 集合为空时（IPv6 无段）：仍建空集合与 drop 规则（fail-closed，不放过 IPv6）。
-	emptyV6 := buildPortProvNFTEnableScript(portProvNFTEnablePlan{port: 8443, v4: v4, v6: nil, set4Exists: true, set6Exists: true})
+	emptyV6 := buildPortProvNFTEnableScript(portProvNFTEnablePlan{port: 8443, v4: v4, v6: nil, set4Exists: true, set6Exists: true, chainExists: true})
 	if strings.Contains(emptyV6, "add element inet filter prov_v6_8443") {
 		t.Error("IPv6 无段时不该写 add element")
 	}
-	if !strings.Contains(emptyV6, "insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_8443 tcp dport 8443 drop") {
+	if !strings.Contains(emptyV6, "add rule inet filter fanout_prov_input iifname != \"lo\" ip6 saddr != @prov_v6_8443 tcp dport 8443 drop") {
 		t.Error("IPv6 无段时仍要有 IPv6 drop 规则（否则 IPv6 可绕过地区限制）")
 	}
 	// 分块：600 条 CIDR → 3 条 add element。
@@ -305,13 +318,13 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 	for i := range many {
 		many[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 32).String()
 	}
-	chunked := buildPortProvNFTEnableScript(portProvNFTEnablePlan{port: 8443, v4: many, v6: v6, set4Exists: true, set6Exists: true})
+	chunked := buildPortProvNFTEnableScript(portProvNFTEnablePlan{port: 8443, v4: many, v6: v6, set4Exists: true, set6Exists: true, chainExists: true})
 	if got := strings.Count(chunked, "add element inet filter prov_v4_8443"); got != 3 {
 		t.Errorf("600 条 CIDR 应分 3 块 add element，实际 %d", got)
 	}
 	// 删除脚本
-	delRules := buildPortProvRuleDeleteScript([]string{"21", "22"})
-	if delRules != "delete rule inet filter script_input handle 21\ndelete rule inet filter script_input handle 22\n" {
+	delRules := buildPortProvRuleDeleteScript([]string{"21", "22"}, []string{"23"})
+	if delRules != "delete rule inet filter fanout_prov_input handle 21\ndelete rule inet filter fanout_prov_input handle 22\ndelete rule inet filter script_input handle 23\n" {
 		t.Errorf("删规则脚本不对: %q", delRules)
 	}
 	delSets := buildPortProvSetDeleteScript(443, true, false)
@@ -348,7 +361,8 @@ func TestPortProvincesAPIPersistAndNft(t *testing.T) {
 			"\t\tiifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\" # handle 99\n"
 	fake.out["nft list ruleset"] = "table inet filter {\n\tchain input {\n\t\tjump script_input\n\t}\n\tchain script_input {\n\t\ttcp dport 443 accept comment \"ScriptManaged\"\n\t}\n}\n"
 	// 模拟集合还不存在。
-	fake.fail = append(fake.fail, "nft list set inet filter prov_v4_443", "nft list set inet filter prov_v6_443")
+	fake.fail = append(fake.fail, "nft list set inet filter prov_v4_443", "nft list set inet filter prov_v6_443",
+		"nft list chain inet filter fanout_prov_input")
 
 	code, out := callAPI(t, mux, http.MethodPost, "/api/firewall/provinces", `{"port":443,"provinces":["广东","北京"]}`)
 	if code != 200 || out["error"] != nil {
@@ -389,11 +403,12 @@ func TestPortProvincesAPIPersistAndNft(t *testing.T) {
 	for _, want := range []string{
 		"add set inet filter prov_v4_443 { type ipv4_addr; flags interval; auto-merge; }",
 		"add set inet filter prov_v6_443 { type ipv6_addr; flags interval; auto-merge; }",
-		"add element inet filter prov_v4_443 { 1.0.0.0/23, 2.0.0.0/24 }",
-		"add element inet filter prov_v6_443 { 2409::/112, 240e:1::/32, 240e:2::/32 }",
+		"add chain inet filter fanout_prov_input { type filter hook input priority -10; policy accept; }",
+		"add element inet filter prov_v4_443 { 1.0.0.0/23, 2.0.0.0/24, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }",
+		"add element inet filter prov_v6_443 { 2409::/112, 240e:1::/32, 240e:2::/32, ::1/128, fc00::/7, fe80::/10 }",
 		"delete rule inet filter script_input handle 99",
-		`insert rule inet filter script_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
-		`insert rule inet filter script_input iifname != "lo" ip6 saddr != @prov_v6_443 udp dport 443 drop comment "fanout_prov_443"`,
+		`add rule inet filter fanout_prov_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
+		`add rule inet filter fanout_prov_input iifname != "lo" ip6 saddr != @prov_v6_443 udp dport 443 drop comment "fanout_prov_443"`,
 	} {
 		if !strings.Contains(sc, want) {
 			t.Errorf("nft 脚本缺 %q\n%s", want, sc)
@@ -461,8 +476,8 @@ func TestPortProvincesAPIPersistAndNft(t *testing.T) {
 			t.Errorf("关闭时 nft 脚本缺 %q\n%s", want, allScripts)
 		}
 	}
-	if strings.Contains(allScripts, "insert rule") {
-		t.Errorf("关闭时不该再插 drop 规则:\n%s", allScripts)
+	if strings.Contains(allScripts, "add rule inet filter fanout_prov_input") {
+		t.Errorf("关闭时不该再加 drop 规则:\n%s", allScripts)
 	}
 
 	// 非法输入：端口无效 / 不认识的省份 → 400 且状态不变。
@@ -483,7 +498,7 @@ func TestPortProvincesRequiresDBAndNft(t *testing.T) {
 	_, fake := setupPortProvTest(t)
 	scripts, restoreExec := captureNftApply(t, fake)
 	// 没装离线分省库：清晰报错、不写状态、不动 nft。
-	err := setPortProvinces(443, []string{"广东"})
+	_, err := setPortProvinces(443, []string{"广东"})
 	if err == nil || !strings.Contains(err.Error(), "离线分省库未下载") {
 		t.Fatalf("没离线库应报错: %v", err)
 	}
@@ -499,7 +514,7 @@ func TestPortProvincesRequiresDBAndNft(t *testing.T) {
 	oldAvail := cmdAvailable
 	defer func() { cmdAvailable = oldAvail }()
 	cmdAvailable = func(name string) bool { return name != "nft" }
-	err = setPortProvinces(443, []string{"广东"})
+	_, err = setPortProvinces(443, []string{"广东"})
 	if err == nil || !strings.Contains(err.Error(), "没有 nft 命令") {
 		t.Fatalf("没有 nft 应报错: %v", err)
 	}
@@ -514,7 +529,7 @@ func TestPortProvincesRefreshProvinceDBRebuildsSets(t *testing.T) {
 	installSampleDB(t)
 	mux := newAdminMux()
 	// 先启用端口 443（广东），再模拟离线库更新 → 应自动重建 nft 集合。
-	if err := setPortProvinces(443, []string{"广东"}); err != nil {
+	if _, err := setPortProvinces(443, []string{"广东"}); err != nil {
 		t.Fatalf("启用失败: %v", err)
 	}
 	before := fake.snapshot()
@@ -533,10 +548,10 @@ func TestPortProvincesRefreshProvinceDBRebuildsSets(t *testing.T) {
 	sc := (*scripts)[0]
 	for _, want := range []string{
 		"flush set inet filter prov_v4_443",
-		"add element inet filter prov_v4_443 { 1.0.0.0/23 }",
+		"add element inet filter prov_v4_443 { 1.0.0.0/23, 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }",
 		"flush set inet filter prov_v6_443",
-		"add element inet filter prov_v6_443 { 240e:1::/32, 240e:2::/32 }",
-		`insert rule inet filter script_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
+		"add element inet filter prov_v6_443 { 240e:1::/32, 240e:2::/32, ::1/128, fc00::/7, fe80::/10 }",
+		`add rule inet filter fanout_prov_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
 	} {
 		if !strings.Contains(sc, want) {
 			t.Errorf("刷新后重建脚本缺 %q\n%s", want, sc)
@@ -555,7 +570,7 @@ func TestPortProvincesRefreshProvinceDBRebuildsSets(t *testing.T) {
 func TestClosePortProtoCleansPortProvinces(t *testing.T) {
 	_, fake := setupPortProvTest(t)
 	installSampleDB(t)
-	if err := setPortProvinces(443, []string{"广东"}); err != nil {
+	if _, err := setPortProvinces(443, []string{"广东"}); err != nil {
 		t.Fatalf("启用失败: %v", err)
 	}
 	// 关闭前的链：accept handle 7 + drop handle 99。
@@ -589,8 +604,9 @@ func TestClosePortProtoCleansPortProvinces(t *testing.T) {
 		t.Errorf("关闭端口应删掉该端口的地区限制 drop 规则: %v", closeScripts)
 	}
 	// 模拟集合存在时还会删集合：这里 fake.fail 让 list set 报错（不存在），所以不要求 delete set。
-	// 去掉 fail 再来一次：集合存在 → 应删集合。
-	if err := setPortProvinces(8443, []string{"广东"}); err != nil {
+	// 去掉 fail 再来一次：集合存在 → 应删集合。8443 先放行。
+	fake.out["nft list chain inet filter script_input"] = "\t\tudp dport 8443 accept comment \"ScriptManaged\"\n"
+	if _, err := setPortProvinces(8443, []string{"广东"}); err != nil {
 		t.Fatalf("启用 8443 失败: %v", err)
 	}
 	fake.fail = nil

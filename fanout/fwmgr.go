@@ -451,6 +451,18 @@ func handleFwMgr(w http.ResponseWriter, r *http.Request) {
 		fwMgrMu.Lock()
 		fwBusy.Store(true)
 		out, err := fwDo(b)
+		// 防火墙动作（开启拦截 insert accept、停止 flush、重载/清理重写
+		// script_input）之后立刻对账端口地区限制：drop 在独立链里本就
+		// 绕不过去，这里再把被 flush 掉的规则/集合按状态重建、清孤儿。
+		if err == nil {
+			switch b.Action {
+			case "on", "off", "stop", "restart", "clean", "install":
+				if rerr := reconcilePortProvinceNft(); rerr != nil {
+					out += "\n端口连接地区限制对账失败：" + rerr.Error()
+					err = rerr
+				}
+			}
+		}
 		fwBusy.Store(false)
 		fwMgrMu.Unlock()
 		invalidateServiceCaches()

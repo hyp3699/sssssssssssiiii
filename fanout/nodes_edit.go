@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +75,12 @@ func deleteNodeWith(file string, removeCDN bool, cr *cfCreds) error {
 	}
 	if n.Port > 0 && n.Port != 443 && !portUsedBy(others, n.Port) {
 		purgePortRules(n.Port)
+	} else if n.Port > 0 {
+		// 443（或还有别的节点在用）不 purge 放行规则，但地区限制要对账：
+		// 443 已无 accept 放行时清掉残留限制，还有放行则保留（网页等还在用）。
+		if err := cleanupPortProvincesIfClosed(n.Port); err != nil {
+			log.Printf("删节点后清理端口 %d 地区限制失败: %v", n.Port, err)
+		}
 	}
 	// 只清别的入站里没有的用户；占位用户不动（与脚本 delete_inbound 一致）。
 	// WireGuard 用户即 peer：订阅用户还挂在别的入站上，不能连带清他的
@@ -156,6 +163,8 @@ func setNodePort(file string, newPort int) (*node, error) {
 	if ib == nil {
 		return nil, fmt.Errorf("入站配置为空")
 	}
+	oldProv := portAllowedProvincesOf(n.Port)
+	newProv := portAllowedProvincesOf(newPort)
 	ib["listen_port"] = newPort
 	if err := saveNodeDoc(file, doc); err != nil {
 		return nil, err
@@ -170,6 +179,12 @@ func setNodePort(file string, newPort int) (*node, error) {
 	old := n.Port
 	if old > 0 && old != 443 {
 		purgePortRules(old)
+	} else if old == 443 {
+		// 443 不 purge 放行（网页/SNI 还在用），但地区限制对账：
+		// 443 已无 accept 时清残留，还有放行则保留在 443。
+		if err := cleanupPortProvincesIfClosed(443); err != nil {
+			log.Printf("改端口后清理 443 地区限制失败: %v", err)
+		}
 	}
 	// 端口跳跃的 dnat 目标跟着换成新端口，否则跳跃区间还转到旧端口
 	if n.Kind == "hysteria2" && hy2HopEnabled(n.Number) {
@@ -186,9 +201,23 @@ func setNodePort(file string, newPort int) (*node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if reloadErr != nil {
-		n.Remark = reloadErr.Error()
+	// 端口级地区限制按端口存、不随节点迁移：明说去向，免得用户以为
+	// 新端口自动继承了旧限制（或 443 的限制被悄悄带走/留下）。
+	var provNotes []string
+	if len(oldProv) > 0 {
+		if len(portAllowedProvincesOf(old)) > 0 {
+			provNotes = append(provNotes, fmt.Sprintf("端口 %d 的连接地区限制（仅 %s）保留在 %d，未迁移到新端口 %d", old, strings.Join(oldProv, "、"), old, newPort))
+		} else {
+			provNotes = append(provNotes, fmt.Sprintf("端口 %d 的连接地区限制（仅 %s）已随旧端口关闭清除，未迁移到新端口 %d；如需继续请在「已放行端口」管理里给 %d 重新设置", old, strings.Join(oldProv, "、"), newPort, newPort))
+		}
 	}
+	if len(newProv) > 0 {
+		provNotes = append(provNotes, fmt.Sprintf("新端口 %d 原有连接地区限制（仅 %s），已对该节点生效", newPort, strings.Join(newProv, "、")))
+	}
+	if reloadErr != nil {
+		provNotes = append([]string{reloadErr.Error()}, provNotes...)
+	}
+	n.Remark = strings.Join(provNotes, "；")
 	return n, nil
 }
 

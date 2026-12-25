@@ -14,13 +14,20 @@ package main
 //
 //	prov_v4_<port>（ipv4_addr）/ prov_v6_<port>（ipv6_addr），flags interval + auto-merge。
 //
-// 规则插在 script_input 链最前面（insert rule），对每个受限端口加 4 条：
+// drop 规则放在独立 base chain fanout_prov_input（hook input priority -10，
+// 在 input/script_input 的 priority 0 之前判定），对每个受限端口加 4 条：
 //
 //	iifname != "lo" ip  saddr != @prov_v4_<port> tcp|udp dport <port> drop
 //	iifname != "lo" ip6 saddr != @prov_v6_<port> tcp|udp dport <port> drop
 //
-// 来源不在集合内直接丢弃（只信任离线库，不在库里的新号段需更新离线库）。
-// 回环（lo）不判定；script_input 里原有 accept 规则仍在其后照常放行。
+// 位置钉死在独立链里：防火墙「开启拦截」往 script_input 链首 insert 的
+// Fanout_Keep accept、SSH_Port/PortManager accept 都排在它后面，绕不过去
+// （旧版 drop 插在 script_input 链首，开启拦截后 accept 插到更前面会绕过）。
+// 来源不在集合内直接丢弃（fail-closed：只信任离线库，境外/未收录新号段/
+// 无 IPv6 段时的全部 IPv6 都丢弃，需更新离线库）。回环（lo）不判定，
+// 私网/链路本地段并入集合豁免（与节点级连接限制同口径，防局域网锁死）。
+// 只管直达本机 input 的连接：Docker 发布端口 / DNAT 转发走 forward 链，
+// 不经过这里（界面有提示）。
 // 所有 nft 改动都走事务文件：先 nft -c -f 校验再 nft -f 原子提交，失败不会把
 // 原有规则删空；成功后 saveNftRules() 持久化进 /etc/nftables.conf。
 
@@ -36,12 +43,29 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
 	// portProvCIDRChunk 是一条 add element 最多带多少个 CIDR：全 34 省好几万条，
 	// 切成小块免得单条 netlink 消息过大。
 	portProvCIDRChunk = 256
+	// portProvChain 是端口地区限制 drop 规则所在的独立 base chain：
+	// hook input priority -10，先于 input/script_input（priority 0）判定，
+	// 防火墙开启拦截 insert 到 script_input 链首的 accept 绕不过去。
+	portProvChain = "fanout_prov_input"
+)
+
+// portProvMu 串行化端口地区限制的全部保存/清理/对账：并发保存时后完成者
+// 的回滚不能把先完成者的状态与内核规则盖掉（状态与内核始终同序落盘）。
+var portProvMu sync.Mutex
+
+// portProvExemptV4/V6 是并入省份集合的豁免段：回环、私网、链路本地
+// （与节点级 skipProvinceCheck 同口径）。局域网/本机来源不判定，
+// 免得设了限制把内网管理也锁死；公网来源伪造私网地址通常在上游被丢。
+var (
+	portProvExemptV4 = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
+	portProvExemptV6 = []string{"::1/128", "fc00::/7", "fe80::/10"}
 )
 
 // provSetName 是端口级地区限制的 nft 集合名。
@@ -266,13 +290,13 @@ func nftSetExists(name string) bool {
 	return err == nil
 }
 
-// nftPortProvRuleHandles 从 script_input 链（带 handle）里找出某端口地区限制
+// nftPortProvRuleHandlesIn 从指定链（带 handle）里找出某端口地区限制
 // drop 规则的 handle（按 comment 标记认，绝不碰别的规则）。
-func nftPortProvRuleHandles(port int) []string {
+func nftPortProvRuleHandlesIn(chain string, port int) []string {
 	if !haveCmd("nft") || port <= 0 {
 		return nil
 	}
-	out, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", "script_input")
+	out, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", chain)
 	if err != nil {
 		return nil
 	}
@@ -289,13 +313,68 @@ func nftPortProvRuleHandles(port int) []string {
 	return handles
 }
 
+// nftPortProvRuleHandles 取独立链 fanout_prov_input 里该端口的 drop handle。
+func nftPortProvRuleHandles(port int) []string {
+	return nftPortProvRuleHandlesIn(portProvChain, port)
+}
+
+// nftPortProvLegacyHandles 取旧版留在 script_input 链里的 drop handle
+// （升级迁移时一并清掉，免得两处规则并存）。
+func nftPortProvLegacyHandles(port int) []string {
+	return nftPortProvRuleHandlesIn("script_input", port)
+}
+
+// nftPortProvChainExists 判断独立 base chain 是否已建。
+func nftPortProvChainExists() bool {
+	if !haveCmd("nft") {
+		return false
+	}
+	_, err := adminExec("nft", "list", "chain", "inet", "filter", portProvChain)
+	return err == nil
+}
+
+// nftPortProvOrphanPorts 扫独立链与 script_input（旧版）里全部
+// fanout_prov_<port> drop 规则的端口（对账清孤儿用）。
+func nftPortProvOrphanPorts() []int {
+	if !haveCmd("nft") {
+		return nil
+	}
+	seen := map[int]bool{}
+	var out []int
+	for _, chain := range []string{portProvChain, "script_input"} {
+		raw, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", chain)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(raw, "\n") {
+			i := strings.Index(line, `comment "fanout_prov_`)
+			if i < 0 {
+				continue
+			}
+			rest := line[i+len(`comment "fanout_prov_`):]
+			j := strings.Index(rest, `"`)
+			if j < 0 {
+				continue
+			}
+			if port, err := strconv.Atoi(rest[:j]); err == nil && validPort(port) && !seen[port] {
+				seen[port] = true
+				out = append(out, port)
+			}
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 // portProvNFTEnablePlan 是一个端口启用地区限制时要写的 nft 改动。
 type portProvNFTEnablePlan struct {
 	port          int
 	v4, v6        []string
 	set4Exists    bool
 	set6Exists    bool
-	deleteHandles []string
+	chainExists   bool
+	deleteHandles []string // 独立链里该端口的旧 drop handle
+	legacyHandles []string // 旧版留在 script_input 里的 drop handle（迁移清理）
 }
 
 // buildPortProvElemLines 生成 flush set + 分块 add element 的行。
@@ -311,9 +390,13 @@ func buildPortProvElemLines(b *strings.Builder, set string, cidrs []string) {
 }
 
 // buildPortProvNFTEnableScript 生成启用/更新某端口地区限制的完整 nft 事务脚本：
-// 建/填集合 → 删该端口旧 drop 规则 → 在 script_input 最前面插 4 条 drop 规则。
+// 建独立 base chain（priority -10）→ 建/填集合 → 删该端口旧 drop 规则
+// （独立链 + 旧版 script_input 残留）→ 在独立链里加 4 条 drop 规则。
 func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 	var b strings.Builder
+	if !p.chainExists {
+		fmt.Fprintf(&b, "add chain inet filter %s { type filter hook input priority -10; policy accept; }\n", portProvChain)
+	}
 	for _, fam := range []struct {
 		set, typ string
 		cidrs    []string
@@ -328,6 +411,9 @@ func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 		buildPortProvElemLines(&b, fam.set, fam.cidrs)
 	}
 	for _, h := range p.deleteHandles {
+		fmt.Fprintf(&b, "delete rule inet filter %s handle %s\n", portProvChain, h)
+	}
+	for _, h := range p.legacyHandles {
 		fmt.Fprintf(&b, "delete rule inet filter script_input handle %s\n", h)
 	}
 	comment := provRuleComment(p.port)
@@ -338,17 +424,21 @@ func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 		{provSetName(true, p.port), "ip6"},
 	} {
 		for _, proto := range []string{"tcp", "udp"} {
-			fmt.Fprintf(&b, "insert rule inet filter script_input iifname != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
-				fam.kw, fam.set, proto, p.port, comment)
+			fmt.Fprintf(&b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
+				portProvChain, fam.kw, fam.set, proto, p.port, comment)
 		}
 	}
 	return b.String()
 }
 
-// buildPortProvRuleDeleteScript 只删该端口地区限制的 drop 规则。
-func buildPortProvRuleDeleteScript(handles []string) string {
+// buildPortProvRuleDeleteScript 只删该端口地区限制的 drop 规则
+// （独立链 handles + 旧版 script_input legacyHandles）。
+func buildPortProvRuleDeleteScript(handles, legacyHandles []string) string {
 	var b strings.Builder
 	for _, h := range handles {
+		fmt.Fprintf(&b, "delete rule inet filter %s handle %s\n", portProvChain, h)
+	}
+	for _, h := range legacyHandles {
 		fmt.Fprintf(&b, "delete rule inet filter script_input handle %s\n", h)
 	}
 	return b.String()
@@ -366,42 +456,71 @@ func buildPortProvSetDeleteScript(port int, exists4, exists6 bool) string {
 	return b.String()
 }
 
-// applyPortProvincesNft 把某端口的地区限制写进 nftables（norm 必须非空）。
-// 任何一步失败都原样返回错误，事务失败时内核规则不变。
-func applyPortProvincesNft(port int, norm []string) error {
+// applyPortProvincesNft 把某端口的地区限制写进 nftables（norm 必须非空），
+// 返回需要明说给用户的警告（如某族无段将全部拒绝）。任何一步失败都原样
+// 返回错误，事务失败时内核规则不变。调用方须持有 portProvMu。
+func applyPortProvincesNft(port int, norm []string) ([]string, error) {
 	db := provinceDBCurrent()
 	v4, v6, err := provinceRangesToCIDRs(db, norm)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(v4) == 0 && len(v6) == 0 {
-		return fmt.Errorf("所选省份在离线分省库里没有可用的 IP 段，请先更新离线分省库")
+		return nil, fmt.Errorf("所选省份在离线分省库里没有可用的 IP 段，请先更新离线分省库")
 	}
+	var warnings []string
+	if len(v4) == 0 {
+		warnings = append(warnings, "所选省份在离线分省库里没有 IPv4 段：IPv4 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」")
+	}
+	if len(v6) == 0 {
+		warnings = append(warnings, "所选省份在离线分省库里没有 IPv6 段（或离线库还没有 IPv6 表）：IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」")
+	}
+	// 回环/私网/链路本地豁免段并入集合（与节点级同口径）。
+	v4 = append(v4, portProvExemptV4...)
+	v6 = append(v6, portProvExemptV6...)
 	plan := portProvNFTEnablePlan{
 		port:          port,
 		v4:            v4,
 		v6:            v6,
 		set4Exists:    nftSetExists(provSetName(false, port)),
 		set6Exists:    nftSetExists(provSetName(true, port)),
+		chainExists:   nftPortProvChainExists(),
 		deleteHandles: nftPortProvRuleHandles(port),
+		legacyHandles: nftPortProvLegacyHandles(port),
 	}
-	return applyNftScript(buildPortProvNFTEnableScript(plan))
+	if err := applyNftScript(buildPortProvNFTEnableScript(plan)); err != nil {
+		return nil, err
+	}
+	return warnings, nil
 }
 
-// removePortProvincesNft 清掉某端口的地区限制 drop 规则与集合（只动内核，不碰状态文件）。
-// 先删规则再删集合（两次事务），集合引用释放后再删不会 EBUSY。
+// removePortProvincesNft 清掉某端口的地区限制 drop 规则与集合（只动内核，
+// 不碰状态文件；独立链与旧版 script_input 残留都清）。先删规则再删集合
+// （两次事务），集合引用释放后再删不会 EBUSY。持久化失败不吞：规则虽已
+// 从内核删掉，/etc/nftables.conf 里还是旧的，重启会复活，必须报错让
+// 用户重试关闭（重试时无规则可删、只重存持久化即可成功）。
+// 调用方须持有 portProvMu。
 func removePortProvincesNft(port int) error {
 	if !haveCmd("nft") {
 		return nil
 	}
 	handles := nftPortProvRuleHandles(port)
+	legacy := nftPortProvLegacyHandles(port)
 	ex4 := nftSetExists(provSetName(false, port))
 	ex6 := nftSetExists(provSetName(true, port))
-	if len(handles) == 0 && !ex4 && !ex6 {
+	if len(handles) == 0 && len(legacy) == 0 && !ex4 && !ex6 {
+		// 内核里已经没有残留：持久化文件里还留着该端口旧规则时才重存
+		// （上次关闭时 save 失败留下的），失败照样报错；conf 里也没有
+		// 就什么都不做，免得无谓重写 /etc/nftables.conf。
+		if nftConfHasPortProv(port) {
+			if err := saveNftRules(); err != nil {
+				return fmt.Errorf("保存 nft 规则失败（端口 %d 地区限制可能在重启后复活，请重试关闭）: %w", port, err)
+			}
+		}
 		return nil
 	}
-	if len(handles) > 0 {
-		if err := applyNftScript(buildPortProvRuleDeleteScript(handles)); err != nil {
+	if len(handles) > 0 || len(legacy) > 0 {
+		if err := applyNftScript(buildPortProvRuleDeleteScript(handles, legacy)); err != nil {
 			return fmt.Errorf("清除端口 %d 地区限制规则失败：%v", port, err)
 		}
 	}
@@ -411,54 +530,75 @@ func removePortProvincesNft(port int) error {
 			log.Printf("清除端口 %d 地区限制集合失败（限制已关闭，不影响生效）: %v", port, err)
 		}
 	}
-	_ = saveNftRules()
+	if err := saveNftRules(); err != nil {
+		return fmt.Errorf("保存 nft 规则失败（端口 %d 地区限制可能在重启后复活，请重试关闭）: %w", port, err)
+	}
 	return nil
 }
 
+// nftConfHasPortProv 判断持久化文件里是否还留着该端口的地区限制规则/集合。
+func nftConfHasPortProv(port int) bool {
+	blob, err := os.ReadFile(nftablesConfPath)
+	if err != nil {
+		return false
+	}
+	body := string(blob)
+	return strings.Contains(body, provRuleComment(port)) ||
+		strings.Contains(body, provSetName(false, port)) ||
+		strings.Contains(body, provSetName(true, port))
+}
+
 // setPortProvinces 设置/关闭某个端口的连接地区限制（nftables 层）。
-// 空 provinces = 关闭该端口地区限制并清理集合/规则。
-func setPortProvinces(port int, provinces []string) error {
+// 空 provinces = 关闭该端口地区限制并清理集合/规则（状态本来就空时也清
+// 内核孤儿规则，孤儿 drop 关得掉）。同值重存不跳过：按当前离线库重建
+// 内核规则自愈（flush/重启丢规则后同值保存即可恢复）。新开/改选只允许
+// 已放行端口，未放行端口在 API 层直接拦截，免得存一条永远等不到 accept
+// 的假限制（关闭不受此限）。全程持 portProvMu 串行化，防并发回滚互盖。
+func setPortProvinces(port int, provinces []string) ([]string, error) {
 	if !validPort(port) {
-		return fmt.Errorf("端口无效: %d", port)
+		return nil, fmt.Errorf("端口无效: %d", port)
 	}
 	norm, err := normalizeProvinceList(provinces)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
 	old := portAllowedProvincesOf(port)
-	if equalProvinceList(old, norm) {
-		return nil
-	}
 	if len(norm) == 0 {
 		if err := removePortProvincesNft(port); err != nil {
-			return err
+			return nil, err
 		}
-		return setPortProvinceState(port, nil)
+		return nil, setPortProvinceState(port, nil)
 	}
 	if !haveCmd("nft") {
-		return fmt.Errorf("没有 nft 命令，无法设置端口连接地区限制")
+		return nil, fmt.Errorf("没有 nft 命令，无法设置端口连接地区限制")
+	}
+	if !portHasAcceptRule(port) {
+		return nil, fmt.Errorf("端口 %d 还没放行：请先在「已放行端口」里放行该端口，再设置连接地区限制", port)
 	}
 	// 先把离线库算出来（缺库/缺段在这里就报错，不写状态也不动 nft）。
 	db := provinceDBCurrent()
 	if _, _, err := provinceRangesToCIDRs(db, norm); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ensureNftBase(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := setPortProvinceState(port, norm); err != nil {
-		return err
+		return nil, err
 	}
-	if err := applyPortProvincesNft(port, norm); err != nil {
+	warnings, err := applyPortProvincesNft(port, norm)
+	if err != nil {
 		_ = setPortProvinceState(port, old)
-		return err
+		return nil, err
 	}
 	if err := saveNftRules(); err != nil {
 		_ = revertPortProvincesNft(port, old)
 		_ = setPortProvinceState(port, old)
-		return fmt.Errorf("保存 nft 规则失败，已回滚: %w", err)
+		return nil, fmt.Errorf("保存 nft 规则失败，已回滚: %w", err)
 	}
-	return nil
+	return warnings, nil
 }
 
 // revertPortProvincesNft 把某端口的 nft 改动恢复到 old 状态（空 = 清掉）。
@@ -466,12 +606,19 @@ func revertPortProvincesNft(port int, old []string) error {
 	if len(old) == 0 {
 		return removePortProvincesNft(port)
 	}
-	return applyPortProvincesNft(port, old)
+	_, err := applyPortProvincesNft(port, old)
+	return err
 }
 
 // syncAllPortProvinceNft 按当前离线分省库重建所有已启用的端口地区限制集合/规则。
 // 离线库更新后调用（refreshProvinceDB），以及状态与内核可能不一致时兜底。
 func syncAllPortProvinceNft() error {
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
+	return syncAllPortProvinceNftLocked()
+}
+
+func syncAllPortProvinceNftLocked() error {
 	provs := portAllowedProvinces()
 	if len(provs) == 0 {
 		return nil
@@ -498,7 +645,11 @@ func syncAllPortProvinceNft() error {
 		if err != nil || !validPort(port) {
 			continue
 		}
-		if err := applyPortProvincesNft(port, provs[ps]); err != nil {
+		warnings, err := applyPortProvincesNft(port, provs[ps])
+		for _, w := range warnings {
+			log.Printf("端口 %d 连接地区限制警告: %s", port, w)
+		}
+		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("端口 %d：%v", port, err)
 			}
@@ -514,6 +665,86 @@ func syncAllPortProvinceNft() error {
 	return firstErr
 }
 
+// reconcilePortProvinceNft 状态与内核对账：按状态文件重建全部已启用端口
+// 的 drop 规则/集合（flush、防火墙停止/重载、重启丢规则后自愈），并清掉
+// 状态里没有的孤儿 drop 规则（旧版残留/手工残留）。面板启动与防火墙
+// 动作（开启/关闭拦截、停止、重载、清理）之后调用；无状态且无孤儿时
+// 不动 nft。离线库缺失时重建会失败并返回错误（状态保留，库回来后
+// 同值保存或下次对账恢复），孤儿清理照常做。
+func reconcilePortProvinceNft() error {
+	if !haveCmd("nft") {
+		return nil
+	}
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
+	provs := portAllowedProvinces()
+	var orphans []int
+	for _, port := range nftPortProvOrphanPorts() {
+		if len(provs[strconv.Itoa(port)]) == 0 {
+			orphans = append(orphans, port)
+		}
+	}
+	if len(provs) == 0 && len(orphans) == 0 {
+		return nil
+	}
+	var firstErr error
+	if len(provs) > 0 {
+		if err := syncAllPortProvinceNftLocked(); err != nil {
+			firstErr = err
+		}
+	}
+	for _, port := range orphans {
+		if err := removePortProvincesNft(port); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("清理端口 %d 孤儿地区限制规则失败：%v", port, err)
+		} else if err == nil {
+			log.Printf("已清理端口 %d 的孤儿连接地区限制规则（状态里没有该端口）", port)
+		}
+	}
+	return firstErr
+}
+
+// portProvinceKernelInSync 轻量核对：每个已启用端口在独立链里都有
+// 4 条 drop 规则且两个集合都在、没有孤儿端口。分钟对账用它决定要不要
+// 全量重建（集合内容被 flush 的情形靠同值保存/离线库刷新/启动对账修）。
+func portProvinceKernelInSync() bool {
+	provs := portAllowedProvinces()
+	if len(provs) == 0 {
+		return len(nftPortProvOrphanPorts()) == 0
+	}
+	if !haveCmd("nft") || !nftPortProvChainExists() {
+		return false
+	}
+	for ps := range provs {
+		port, err := strconv.Atoi(ps)
+		if err != nil || !validPort(port) {
+			continue
+		}
+		if len(nftPortProvRuleHandles(port)) != 4 ||
+			!nftSetExists(provSetName(false, port)) || !nftSetExists(provSetName(true, port)) {
+			return false
+		}
+	}
+	for _, port := range nftPortProvOrphanPorts() {
+		if len(provs[strconv.Itoa(port)]) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// maybeReconcilePortProvinceNft 分钟对账：状态与内核不一致才全量重建。
+func maybeReconcilePortProvinceNft() {
+	if len(portAllowedProvinces()) == 0 && !haveCmd("nft") {
+		return
+	}
+	if portProvinceKernelInSync() {
+		return
+	}
+	if err := reconcilePortProvinceNft(); err != nil {
+		log.Printf("端口连接地区限制对账失败: %v", err)
+	}
+}
+
 // portHasAcceptRule 判断某端口在 script_input 链里是否还有 accept 放行规则。
 func portHasAcceptRule(port int) bool {
 	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
@@ -526,41 +757,49 @@ func portHasAcceptRule(port int) bool {
 
 // cleanupPortProvincesIfClosed 端口已经没有任何放行协议时，清掉它的地区限制
 // 规则、集合与持久化状态（关闭端口放行 / 节点改端口删端口时调用）。
-func cleanupPortProvincesIfClosed(port int) {
-	if port <= 0 || len(portAllowedProvincesOf(port)) == 0 {
-		return
+// 状态本来就空时也清内核孤儿；清理失败返回错误不吞（调用方决定是否
+// 把部分失败报给用户），状态在内核清理成功后才清，失败可重试关闭。
+func cleanupPortProvincesIfClosed(port int) error {
+	if port <= 0 {
+		return nil
 	}
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
 	if portHasAcceptRule(port) {
-		return
+		return nil
 	}
 	if err := removePortProvincesNft(port); err != nil {
-		log.Printf("端口 %d 已关闭但清理地区限制失败: %v", port, err)
-		return
+		return err
 	}
-	if err := setPortProvinceState(port, nil); err != nil {
-		log.Printf("端口 %d 已关闭但清除地区限制状态失败: %v", port, err)
-	}
+	return setPortProvinceState(port, nil)
 }
 
-// portProvinceRiskHint 给前端弹窗的醒目提示：SSH / 面板 / 网页端口设错地区
-// 可能把自己锁在外面。
-func portProvinceRiskHint(port int, process string) string {
-	if isSSHPort(port) {
-		return "这是 SSH 端口：设错省份可能导致你自己连不上服务器，请先确认所在省份再保存"
-	}
+// portProvinceRiskHint 给前端弹窗的醒目提示：面板/网页端口设错地区可能
+// 把自己锁在外面；已设「仅 CDN IP」放行的端口来源是 CDN 边缘 IP，地区
+// 限制会把回源一起丢弃；cloudflared 隧道进程的端口来源是回环（豁免），
+// 地区限制对隧道流量不起作用。
+func portProvinceRiskHint(port int, process string, tcpIP, udpIP ipRestrict) string {
+	var parts []string
 	low := strings.ToLower(process)
 	if (webSettingsCur.Port > 0 && port == webSettingsCur.Port) ||
 		strings.Contains(low, "nginx") || strings.Contains(low, "fanout") {
-		return "这是面板/网页服务端口：设错省份可能导致管理页面或站点打不开，请先确认自己所在省份再保存"
+		parts = append(parts, "这是面板/网页服务端口：设错省份可能导致管理页面或站点打不开，请先确认自己所在省份再保存")
 	}
-	return ""
+	if tcpIP.Mode == ipModeCDN || udpIP.Mode == ipModeCDN {
+		parts = append(parts, "该端口已设「仅 CDN IP」放行：回源来源是 CDN 边缘 IP（多为境外地址），连接地区限制会把 CDN 回源一起丢弃、站点打不开；走 CDN 的端口不要再叠加地区限制")
+	}
+	if strings.Contains(low, "cloudflared") {
+		parts = append(parts, "该端口由 cloudflared 隧道进程监听：隧道流量来源是本机回环（豁免不判定），连接地区限制对经隧道进来的连接不起作用")
+	}
+	return strings.Join(parts, "；")
 }
 
 // ---- HTTP：GET/POST /api/firewall/provinces ----
 
 // apiFirewallProvinces 读取/设置端口级连接地区限制（nftables 防火墙层）。
 // GET 返回 port_provinces（全部端口的限制）、province_db、province_settings；
-// POST {port, provinces} 设置某端口（空数组 = 关闭并清理集合/规则）。
+// POST {port, provinces} 设置某端口（空数组 = 关闭并清理集合/规则），
+// 成功时 warnings 带需要明说的警告（如 IPv6 无段将全部拒绝）。
 func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -582,7 +821,7 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		err := setPortProvinces(in.Port, in.Provinces)
+		warnings, err := setPortProvinces(in.Port, in.Provinces)
 		detail := fmt.Sprintf("端口 %d", in.Port)
 		if err == nil {
 			if norm := portAllowedProvincesOf(in.Port); len(norm) > 0 {
@@ -599,12 +838,16 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"ok":                true,
 			"port_provinces":    portProvincesMap(),
 			"province_db":       provinceDBStatusNow(),
 			"province_settings": loadProvinceSettings(),
-		})
+		}
+		if len(warnings) > 0 {
+			resp["warnings"] = warnings
+		}
+		writeJSON(w, http.StatusOK, resp)
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 GET / POST"})

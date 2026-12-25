@@ -414,15 +414,10 @@ func (g *provinceGate) reject(metadata *adapter.InboundContext, sourceIP netip.A
 	g.mtx.Lock()
 	if last, ok := g.rejectLogged[key]; ok && now.Sub(last) < ipLimitLogInterval {
 		err.throttled = true
-	} else {
-		if len(g.rejectLogged) > 4096 {
-			for k, loggedAt := range g.rejectLogged {
-				if now.Sub(loggedAt) >= ipLimitLogInterval {
-					delete(g.rejectLogged, k)
-				}
-			}
-		}
-		g.rejectLogged[key] = now
+	} else if !throttleLogInsert(g.rejectLogged, key, now) {
+		// Map at hard cap with nothing expired: suppress this log line
+		// instead of growing the map without bound under an IP spray.
+		err.throttled = true
 	}
 	g.mtx.Unlock()
 	return err

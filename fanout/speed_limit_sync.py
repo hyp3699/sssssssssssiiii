@@ -40,6 +40,69 @@ def kernel_has(needle):
     except Exception:
         return False
 
+# 省份规范化与面板 Go 版 normalizeCNProvince/cleanProvinceNames 同口径：
+# 繁体/英文别名、剥省/市/自治区后缀、去重、按 34 省固定顺序排序、
+# 认不出的丢弃。user_limits.json 被手改成「广东省」「guangdong」时
+# Python 重生成的 limiter 也要下发规范名，否则内核认不出、门控失效。
+CN_PROVINCES = [
+    "北京", "天津", "河北", "山西", "内蒙古", "辽宁", "吉林", "黑龙江",
+    "上海", "江苏", "浙江", "安徽", "福建", "江西", "山东", "河南",
+    "湖北", "湖南", "广东", "广西", "海南", "重庆", "四川", "贵州",
+    "云南", "西藏", "陕西", "甘肃", "青海", "宁夏", "新疆", "香港",
+    "澳门", "台湾",
+]
+CN_PROVINCE_ALIAS = {
+    "廣東": "广东", "廣西": "广西", "內蒙古": "内蒙古", "遼寧": "辽宁",
+    "黑龍江": "黑龙江", "江蘇": "江苏", "山東": "山东", "陝西": "陕西",
+    "甘肅": "甘肃", "寧夏": "宁夏", "雲南": "云南", "貴州": "贵州",
+    "重慶": "重庆", "澳門": "澳门", "台灣": "台湾", "臺灣": "台湾",
+    "香港": "香港", "北京": "北京", "天津": "天津", "上海": "上海",
+    "重慶市": "重庆",
+    "beijing": "北京", "tianjin": "天津", "hebei": "河北", "shanxi": "山西",
+    "shaanxi": "陕西", "inner mongolia": "内蒙古", "innermongolia": "内蒙古",
+    "neimenggu": "内蒙古", "nei mongol": "内蒙古", "liaoning": "辽宁",
+    "jilin": "吉林", "heilongjiang": "黑龙江", "shanghai": "上海",
+    "jiangsu": "江苏", "zhejiang": "浙江", "anhui": "安徽", "fujian": "福建",
+    "jiangxi": "江西", "shandong": "山东", "henan": "河南", "hubei": "湖北",
+    "hunan": "湖南", "guangdong": "广东", "guangxi": "广西", "hainan": "海南",
+    "chongqing": "重庆", "sichuan": "四川", "guizhou": "贵州",
+    "yunnan": "云南", "tibet": "西藏", "xizang": "西藏", "gansu": "甘肃",
+    "qinghai": "青海", "ningxia": "宁夏", "xinjiang": "新疆",
+    "hong kong": "香港", "hongkong": "香港", "macao": "澳门",
+    "macau": "澳门", "taiwan": "台湾",
+}
+PROVINCE_SUFFIXES = ["维吾尔自治区", "壮族自治区", "回族自治区",
+                     "特别行政区", "自治区", "省", "市"]
+
+
+def normalize_province(raw):
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if s.lower() in CN_PROVINCE_ALIAS:
+        return CN_PROVINCE_ALIAS[s.lower()]
+    s = s.replace(" ", "")
+    if s in CN_PROVINCE_ALIAS:
+        return CN_PROVINCE_ALIAS[s]
+    for suf in PROVINCE_SUFFIXES:
+        if s.endswith(suf):
+            s = s[:-len(suf)]
+            break
+    if s in CN_PROVINCE_ALIAS:
+        return CN_PROVINCE_ALIAS[s]
+    return s if s in CN_PROVINCES else ""
+
+
+def clean_provinces(provs):
+    seen, out = set(), []
+    for raw in provs or []:
+        p = normalize_province(raw)
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    out.sort(key=CN_PROVINCES.index)
+    return out
+
 
 def build():
     store = load(STORE) or {}
@@ -96,7 +159,9 @@ def build():
             doc = load(os.path.join(CONF_DIR, fname))
             if not isinstance(doc, dict):
                 continue
-            clean = [str(p).strip() for p in provs if str(p).strip()]
+            clean = clean_provinces(provs)
+            if not clean:
+                continue
             for ib in doc.get("inbounds") or []:
                 if isinstance(ib, dict) and ib.get("tag"):
                     province_tags.add(ib["tag"])

@@ -127,6 +127,12 @@ func userLimitsPath() string {
 
 var userLimitMu sync.Mutex
 
+// limitSaveMu 串行化限制类保存的完整事务（读旧值 → 写状态 → 下发 →
+// 失败回滚）：userLimitMu 只护文件读写，并发保存时后完成者的回滚会把
+// 先完成者的新状态盖回旧值。setUserLimit / setNodeIPLimit /
+// setNodeProvinces 全程持有它。
+var limitSaveMu sync.Mutex
+
 func loadUserLimits() *userLimitStore {
 	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{}, NodeProvinces: map[string][]string{}, PortProvinces: map[string][]string{}}
 	blob, err := os.ReadFile(userLimitsPath())
@@ -241,13 +247,24 @@ func nodeIPLimitOf(file string) int {
 // metadata.type 能认出节点 tag，所以解禁。只有来源 IP 认不出真实
 // 客户端的节点设了也不生效，入口禁用并说明，不存假限制。
 func nodeIPLimitBlockReason(n *node) string {
+	return nodeLimitBlockReasonFor(n, "设备连接数量")
+}
+
+// nodeProvinceLimitBlockReason 节点为什么不能设连接限制（省份白名单）：
+// 与设备连接数量同一套来源 IP 可认性判定，但文案明说省份，不拿设备
+// 连接数量的说法糊弄（用户在连接限制弹窗里看到的应是省份口径）。
+func nodeProvinceLimitBlockReason(n *node) string {
+	return nodeLimitBlockReasonFor(n, "连接限制（省份白名单）")
+}
+
+func nodeLimitBlockReasonFor(n *node, label string) string {
 	if n.Kind == wgKind {
 		// WG 是 endpoint，流量进 route 后来源地址是隧道内地址
 		// （每 peer 一个 /32，见 wireguard.go buildWGDoc），不是
 		// 客户端真实 IP：数不同来源地址数的是活跃 peer 数，
 		// 同一 peer 换真实 IP 仍算一个、多个 peer 各算一个，
 		// 与「节点总 IP 上限」不是一回事，不能拿来冒充。
-		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点设备连接数量上限不支持"
+		return "WireGuard 进来的来源地址是隧道内地址（每用户一个），认不出真实客户端 IP，节点" + label + "不支持"
 	}
 	if n.Protocol == "shadowtls" || n.Kind == "shadowtls" {
 		// ShadowTLS 入站 detour 到内层 SS 入站，真实流量由内层 SS 的
@@ -255,7 +272,11 @@ func nodeIPLimitBlockReason(n *node) string {
 		// inbound_ip_limits / inbound_allowed_provinces 都按入站 tag 匹配，
 		// 按 ShadowTLS 节点自己的 tag 判定不会命中，设了也不生效。
 		// 用户级设备连接数量上限按 auth_user 判，不受影响。
-		return "ShadowTLS 通过 detour 改写入站 tag，节点级设备连接数量上限与省份白名单无法按该节点 tag 生效（用户级设备连接数量上限仍可用）"
+		shadowLabel := label
+		if !strings.Contains(label, "省份") {
+			shadowLabel = "设备连接数量上限与省份白名单"
+		}
+		return "ShadowTLS 通过 detour 改写入站 tag，节点级" + shadowLabel + "无法按该节点 tag 生效（用户级设备连接数量上限仍可用）"
 	}
 	var reasons []string
 	if nodeBehindProxy(n) {
@@ -268,9 +289,9 @@ func nodeIPLimitBlockReason(n *node) string {
 		kinds := strings.Join(nodeProxyKinds(n), " / ")
 		switch {
 		case !nodeTrustedSourceCapable(n):
-			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，设备连接数量不支持")
+			reasons = append(reasons, "该节点已开 "+kinds+"，但这类传输带不了真实 IP 还原字段，认不出真实 IP，"+label+"不支持")
 		case !trustedSourceReady():
-			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，设备连接数量暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
+			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，"+label+"暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 		}
 	}
 	if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
@@ -278,7 +299,7 @@ func nodeIPLimitBlockReason(n *node) string {
 		// 解禁（stream 改直指 Reality 入站，见
 		// syncSelfStealProxyForm）；旧内核只能剥头中转、来源
 		// 恒为 127.0.0.1，保持禁用。
-		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，设备连接数量暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
+		reasons = append(reasons, "SNI 分流的偷自己节点当前内核不支持 PROXY protocol 还原真实 IP，来源 IP 被剥成 127.0.0.1，"+label+"暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 	}
 	return strings.Join(reasons, "；")
 }
@@ -286,6 +307,8 @@ func nodeIPLimitBlockReason(n *node) string {
 // setNodeIPLimit 设置节点总 IP 上限（0 = 关闭）。与用户级限制
 // 同一档：检测+踢超限，需 -xhttp-limiter 内核，不支持直接报错。
 func setNodeIPLimit(file string, limit int) error {
+	limitSaveMu.Lock()
+	defer limitSaveMu.Unlock()
 	if limit < 0 || limit > 100 {
 		return fmt.Errorf("设备连接数量填 0–100（0 = 不限）")
 	}
@@ -320,9 +343,7 @@ func setNodeIPLimit(file string, limit int) error {
 		return err
 	}
 	userLimitMu.Unlock()
-	if old == limit {
-		return nil
-	}
+	// 同值重存不跳过：照常重建 limiter 并 reload 补下发自愈。
 	rollback := func(err error) error {
 		userLimitMu.Lock()
 		st2 := loadUserLimits()
@@ -1080,6 +1101,8 @@ func userWGOnly(name string) bool {
 // ---- 设置（到期 + IP 上限一次保存）----
 
 func setUserLimit(name, expireAt string, ipLimit int) error {
+	limitSaveMu.Lock()
+	defer limitSaveMu.Unlock()
 	name = strings.TrimSpace(name)
 	if !validUserName(name) {
 		return fmt.Errorf("用户名无效")
@@ -1520,6 +1543,25 @@ func (t *ipSlotTracker) allowed(key string, present []ipPresence, limit int, now
 	return allowed
 }
 
+// forget 把某分组里一个 IP 的名额条目删掉（省份判定已踢的 IP 不占
+// 设备名额：它先前占的名额要立刻让给合法 IP，而不是等 90 秒宽限过期）。
+func (t *ipSlotTracker) forget(key, ip string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entries := t.groups[key]
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.ip != ip {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		delete(t.groups, key)
+	} else {
+		t.groups[key] = kept
+	}
+}
+
 // ipLimitKicks 判定要踢的连接：用户级限制按用户分组（全节点合计），
 // 节点级限制按节点 tag 分组、整个节点合计不同来源 IP（nodeLimits
 // 以入站 tag 为键，不分用户，无 auth_user 的连接也计入），两边都
@@ -1688,24 +1730,7 @@ func pollIPLimits() bool {
 		return true
 	}
 	conns := parseClashConns(blob)
-	kick, online := ipLimitKicksTracked(conns, limits, nodeLimits, globalIPSlots, time.Now())
-	if len(provAllowed) > 0 {
-		if pk := provinceLimitKicks(conns, provAllowed); len(pk) > 0 {
-			// 省份白名单踢的连接与 IP 上限踢的连接去重合并，复用同一个 DELETE。
-			set := map[string]bool{}
-			for _, id := range kick {
-				set[id] = true
-			}
-			for _, id := range pk {
-				set[id] = true
-			}
-			kick = kick[:0]
-			for id := range set {
-				kick = append(kick, id)
-			}
-			sort.Strings(kick)
-		}
-	}
+	kick, online := pollLimitKicks(conns, limits, nodeLimits, provAllowed, globalIPSlots, time.Now())
 	onlineIPsCache.Lock()
 	onlineIPsCache.ips = online
 	onlineIPsCache.at = time.Now()
@@ -1726,6 +1751,70 @@ func pollIPLimits() bool {
 		log.Printf("IP 限制：断开 %d 条超限连接", len(kick))
 	}
 	return true
+}
+
+// pollLimitKicks 一轮轮询的全部踢出判定：省份判定在设备名额登记之前
+// （与内核连接时门控同口径：内核先判省份、拒了根本不占名额）。非允许
+// 省份的连接先踢掉且不进名额登记，它先前占的名额条目一并清掉，合法 IP
+// 不被它挤掉；省份未命中待在线复核的连接本轮放行、照常占名额，与内核
+// 未命中放行一致。
+func pollLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[string]int, provAllowed map[string][]string, tracker *ipSlotTracker, now time.Time) (kick []string, online map[string][]string) {
+	provKick := map[string]bool{}
+	if len(provAllowed) > 0 {
+		for _, id := range provinceLimitKicks(conns, provAllowed) {
+			provKick[id] = true
+		}
+	}
+	rest := conns
+	if len(provKick) > 0 {
+		rest = make([]clashConn, 0, len(conns))
+		for _, c := range conns {
+			if !provKick[c.ID] {
+				rest = append(rest, c)
+			}
+		}
+		if tracker != nil {
+			// 同一 IP 在别的节点/用户下还有合法连接时不忘名额，
+			// 免得它在合法分组里被重新排到队尾。
+			restUserIP := map[string]bool{}
+			restNodeIP := map[string]bool{}
+			for _, c := range rest {
+				if c.User != "" {
+					restUserIP[c.User+"\x00"+c.SourceIP] = true
+				}
+				if c.Node != "" {
+					restNodeIP[c.Node+"\x00"+c.SourceIP] = true
+				}
+			}
+			for _, c := range conns {
+				if !provKick[c.ID] || c.SourceIP == "" {
+					continue
+				}
+				if c.User != "" && !restUserIP[c.User+"\x00"+c.SourceIP] {
+					tracker.forget("u\x00"+c.User, c.SourceIP)
+				}
+				if c.Node != "" && !restNodeIP[c.Node+"\x00"+c.SourceIP] {
+					tracker.forget("n\x00"+c.Node, c.SourceIP)
+				}
+			}
+		}
+	}
+	kick, online = ipLimitKicksTracked(rest, limits, nodeLimits, tracker, now)
+	if len(provKick) > 0 {
+		set := map[string]bool{}
+		for _, id := range kick {
+			set[id] = true
+		}
+		for id := range provKick {
+			set[id] = true
+		}
+		kick = kick[:0]
+		for id := range set {
+			kick = append(kick, id)
+		}
+		sort.Strings(kick)
+	}
+	return kick, online
 }
 
 // ---- 后台循环与 HTTP ----
@@ -1756,6 +1845,11 @@ func startUserLimitLoop() {
 			// check 才不会被别的节点的新字段拖挂。
 			syncTrustedSource()
 			syncSelfStealProxyForm()
+			// 端口连接地区限制对账：重启/flush 后按状态重建 drop 规则，
+			// 清孤儿（旧版 script_input 残留一并迁移到独立链）。
+			if err := reconcilePortProvinceNft(); err != nil {
+				log.Printf("端口连接地区限制启动对账失败: %v", err)
+			}
 			minute := time.NewTicker(time.Minute)
 			poll := time.NewTicker(ipPollInterval)
 			defer minute.Stop()
@@ -1769,6 +1863,7 @@ func startUserLimitLoop() {
 					syncTrustedSource()
 					syncSelfStealProxyForm()
 					maybeAutoRefreshProvinceDB()
+					maybeReconcilePortProvinceNft()
 				case <-poll.C:
 					pollIPLimits()
 				}

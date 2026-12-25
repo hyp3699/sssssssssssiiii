@@ -9,11 +9,13 @@ package main
 //     Reserved 的 iso=0 不算），合并相邻同下标段后落成本面板自己的紧凑
 //     二进制库（cn_province_db.bin，魔数 FCPDB3：IPv4 段 9 字节 +
 //     IPv6 段 33 字节，二分查找微秒级，零额外下载）。
-//     源地址（多镜像按顺序尝试，IPv4 与 IPv6 各自独立回退，实测均 HTTP 200
+//     源地址（官方源优先、多镜像按顺序回退，IPv4 与 IPv6 各自独立回退，
+//     实测均 HTTP 200
 //     且字节数与官方一致；清单见 provinceDBSources / provinceDBSourcesV6）：
-//       IPv4：jsDelivr 四边缘（cdn/fastly/gcore/testingcf）→ raw.githubusercontent.com
-//             → github.com/raw → gh-proxy 系列/ghproxy.imciel.com/ghfile.geekertao.top
-//             → jsDelivr 第三方镜像 → ghproxy.net
+//       IPv4：raw.githubusercontent.com → github.com/raw（官方优先，真实性
+//             最强）→ jsDelivr 四边缘（cdn/fastly/gcore/testingcf）
+//             → gh-proxy 系列/ghproxy.imciel.com/ghfile.geekertao.top
+//             → jsDelivr 第三方镜像 → ghproxy.net（官方不可达才走镜像）
 //       IPv6：raw.githubusercontent.com → github.com/raw → gh-proxy 系列 → ghproxy.imciel.com
 //             → ghfile.geekertao.top → ghproxy.net
 //       （IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限，实测 jsDelivr 均 403）
@@ -291,6 +293,9 @@ func nodeProvincesByTagFor(confDir string) map[string][]string {
 // 同款校验（来源 IP 认不出真实客户端的节点禁用、需带 bandwidth-limiter 的新内核），
 // 写入后重建 limiter 并 reload；任何一步失败都回滚 user_limits.json。
 func setNodeProvinces(file string, provinces []string) error {
+	// 全程串行化：并发保存时后完成者的回滚不能盖掉先完成者的状态。
+	limitSaveMu.Lock()
+	defer limitSaveMu.Unlock()
 	file = strings.TrimSpace(file)
 	norm, err := normalizeProvinceList(provinces)
 	if err != nil {
@@ -301,7 +306,7 @@ func setNodeProvinces(file string, provinces []string) error {
 		return err
 	}
 	if len(norm) > 0 {
-		if reason := nodeIPLimitBlockReason(n); reason != "" {
+		if reason := nodeProvinceLimitBlockReason(n); reason != "" {
 			return fmt.Errorf("%s", reason)
 		}
 		if !speedReady() {
@@ -328,9 +333,8 @@ func setNodeProvinces(file string, provinces []string) error {
 		return err
 	}
 	userLimitMu.Unlock()
-	if equalProvinceList(old, norm) {
-		return nil
-	}
+	// 同值重存不跳过：照常重建 limiter 并 reload 补下发（内核降级/升级、
+	// 离线库刚下载、00-limiter.json 被外部改过时，同值保存即可自愈）。
 	rollback := func(err error) error {
 		userLimitMu.Lock()
 		st2 := loadUserLimits()
@@ -363,6 +367,12 @@ func setNodeProvinces(file string, provinces []string) error {
 	// 首次启用且本地没有离线库：后台异步拉取，不阻塞保存。
 	if len(norm) > 0 && !provinceDBCurrent().loaded {
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("离线分省库后台下载异常: %v", r)
+					setProvinceLastErr(fmt.Sprintf("离线分省库后台下载异常：%v", r))
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 			defer cancel()
 			if _, err := refreshProvinceDB(ctx); err != nil {
@@ -371,6 +381,29 @@ func setNodeProvinces(file string, provinces []string) error {
 		}()
 	}
 	return nil
+}
+
+// nodeProvinceLimitWarn 存量连接限制（省份白名单）的诚实警告（空 = 无）：
+// 先设了省份限制、后来开了 CDN/隧道/SNI，或内核降级/离线库缺失时，
+// 限制记录还在但实际不生效或只剩轮询兜底，必须明说，不能让界面显示
+// 「仅允许 X」却没人管。n.AllowedProvinces 须已赋值。
+func nodeProvinceLimitWarn(n *node) string {
+	if n == nil || len(n.AllowedProvinces) == 0 {
+		return ""
+	}
+	if reason := nodeProvinceLimitBlockReason(n); reason != "" {
+		return "警告：该节点已设连接限制（仅允许 " + strings.Join(n.AllowedProvinces, "、") +
+			"），但" + reason + "，省份限制当前可能不生效或认不准来源；可打开「连接限制」清空关闭，条件恢复后自动生效"
+	}
+	if !provinceLimitReady() {
+		return "警告：该节点已设连接限制（仅允许 " + strings.Join(n.AllowedProvinces, "、") +
+			"），但当前内核不支持连接时省份门控（可能刚降级），只靠面板约 3 秒轮询断开、离线未命中走在线复核或默认放行；在系统页更新 sing-box 内核后恢复连接时直接拒绝"
+	}
+	if !provinceDBCurrent().loaded {
+		return "警告：该节点已设连接限制（仅允许 " + strings.Join(n.AllowedProvinces, "、") +
+			"），但离线分省库未下载，连接时门控未下发，只靠面板轮询 + 在线复核；请在「连接限制」弹窗里点「更新离线库」"
+	}
+	return ""
 }
 
 // ---- 离线分省库：文件格式与加载 ----
@@ -1006,14 +1039,15 @@ func isISOAlpha2(code string) bool {
 // 一致：v4 = 11,124,956 字节 sha256 6521281f…，v6 = 37,283,723 字节 sha256
 // ff19d609…）。同一行是同一平台的多个边缘域名，用于应对单域名不可达/DNS 污染。
 var provinceDBSources = []string{
+	// GitHub 官方直出优先（raw 与 github.com/raw 跳转两条线路）：
+	// 真实性最强，官方不可达时才回退第三方镜像。
+	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+	"https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v4.xdb",
 	// jsDelivr 四组边缘域名（v4 在 20MB 上限内，实测均 200）
 	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
 	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
 	"https://gcore.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
 	"https://testingcf.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
-	// GitHub 官方直出（raw 与 github.com/raw 跳转两条线路）
-	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
-	"https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v4.xdb",
 	// 公开 GitHub 代理镜像
 	"https://gh-proxy.org/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 	"https://gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
@@ -1048,6 +1082,7 @@ var provinceDBSourcesV6 = []string{
 // 内失败，不会把整个刷新预算耗在一个镜像上），但读体本身允许慢速大文件（读超时由
 // 单次请求 ctx 控制 180s）。
 var provinceDBHTTPClient = &http.Client{
+	CheckRedirect: provinceDBCheckRedirect,
 	Transport: &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -1060,6 +1095,61 @@ var provinceDBHTTPClient = &http.Client{
 		ExpectContinueTimeout: 1 * time.Second,
 	},
 }
+
+// provinceOfficialRedirectHosts 是官方 GitHub 下载允许跳转到的域名
+// （github.com/raw 跳 raw.githubusercontent.com，大文件可能跳
+// objects/codeload 等官方资产域名）。
+var provinceOfficialRedirectHosts = map[string]bool{
+	"raw.githubusercontent.com":            true,
+	"github.com":                           true,
+	"codeload.github.com":                  true,
+	"objects.githubusercontent.com":        true,
+	"media.githubusercontent.com":          true,
+	"release-assets.githubusercontent.com": true,
+}
+
+// provinceDBCheckRedirect 限制离线库下载的跳转：只允许 https、不降级；
+// 原始源是官方 GitHub 时跳转只能去官方域名（「仅官方源」开关因此真
+// 生效，官方源被劫持跳转到第三方会被拒）；原始源是第三方镜像时跳转
+// 只能留在同一域名或去官方域名，不能被镜像甩到任意第三方。
+func provinceDBCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("下载跳转次数过多")
+	}
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("拒绝跳转到非 HTTPS 地址：%s", req.URL.Host)
+	}
+	orig := via[0].URL
+	host := strings.ToLower(req.URL.Hostname())
+	if provinceOfficialSource(orig.String()) {
+		if !provinceOfficialRedirectHosts[host] {
+			return fmt.Errorf("拒绝官方源跳转到非官方域名：%s", host)
+		}
+		return nil
+	}
+	if host == strings.ToLower(orig.Hostname()) || provinceOfficialRedirectHosts[host] {
+		return nil
+	}
+	return fmt.Errorf("拒绝下载源跳转到第三方域名：%s", host)
+}
+
+// provinceOnlineCheckRedirect 限制在线查询的跳转：只能留在原域名、
+// 不降级（ipwho.is 的 https 跳转不许去别的域名；显式启用的明文
+// ip-api.com 也只能留在 ip-api.com）。
+func provinceOnlineCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("在线查询跳转次数过多")
+	}
+	orig := via[0].URL
+	if req.URL.Scheme != orig.Scheme || !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
+		return fmt.Errorf("拒绝在线查询跳转到 %s://%s", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+}
+
+// provinceOnlineHTTPClient 在线查询专用客户端（带跳转限制，不用
+// http.DefaultClient 的无限制跳转）。
+var provinceOnlineHTTPClient = &http.Client{CheckRedirect: provinceOnlineCheckRedirect}
 
 var (
 	// provinceFetch 可被单测替换成固定样本。
@@ -1394,16 +1484,27 @@ func provinceOfficialSource(raw string) bool {
 	}
 }
 
-// checkProvinceDBRollback 防回滚：当前已加载的旧库有该族构建时间，而新
-// 下载的 xdb 构建时间比它早超过 provinceDBRollbackTolerance（1 天）→ 判定
-// 为旧数据/回滚，拒绝替换（IPv4 整体失败保旧库，IPv6 保留旧表并 warning）。
+// checkProvinceDBRollback 防回滚与防未来 built：新下载的 xdb 构建时间
+// 比当前库早超过 provinceDBRollbackTolerance（1 天）→ 判定为旧数据/
+// 回滚；built 在未来超过 1 天 → 数据不可信。两种都拒绝替换（IPv4 整体
+// 失败保旧库，IPv6 保留旧表并 warning），继续试下一个源。
 func checkProvinceDBRollback(old *provinceDBState, built time.Time, v6 bool) error {
+	label := "IPv4"
+	if v6 {
+		label = "IPv6"
+	}
+	// built 在未来（超过 1 天时钟偏差容忍）的数据不可信：镜像伪造一个
+	// 未来 built 就能让防回滚永远判它最新、真官方库反而被判回滚拒收。
+	if !built.IsZero() && built.After(time.Now().Add(provinceDBRollbackTolerance)) {
+		return fmt.Errorf("离线分省库 %s 构建时间在未来（%s），数据不可信，拒绝替换",
+			label, built.UTC().Format(time.RFC3339))
+	}
 	if old == nil || !old.loaded {
 		return nil
 	}
-	label, oldBuilt := "IPv4", old.built
+	oldBuilt := old.built
 	if v6 {
-		label, oldBuilt = "IPv6", old.built6
+		oldBuilt = old.built6
 	}
 	if oldBuilt.IsZero() || built.IsZero() {
 		return nil
@@ -1501,20 +1602,28 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 // provinceAutoRefreshGate 限频：自动刷新失败后最多每小时重试一次。
 var provinceAutoRefreshGate rateGate
 
-// maybeAutoRefreshProvinceDB 后台低频检查：有节点开了省份限制，且离线库没加载
-// 或超过 7 天没更新，就异步刷新（不阻塞轮询）。
+// maybeAutoRefreshProvinceDB 后台低频检查：有节点/端口开了省份限制，且
+// 离线库没加载、超过 7 天没更新、或上次只是部分成功（IPv6 更新失败沿用
+// 旧表/无 IPv6 表，warning 非空）时异步刷新（不阻塞轮询）。部分成功
+// 不等满 7 天：updated 已刷新成现在，按 stale 判要等一周 IPv6 才重试，
+// 期间端口限制 IPv6 全拒/节点 IPv6 只靠在线复核；改为 6 小时后重试。
 func maybeAutoRefreshProvinceDB() {
 	if len(nodeAllowedProvinces()) == 0 && len(portAllowedProvinces()) == 0 {
 		return
 	}
 	st := provinceDBStatusNow()
-	if st.Loaded && !st.Stale {
+	partial := st.Loaded && (st.Warning != "" || st.CountV6 == 0)
+	if st.Loaded && !st.Stale && !partial {
 		return
 	}
 	if st.Refreshing {
 		return
 	}
-	if !provinceAutoRefreshGate.allow(time.Hour) {
+	retryEvery := time.Hour
+	if partial && !st.Stale {
+		retryEvery = 6 * time.Hour
+	}
+	if !provinceAutoRefreshGate.allow(retryEvery) {
 		return
 	}
 	go func() {
@@ -1659,7 +1768,7 @@ func defaultProvinceOnlineFetch(ctx context.Context, raw string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := provinceOnlineHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1769,6 +1878,11 @@ func queueOnlineProvinceLookup(ip string) {
 	provinceOnline.mu.Unlock()
 	provinceOnlinePending.Add(1)
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("在线省份查询异常: %v", r)
+			}
+		}()
 		defer provinceOnlinePending.Add(-1)
 		defer func() {
 			provinceOnline.mu.Lock()

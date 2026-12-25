@@ -1380,9 +1380,11 @@ func TestPythonSyncProvinceGateFields(t *testing.T) {
 	}
 	lp := setupExpiryUser(t)
 	st := &userLimitStore{
-		Users:         map[string]*userLimitEntry{},
-		Nodes:         map[string]int{},
-		NodeProvinces: map[string][]string{"vless-1.json": {"广东"}},
+		Users: map[string]*userLimitEntry{},
+		Nodes: map[string]int{},
+		// 手改过的写法也要规范化：广东省/guangdong → 广东，火星丢弃，
+		// 按固定顺序排序（与 Go cleanProvinceNames 同口径）。
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东省", "guangdong", "火星", "北京"}},
 	}
 	if err := saveUserLimits(st); err != nil {
 		t.Fatal(err)
@@ -1412,6 +1414,10 @@ func TestPythonSyncProvinceGateFields(t *testing.T) {
 		!strings.Contains(s, `"inbound_allowed_provinces": {`) ||
 		!strings.Contains(s, `"vless-1": [`) || !strings.Contains(s, `"广东"`) {
 		t.Errorf("python 新内核应生成省份门控字段: %s", s)
+	}
+	if strings.Contains(s, "广东省") || strings.Contains(s, "guangdong") || strings.Contains(s, "火星") ||
+		strings.Index(s, `"北京"`) > strings.Index(s, `"广东"`) {
+		t.Errorf("python 应规范化省份名（去重/别名/后缀/排序/丢未知）: %s", s)
 	}
 	// 库不存在 → 不下发
 	_ = os.Remove(provinceDBPath())
@@ -1824,12 +1830,12 @@ func TestProvinceDBSourceStatus(t *testing.T) {
 	setupProvinceTest(t)
 	installSampleDB(t)
 	st := provinceDBStatusNow()
-	if st.SourceV4 != "cdn.jsdelivr.net" || st.SourceV6 != "raw.githubusercontent.com" {
+	if st.SourceV4 != "raw.githubusercontent.com" || st.SourceV6 != "raw.githubusercontent.com" {
 		t.Fatalf("应记录首选源域名: %+v", st)
 	}
 	_, out := callAPI(t, newAdminMux(), http.MethodGet, "/api/nodes", "")
 	db, _ := out["province_db"].(map[string]any)
-	if db["source_v4"] != "cdn.jsdelivr.net" || db["source_v6"] != "raw.githubusercontent.com" {
+	if db["source_v4"] != "raw.githubusercontent.com" || db["source_v6"] != "raw.githubusercontent.com" {
 		t.Fatalf("/api/nodes 的 province_db 应含来源域名: %+v", db)
 	}
 }
@@ -1928,9 +1934,9 @@ func TestProvinceOfficialSourcesOnly(t *testing.T) {
 			t.Fatalf("不应认作官方源: %s", u)
 		}
 	}
-	// 默认关闭：首选仍是 jsDelivr
-	if _, _, src4, err := fetchProvinceRangesV4(context.Background()); err != nil || src4 != "cdn.jsdelivr.net" {
-		t.Fatalf("默认应仍走首选源 cdn.jsdelivr.net: %q %v", src4, err)
+	// 默认关闭：首选也是官方源（官方优先，镜像只作回退）
+	if _, _, src4, err := fetchProvinceRangesV4(context.Background()); err != nil || src4 != "raw.githubusercontent.com" {
+		t.Fatalf("默认应官方优先走 raw.githubusercontent.com: %q %v", src4, err)
 	}
 	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{},
 		NodeProvinces: map[string][]string{}, ProvinceOfficialSourcesOnly: true}

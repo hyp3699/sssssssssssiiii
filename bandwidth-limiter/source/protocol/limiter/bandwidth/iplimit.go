@@ -331,15 +331,31 @@ func (t *ipLimitTracker) rejectLocked(metadata *adapter.InboundContext, sourceIP
 		err.throttled = true
 		return err
 	}
-	// Opportunistic cleanup so the throttle map cannot grow without bound
-	// under a spray of distinct source IPs.
-	if len(t.rejectLogged) > 4096 {
-		for key, loggedAt := range t.rejectLogged {
+	if !throttleLogInsert(t.rejectLogged, logKey, now) {
+		err.throttled = true
+	}
+	return err
+}
+
+// rejectLogMaxEntries is the hard cap for rejection-log throttle maps.
+const rejectLogMaxEntries = 4096
+
+// throttleLogInsert records a rejection-log timestamp under key, keeping
+// the map at rejectLogMaxEntries: expired entries are dropped first, and
+// if the map is still full the insert is refused (returns false) so the
+// caller suppresses the log line instead of letting a spray of distinct
+// source IPs grow the map without bound within one log interval.
+func throttleLogInsert(m map[string]time.Time, key string, now time.Time) bool {
+	if _, ok := m[key]; !ok && len(m) >= rejectLogMaxEntries {
+		for k, loggedAt := range m {
 			if now.Sub(loggedAt) >= ipLimitLogInterval {
-				delete(t.rejectLogged, key)
+				delete(m, k)
 			}
 		}
+		if len(m) >= rejectLogMaxEntries {
+			return false
+		}
 	}
-	t.rejectLogged[logKey] = now
-	return err
+	m[key] = now
+	return true
 }

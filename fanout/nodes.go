@@ -277,6 +277,7 @@ type node struct {
 	// 连接限制（中国省份白名单，见 node_province.go）
 	AllowedProvinces   []string        `json:"allowed_provinces,omitempty"`    // 允许的中国省份简称，空 = 不限
 	ProvinceLimitBlock string          `json:"province_limit_block,omitempty"` // 不能设连接限制的原因，空 = 可以设
+	ProvinceLimitWarn  string          `json:"province_limit_warn,omitempty"`  // 存量省份限制不生效/只剩轮询的警告，空 = 无
 	PortOK             map[string]bool `json:"port_ok"`                        // tcp/udp 是否已放行
 	HopOn              bool            `json:"hop_on"`
 	HopRange           string          `json:"hop_range,omitempty"` // 端口跳跃区间 min-max
@@ -872,7 +873,8 @@ func fillNodeRuntime(nodes []*node) {
 		n.IPLimitWarn = nodeIPLimitWarn(n)
 		n.ConnIPLimit = connIPLimitReady()
 		n.AllowedProvinces = nodeAllowedProvincesOf(n.File)
-		n.ProvinceLimitBlock = nodeIPLimitBlockReason(n)
+		n.ProvinceLimitBlock = nodeProvinceLimitBlockReason(n)
+		n.ProvinceLimitWarn = nodeProvinceLimitWarn(n)
 	}
 	// 有链接被纠正了路径，订阅文件也跟着重建一次。
 	if corrected {

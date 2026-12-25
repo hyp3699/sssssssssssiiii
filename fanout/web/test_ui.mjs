@@ -6854,8 +6854,9 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
   assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');
   assert(!fwHtml.includes('data-provopen') && (fwHtml.match(/id="fwmProvSec"/g) || []).length === 1, '不按节点列多行，只有一个连接地区限制区块');
-  assert(fwHtml.includes('通过防火墙（nftables）按端口统一限制') && fwHtml.includes('节点 / SSH / 网页等') &&
-    fwHtml.includes('不在库内的新号段需更新离线库'), '#fwmanage 显示按端口 nftables 说明');
+  assert(fwHtml.includes('通过防火墙（nftables）按端口统一限制') && fwHtml.includes('节点 / 网页等') && !fwHtml.includes('SSH') &&
+    fwHtml.includes('fail-closed') && fwHtml.includes('Docker 发布端口') && fwHtml.includes('CDN 回源'),
+    '#fwmanage 显示按端口 nftables 说明（fail-closed/CDN/DNAT 口径，无 SSH 举例）');
   assert(fwHtml.includes(fwRisk), '#fwmanage 显示面板/网页端口防锁死提示');
   // 非节点端口（网页端口 8443）同样显示该区块，未设置时状态为未限制
   ctx.openFwManage(8443);
@@ -6872,6 +6873,10 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#nodeprovtitle').textContent === '连接地区限制 · 端口 443', '按端口模式标题显示端口 443');
   const provBody = el('#nodeprovbody').innerHTML;
   assert(provBody.includes('按端口统一生效') && provBody.includes('nftables') && provBody.includes('端口 443'), '按端口模式说明按端口 nftables 生效');
+  assert(provBody.includes('fail-closed') && provBody.includes('回环/私网') && provBody.includes('CDN 边缘 IP') &&
+    provBody.includes('Docker 发布端口') && !provBody.includes('sing-box 内核') && !provBody.includes('SSH'),
+    '按端口模式文案：fail-closed/豁免/CDN/DNAT 口径，无关内核升级建议与 SSH 举例已去掉');
+  assert(provBody.includes('全局开关，只影响节点连接限制'), '纯离线开关标注全局/对端口无意义');
   assert(provBody.includes('已选 2 个') && (provBody.match(/data-prov="/g) || []).length === 34, '复用 34 省多选并回显已选');
   assert(provBody.includes('id="nProvDBRefresh"') && provBody.includes('id="nProvOfflineOnly"') && provBody.includes('id="nProvOfficialOnly"'), '按端口模式复用离线库更新与两个开关');
   assert(provBody.includes(fwRisk), '按端口模式显示防锁死醒目提示');

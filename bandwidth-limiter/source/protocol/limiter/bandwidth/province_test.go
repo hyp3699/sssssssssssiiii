@@ -978,3 +978,24 @@ func TestProvinceGateDialAndListenPacket(t *testing.T) {
 		t.Fatalf("listenCalls = %d, want 1", detour.listenCalls)
 	}
 }
+
+// The rejection-log throttle map has a hard cap: a spray of distinct
+// source IPs within one log interval must not grow it without bound.
+func TestThrottleLogInsertHardCap(t *testing.T) {
+	now := time.Now()
+	m := make(map[string]time.Time)
+	for i := 0; i < rejectLogMaxEntries+100; i++ {
+		throttleLogInsert(m, fmt.Sprintf("ip-%d", i), now)
+	}
+	if len(m) > rejectLogMaxEntries {
+		t.Fatalf("throttle map grew past cap: %d > %d", len(m), rejectLogMaxEntries)
+	}
+	if throttleLogInsert(m, "one-more", now) {
+		t.Fatal("insert into a full map with nothing expired must be refused")
+	}
+	// After the interval, expired entries are dropped and inserts resume.
+	later := now.Add(ipLimitLogInterval + time.Second)
+	if !throttleLogInsert(m, "one-more", later) {
+		t.Fatal("insert after expiry must succeed")
+	}
+}

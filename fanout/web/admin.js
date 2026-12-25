@@ -1073,7 +1073,8 @@ function nodeSheetHTML(n, config){
       + '<button id="nFwOpen">端口管理</button>'
       + '<button id="nProvOpen">连接限制</button>'
       + '</div>'
-      + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接</div>' : '')
+      + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接（回环/私网来源豁免不判定）</div>' : '')
+      + (n.province_limit_warn ? '<div class="hintline bad">' + esc(n.province_limit_warn) + '</div>' : '')
       + '</div>'))
 
     + (n.self_steal ? ('<div class="sec"><h3>偷自己伪装站</h3>'
@@ -1487,9 +1488,14 @@ async function openNodeFwBox(n){
 }
 
 // ---- 连接限制（中国省份白名单） ----
-function provinceDBLine(db){
+function provinceDBLine(db, portMode){
   if(!db || !db.loaded){
-    return '离线分省库未下载：未命中在线复核，查不到默认放行' + ((db && db.load_err) ? '（' + db.load_err + '）' : '');
+    // 节点级未命中走在线复核、查不到默认放行（fail-open）；端口级只用
+    // 离线库、查不到一律丢弃（fail-closed），没库时根本保存不了。
+    return (portMode
+      ? '离线分省库未下载：端口连接地区限制只用离线库，没库无法保存（不会默认放行），请先点「更新离线库」'
+      : '离线分省库未下载：未命中在线复核，查不到默认放行')
+      + ((db && db.load_err) ? '（' + db.load_err + '）' : '');
   }
   const t = String(db.updated_at || '').replace('T', ' ').slice(0, 16);
   const src4 = String(db.source_v4 || ''), src6 = String(db.source_v6 || '');
@@ -1517,12 +1523,13 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（不外发客户端 IP）</label>'
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
-    + '<div class="hintline">纯离线：离线库未命中直接放行，不查在线接口；仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载。</div>'
+    + '<div class="hintline">两个开关都是全局设置（节点与端口共用一份）：纯离线只影响节点连接限制（离线库未命中直接放行，不查在线接口），端口连接地区限制本来就只用离线库；仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载，禁用第三方镜像。</div>'
     + '</div></div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
+    + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">建议先更新面板到最新版，再更新/重装 sing-box 内核。只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；离线库同时覆盖 IPv4 与 IPv6，未命中的新段由在线接口复核（默认只走 HTTPS 的 ipwho.is；明文 ip-api.com 默认关闭，需设环境变量 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI=1 才启用；缓存 24 小时），两边都查不到时默认放行。</div></div>';
+    + '<div class="hintline">建议先更新面板到最新版，再更新/重装 sing-box 内核。只允许勾选省份的中国 IP 连接本节点（回环/私网/链路本地来源豁免不判定）；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；离线库同时覆盖 IPv4 与 IPv6，未命中的新段由在线接口复核（默认只走 HTTPS 的 ipwho.is；明文 ip-api.com 默认关闭，需设环境变量 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI=1 才启用；缓存 24 小时），两边都查不到时默认放行。</div></div>';
 }
 
 function bindNodeProvChips(){
@@ -1586,8 +1593,8 @@ function renderNodeProvBox(){
   }
 }
 
-// 按端口模式（#fwmanage → 连接地区限制）的弹窗正文：完全复用 34 省多选、
-// 离线库状态与更新按钮、纯离线 / 仅官方源开关与升级顺序提示。
+// 按端口模式（#fwmanage → 连接地区限制）的弹窗正文：复用 34 省多选、
+// 离线库状态与更新按钮、全局开关；文案按端口级 fail-closed 实情写。
 function portProvBoxHTML(selected, db, settings, port, risk){
   db = db || {};
   settings = settings || {};
@@ -1595,17 +1602,18 @@ function portProvBoxHTML(selected, db, settings, port, risk){
   const chips = CN_PROVINCES.map(p => '<button class="pchip' + (sel.has(p) ? ' on' : '') + '" data-prov="' + p + '">' + p + '</button>').join('');
   return (risk ? '<div class="errline">' + esc(risk) + '</div>' : '')
     + '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
-    + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db)) + '</div>'
+    + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db, true)) + '</div>'
+    + ((db && db.loaded && !db.count_v6) ? '<div class="hintline bad">警告：离线库还没有 IPv6 段表，保存后 IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」补齐 IPv6。</div>' : '')
     + '<div class="rowbtn" style="margin-top:8px"><button id="nProvDBRefresh">更新离线库</button></div>'
     + '<label class="chk" style="margin-top:9px"><input type="checkbox" id="nProvOfflineOnly"'
-    + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（不外发客户端 IP）</label>'
+    + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（全局开关，只影响节点连接限制；端口限制本来就只用离线库）</label>'
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
-    + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
-    + '<div class="hintline">纯离线：离线库未命中直接放行，不查在线接口；仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载。</div>'
+    + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（全局开关，禁用第三方镜像）</label>'
+    + '<div class="hintline">仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载。纯离线开关对端口限制没有意义（端口限制从不查在线接口），改它只影响节点连接限制。</div>'
     + '</div></div>'
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / SSH / 网页等）。仅使用离线库：所选省份之外的来源 IP 直接丢弃，不在库内的新号段需先点「更新离线库」。建议先更新面板到最新版，再更新/重装 sing-box 内核。</div></div>';
+    + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>';
 }
 
 function bindNodeProvFooter(){
@@ -1616,7 +1624,8 @@ function bindNodeProvFooter(){
       const port = nodeProvPort;
       const r = await withBusy(e && e.currentTarget, () => postJSON('/api/firewall/provinces', {port, provinces: list}));
       if(r.error){ toast(r.error, true); return; }
-      toast(list.length ? ('端口 ' + port + ' 连接地区限制已保存：仅 ' + list.join('、')) : ('端口 ' + port + ' 连接地区限制已关闭'));
+      toast((list.length ? ('端口 ' + port + ' 连接地区限制已保存：仅 ' + list.join('、') + '（回环/私网除外）') : ('端口 ' + port + ' 连接地区限制已关闭'))
+        + ((r.warnings && r.warnings.length) ? '；警告：' + r.warnings.join('；') : ''), !!(r.warnings && r.warnings.length));
       if(r.province_db) nodeProvDB = r.province_db;
       if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
       if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
@@ -4885,7 +4894,7 @@ function fwAllowedEntry(port){
 
 function fwProvStatusText(provs){
   const pv = (provs || []).filter(Boolean);
-  return pv.length ? ('仅允许 ' + pv.join('、') + ' 的中国 IP 连接') : '未限制';
+  return pv.length ? ('仅允许 ' + pv.join('、') + ' 的中国 IP 连接（回环/私网除外，查不到一律丢弃）') : '未限制';
 }
 
 function fwProvSectionHTML(port){
@@ -4894,7 +4903,7 @@ function fwProvSectionHTML(port){
     + '<div class="drow"><span class="grow" id="fwmProvStatus">' + esc(fwProvStatusText(e.allowed_provinces || [])) + '</span>'
     + '<button id="fwmProvOpen">连接地区限制</button></div>'
     + (e.risk_hint ? '<div class="hintline bad">' + esc(e.risk_hint) + '</div>' : '')
-    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / SSH / 网页等）；仅使用离线库，不在库内的新号段需更新离线库。</div>'
+    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口不要叠加（边缘 IP 会被丢弃）；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
     + '</div>';
 }
 
