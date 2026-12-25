@@ -21,16 +21,18 @@ type BandwidthLimiterOutboundOptions struct {
 	// default (90 seconds, matching the panel's sticky-slot grace).
 	IPLimitGraceSeconds int `json:"ip_limit_grace_seconds,omitempty"`
 	// InboundProvinceDB is the path to the panel's offline province
-	// database (cn_province_db.bin, FCPDB2). Read once when the outbound is
+	// database (cn_province_db.bin, FCPDB3; legacy FCPDB2 / FCPDB1 also
+	// accepted). Read once when the outbound is
 	// created and kept in memory; a missing or invalid file only disables
 	// the gate with a warning (fail open) and never fails startup.
 	InboundProvinceDB string `json:"inbound_province_db,omitempty"`
 	// InboundAllowedProvinces maps an inbound tag to the Chinese province
 	// names allowed to connect to it (the panel's node province whitelist).
 	// With InboundProvinceDB loaded, a connection from a known foreign IPv4
-	// or from a province outside the list is rejected at connection time,
-	// before any IP-limit slot is claimed. Missing/unknown sources and IPv6
-	// stay fail-open for the panel's online fallback.
+	// or IPv6 range (or from a province outside the list) is rejected at
+	// connection time, before any IP-limit slot is claimed. Unknown
+	// sources, missing/unknown ranges and IPv6 with a legacy IPv4-only
+	// database stay fail-open for the panel's online fallback.
 	InboundAllowedProvinces map[string][]string `json:"inbound_allowed_provinces,omitempty"`
 	Route                   RouteOptions        `json:"route"`
 }

@@ -6780,12 +6780,20 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     '端口管理放行/关闭走 /api/firewall');
 
   // 连接限制弹窗：34 省紧凑多选、清空/保存/更新离线库、库状态
-  const provHtml = ctx.nodeProvBoxHTML(wsNode2, ['广东', '浙江'], { loaded: true, count: 34861, foreign_count: 9451, updated_at: '2026-12-24T22:00:00+08:00' });
+  const provHtml = ctx.nodeProvBoxHTML(wsNode2, ['广东', '浙江'], { loaded: true, count: 34861, foreign_count: 9451, count_v6: 13676, foreign_count_v6: 5725, updated_at: '2026-12-24T22:00:00+08:00' });
   const chipCount = (provHtml.match(/data-prov="/g) || []).length;
   assert(chipCount === 34 && provHtml.includes('>广东<') && provHtml.includes('>台湾<') && provHtml.includes('>香港<'), '34 个省级行政区多选按钮');
   assert(provHtml.includes('pchip on') && provHtml.includes('id="nProvDBRefresh"') && provHtml.includes('更新离线库'), '回显已选省份 + 更新离线库按钮');
-  assert(provHtml.includes('离线分省库已加载：34861 个 IP 段') && provHtml.includes('含境外 9451 段') && provHtml.includes('2026-12-24 22:00'), '显示离线库状态（含境外段数）');
-  assert(provHtml.includes('新内核连接时直接拒绝境外与非允许省份（0 字节放行）') && provHtml.includes('未命中的新段/IPv6 由在线接口复核'), '提示新内核连接时秒拒与在线复核');
+  assert(provHtml.includes('离线分省库已加载：IPv4 34861 段') && provHtml.includes('含境外 9451 段') &&
+    provHtml.includes('/ IPv6 13676 段') && provHtml.includes('含境外 5725 段') && provHtml.includes('2026-12-24 22:00'),
+    '显示离线库状态（IPv4/IPv6 段数、境外段数与更新时间）');
+  assert(provHtml.includes('新内核连接时直接拒绝境外与非允许省份（0 字节放行）') &&
+    provHtml.includes('离线库同时覆盖 IPv4 与 IPv6') && provHtml.includes('未命中的新段由在线接口复核'),
+    '提示新内核连接时秒拒、IPv4/IPv6 离线覆盖与在线复核');
+  const provNoV6 = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 34861, foreign_count: 9451, updated_at: '2026-12-24T22:00:00+08:00' });
+  assert(provNoV6.includes('/ IPv6 0 段'), '旧 FCPDB2 无 IPv6 表时显示 IPv6 0 段');
+  const provWarn = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 34861, foreign_count: 9451, count_v6: 13676, foreign_count_v6: 5725, warning: 'IPv6 更新失败，沿用旧 IPv6 段表', updated_at: '2026-12-24T22:00:00+08:00' });
+  assert(provWarn.includes('IPv6 更新失败，沿用旧 IPv6 段表'), 'IPv6 部分更新 warning 显示');
   const provEmpty = ctx.nodeProvBoxHTML(wsNode2, [], { loaded: false });
   assert(provEmpty.includes('离线分省库未下载'), '离线库未下载时给出提示');
   const provBlocked = ctx.nodeProvBoxHTML(Object.assign({}, wsNode2, { province_limit_block: 'WireGuard 不支持' }), [], {});

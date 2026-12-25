@@ -3,20 +3,22 @@ package main
 // 节点「连接限制」：中国省份白名单（离线分省库为主 + 在线复核兜底）。
 //
 // 用户明确拍板只按中国省份限制，不动 nftables（端口放行仍走 /api/firewall）：
-//   - 离线库：从 lionsoul2014/ip2region 的 IPv4 xdb（v3，region 格式
-//     国家|省份|城市|ISP|iso-alpha2）里抽出 ISO=CN 的分省段（含港澳台）
+//   - 离线库：从 lionsoul2014/ip2region 的 IPv4 xdb 与 IPv6 xdb（v3，region
+//     格式 国家|省份|城市|ISP|iso-alpha2）里抽出 ISO=CN 的分省段（含港澳台）
 //     与已知非 CN/HK/MO/TW 的境外段（下标 254 = provinceForeignIdx，
 //     Reserved 的 iso=0 不算），合并相邻同下标段后落成本面板自己的紧凑
-//     二进制库（cn_province_db.bin，魔数 FCPDB2，每个段 9 字节：起始 IP /
-//     结束 IP / 下标，二分查找微秒级，零额外下载）。
-//     源地址（按顺序尝试）：
-//       https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
-//       https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb
-//       https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb
+//     二进制库（cn_province_db.bin，魔数 FCPDB3：IPv4 段 9 字节 +
+//     IPv6 段 33 字节，二分查找微秒级，零额外下载）。
+//     源地址（按顺序尝试，IPv4 与 IPv6 各自独立回退）：
+//       IPv4：cdn.jsdelivr.net → raw.githubusercontent.com → fastly.jsdelivr.net → gh-proxy.com
+//       IPv6：raw.githubusercontent.com → gh-proxy.com → cdn.jsdelivr.net → fastly.jsdelivr.net
+//       （IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限，实测 jsDelivr 403）
 //     纯 Go 自己解析 xdb（不往 go.mod 加依赖）；下载后严格校验（魔数、CRC32、
-//     段数、省份覆盖数、段数骤降）才原子替换，坏数据 / 拉取失败保留旧文件。
+//     段数、省份覆盖数、段数骤降）才原子替换，坏数据 / 拉取失败保留旧文件；
+//     只有 IPv6 拉取失败时保留旧 IPv6 段表（绝不覆盖成空表），日志与状态里
+//     明确给出 warning。
 //   - 离线 FOREIGN 段（下标 254）直接判定为境外并踢出，不再触发异步在线查询。
-//   - 在线兜底：离线未命中（无省份归属的中国段、本地还没库、IPv6）时
+//   - 在线兜底：离线未命中（无省份归属的中国段、本地还没库、无 IPv6 表的旧库）时
 //     异步查免 Key 接口（ipwho.is UTF-8 JSON → ip-api.com UTF-8 JSON，超时 4s、
 //     响应体限 64KB），并发上限 8、in-flight 去重；成功缓存 24h、失败退避 5 分钟，
 //     最多 4096 条。当前轮先放行，下一轮命中缓存再判定（不阻塞 3 秒轮询）。
@@ -29,6 +31,7 @@ package main
 //     送进 limiter（占位名单 + 空名占位），但不会写假的 inbound_ip_limits。
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -328,7 +331,7 @@ func setNodeProvinces(file string, provinces []string) error {
 	// 首次启用且本地没有离线库：后台异步拉取，不阻塞保存。
 	if len(norm) > 0 && !provinceDBCurrent().loaded {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 			defer cancel()
 			if _, err := refreshProvinceDB(ctx); err != nil {
 				log.Printf("离线分省库后台下载失败: %v", err)
@@ -342,16 +345,25 @@ func setNodeProvinces(file string, provinces []string) error {
 
 const (
 	provinceDBFileName = "cn_province_db.bin"
-	// FCPDB2 在旧 FCPDB1 的基础上允许下标 254（境外段）。解码仍兼容
-	// FCPDB1（只有 0..33 的旧库，境外走在线兜底），下次刷新自动升到 FCPDB2。
-	provinceDBMagic       = "FCPDB2\n"
+	// FCPDB3 在 FCPDB2（IPv4 段表 0..33 中国省级 + 254 境外）的基础上新增
+	// IPv6 段表（每条 33 字节：start [16]byte | end [16]byte | idx u8，
+	// 网络字节序）。大端头：
+	//   magic(7) + updated u64 + built4 u64 + built6 u64 +
+	//   count4 u32 + count6 u32 + crc32 u32 = 43 字节
+	// CRC32（IEEE）覆盖两段表全部条目字节（先 IPv4 表后 IPv6 表）。
+	// 解码兼容旧 FCPDB2 / FCPDB1（无 IPv6 段表，IPv6 走在线兜底），下次刷新
+	// 自动升到 FCPDB3。内核 bandwidth-limiter 的 province.go 按逐字节相同的格式读取。
+	provinceDBMagic       = "FCPDB3\n"
+	provinceDBMagicV2     = "FCPDB2\n"
 	provinceDBMagicLegacy = "FCPDB1\n"
-	provinceDBHeadLen     = 7 + 8 + 8 + 4 + 4 // magic + updated + built + count + crc32 = 31
-	provinceEntrySize     = 9                 // start u32 + end u32 + idx u8
+	provinceDBHeadLen     = 7 + 8 + 8 + 8 + 4 + 4 + 4 // = 43
+	provinceDBHeadLenV2   = 7 + 8 + 8 + 4 + 4         // = 31
+	provinceEntrySize     = 9                         // start u32 + end u32 + idx u8
+	provinceEntrySizeV6   = 33                        // start [16]byte + end [16]byte + idx u8
 	provinceDBMaxCount    = 2000000
-	// provinceForeignIdx 是「已知非 CN/HK/MO/TW 的境外 IPv4 段」下标：
-	// 0..33 是 cnProvinces 的 34 个省级行政区。内核 bandwidth-limiter
-	// 的门控解析（province.go）按同样的字节格式与下标常量读取。
+	provinceDBMaxCountV6  = 2000000
+	// provinceForeignIdx 是「已知非 CN/HK/MO/TW 的境外段」下标：
+	// 0..33 是 cnProvinces 的 34 个省级行政区。
 	provinceForeignIdx = 254
 )
 
@@ -363,29 +375,86 @@ type provinceRange struct {
 	prov  uint8
 }
 
+// provinceRangeV6 是一条 IPv6 区间（含两端，网络字节序）及所属下标。
+type provinceRangeV6 struct {
+	start [16]byte
+	end   [16]byte
+	prov  uint8
+}
+
+// provinceDBContent 是离线库编码/解码后的完整内容（IPv4 + IPv6 两张段表）。
+type provinceDBContent struct {
+	updated time.Time
+	built4  time.Time
+	built6  time.Time
+	ranges4 []provinceRange
+	ranges6 []provinceRangeV6
+}
+
+func compareIP16(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }
+
+// incIP16 返回 ip+1；全 0xff 时回绕为 0（只用于相邻段合并判重，回绕时
+// 后面不可能再有更大的 start，不会误并）。
+func incIP16(ip [16]byte) [16]byte {
+	for i := 15; i >= 0; i-- {
+		ip[i]++
+		if ip[i] != 0 {
+			break
+		}
+	}
+	return ip
+}
+
+func unixOrZero(t time.Time) uint64 {
+	if t.IsZero() {
+		return 0
+	}
+	return uint64(t.Unix())
+}
+
+func timeOrZero(u uint64) time.Time {
+	if u == 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(u), 0)
+}
+
 func provinceDBPath() string {
 	return filepath.Join(panelPaths().UserManagerDir, provinceDBFileName)
 }
 
-// encodeProvinceDB 把区间表编码成二进制库（tiny endian 约定：头与段都用大端）。
-func encodeProvinceDB(updated, built time.Time, ranges []provinceRange) []byte {
-	entries := make([]byte, len(ranges)*provinceEntrySize)
-	for i, r := range ranges {
-		off := i * provinceEntrySize
-		binary.BigEndian.PutUint32(entries[off:], r.start)
-		binary.BigEndian.PutUint32(entries[off+4:], r.end)
-		entries[off+8] = r.prov
+// encodeProvinceDB 把 IPv4 + IPv6 区间表编码成 FCPDB3 二进制库（头与段都用大端；
+// IPv6 地址按网络字节序原样存放）。
+func encodeProvinceDB(c provinceDBContent) []byte {
+	entries := make([]byte, 0, len(c.ranges4)*provinceEntrySize+len(c.ranges6)*provinceEntrySizeV6)
+	for _, r := range c.ranges4 {
+		var b [9]byte
+		binary.BigEndian.PutUint32(b[0:], r.start)
+		binary.BigEndian.PutUint32(b[4:], r.end)
+		b[8] = r.prov
+		entries = append(entries, b[:]...)
+	}
+	for _, r := range c.ranges6 {
+		var b [33]byte
+		copy(b[0:16], r.start[:])
+		copy(b[16:32], r.end[:])
+		b[32] = r.prov
+		entries = append(entries, b[:]...)
 	}
 	crc := crc32.ChecksumIEEE(entries)
 	out := make([]byte, 0, provinceDBHeadLen+len(entries))
 	out = append(out, provinceDBMagic...)
 	var b8 [8]byte
-	binary.BigEndian.PutUint64(b8[:], uint64(updated.Unix()))
+	binary.BigEndian.PutUint64(b8[:], unixOrZero(c.updated))
 	out = append(out, b8[:]...)
-	binary.BigEndian.PutUint64(b8[:], uint64(built.Unix()))
+	binary.BigEndian.PutUint64(b8[:], unixOrZero(c.built4))
+	out = append(out, b8[:]...)
+	binary.BigEndian.PutUint64(b8[:], unixOrZero(c.built6))
 	out = append(out, b8[:]...)
 	var b4 [4]byte
-	binary.BigEndian.PutUint32(b4[:], uint32(len(ranges)))
+	binary.BigEndian.PutUint32(b4[:], uint32(len(c.ranges4)))
+	out = append(out, b4[:]...)
+	binary.BigEndian.PutUint32(b4[:], uint32(len(c.ranges6)))
 	out = append(out, b4[:]...)
 	binary.BigEndian.PutUint32(b4[:], crc)
 	out = append(out, b4[:]...)
@@ -393,74 +462,126 @@ func encodeProvinceDB(updated, built time.Time, ranges []provinceRange) []byte {
 	return out
 }
 
-// decodeProvinceDB 严格校验并解码离线库；任何一项不对都报错（坏文件不加载）。
-func decodeProvinceDB(blob []byte) (updated, built time.Time, ranges []provinceRange, err error) {
-	if len(blob) < provinceDBHeadLen {
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("不是离线分省库文件")
+// decodeProvinceDB 严格校验并解码离线库（FCPDB3 / FCPDB2 / FCPDB1）；任何一项
+// 不对都报错（坏文件不加载）。旧 FCPDB2 / FCPDB1 没有 IPv6 段表，ranges6 为空。
+func decodeProvinceDB(blob []byte) (provinceDBContent, error) {
+	var c provinceDBContent
+	if len(blob) < len(provinceDBMagic) {
+		return c, fmt.Errorf("不是离线分省库文件")
 	}
 	magic := string(blob[:len(provinceDBMagic)])
+	var headLen, count4, count6 int
+	var crc uint32
 	legacy := false
 	switch magic {
 	case provinceDBMagic:
-	case provinceDBMagicLegacy:
-		legacy = true
+		headLen = provinceDBHeadLen
+		if len(blob) < headLen {
+			return c, fmt.Errorf("不是离线分省库文件")
+		}
+		p := len(provinceDBMagic)
+		c.updated = timeOrZero(binary.BigEndian.Uint64(blob[p : p+8]))
+		p += 8
+		c.built4 = timeOrZero(binary.BigEndian.Uint64(blob[p : p+8]))
+		p += 8
+		c.built6 = timeOrZero(binary.BigEndian.Uint64(blob[p : p+8]))
+		p += 8
+		count4 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		count6 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		crc = binary.BigEndian.Uint32(blob[p : p+4])
+	case provinceDBMagicV2, provinceDBMagicLegacy:
+		headLen = provinceDBHeadLenV2
+		if len(blob) < headLen {
+			return c, fmt.Errorf("不是离线分省库文件")
+		}
+		legacy = magic == provinceDBMagicLegacy
+		p := len(provinceDBMagic)
+		c.updated = timeOrZero(binary.BigEndian.Uint64(blob[p : p+8]))
+		p += 8
+		c.built4 = timeOrZero(binary.BigEndian.Uint64(blob[p : p+8]))
+		p += 8
+		count4 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		crc = binary.BigEndian.Uint32(blob[p : p+4])
 	default:
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("不是离线分省库文件")
+		return c, fmt.Errorf("不是离线分省库文件")
 	}
-	p := len(provinceDBMagic)
-	updated = time.Unix(int64(binary.BigEndian.Uint64(blob[p:p+8])), 0)
-	p += 8
-	built = time.Unix(int64(binary.BigEndian.Uint64(blob[p:p+8])), 0)
-	p += 8
-	count := int(binary.BigEndian.Uint32(blob[p : p+4]))
-	p += 4
-	crc := binary.BigEndian.Uint32(blob[p : p+4])
-	p += 4
-	if count <= 0 || count > provinceDBMaxCount {
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库段数异常（%d）", count)
+	if count4 <= 0 || count4 > provinceDBMaxCount {
+		return c, fmt.Errorf("离线分省库段数异常（%d）", count4)
 	}
-	if len(blob) != provinceDBHeadLen+count*provinceEntrySize {
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库长度不符")
+	if count6 < 0 || count6 > provinceDBMaxCountV6 {
+		return c, fmt.Errorf("离线分省库 IPv6 段数异常（%d）", count6)
 	}
-	entries := blob[provinceDBHeadLen:]
+	if len(blob) != headLen+count4*provinceEntrySize+count6*provinceEntrySizeV6 {
+		return c, fmt.Errorf("离线分省库长度不符")
+	}
+	entries := blob[headLen:]
 	if crc32.ChecksumIEEE(entries) != crc {
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库校验和不对")
+		return c, fmt.Errorf("离线分省库校验和不对")
 	}
-	ranges = make([]provinceRange, count)
+	c.ranges4 = make([]provinceRange, count4)
 	var prevEnd uint32
-	for i := 0; i < count; i++ {
+	for i := 0; i < count4; i++ {
 		off := i * provinceEntrySize
 		s := binary.BigEndian.Uint32(entries[off:])
 		e := binary.BigEndian.Uint32(entries[off+4:])
 		prov := entries[off+8]
 		if s > e {
-			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段区间无效", i)
+			return c, fmt.Errorf("离线分省库第 %d 段区间无效", i)
 		}
 		if i > 0 && s <= prevEnd {
-			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段与上一段重叠", i)
+			return c, fmt.Errorf("离线分省库第 %d 段与上一段重叠", i)
 		}
 		if prov == provinceForeignIdx {
 			if legacy {
-				return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
+				return c, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
 			}
 		} else if int(prov) >= len(cnProvinces) {
-			return time.Time{}, time.Time{}, nil, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
+			return c, fmt.Errorf("离线分省库第 %d 段省份下标无效", i)
 		}
-		ranges[i] = provinceRange{start: s, end: e, prov: prov}
+		c.ranges4[i] = provinceRange{start: s, end: e, prov: prov}
 		prevEnd = e
 	}
-	return updated, built, ranges, nil
+	if count6 > 0 {
+		base := count4 * provinceEntrySize
+		c.ranges6 = make([]provinceRangeV6, count6)
+		var prevEnd6 [16]byte
+		for i := 0; i < count6; i++ {
+			off := base + i*provinceEntrySizeV6
+			var s, e [16]byte
+			copy(s[:], entries[off:off+16])
+			copy(e[:], entries[off+16:off+32])
+			prov := entries[off+32]
+			if compareIP16(s, e) > 0 {
+				return c, fmt.Errorf("离线分省库 IPv6 第 %d 段区间无效", i)
+			}
+			if i > 0 && compareIP16(s, prevEnd6) <= 0 {
+				return c, fmt.Errorf("离线分省库 IPv6 第 %d 段与上一段重叠", i)
+			}
+			if prov != provinceForeignIdx && int(prov) >= len(cnProvinces) {
+				return c, fmt.Errorf("离线分省库 IPv6 第 %d 段省份下标无效", i)
+			}
+			c.ranges6[i] = provinceRangeV6{start: s, end: e, prov: prov}
+			prevEnd6 = e
+		}
+	}
+	return c, nil
 }
 
 // provinceDBState 是当前已加载的离线库（只读快照）。
 type provinceDBState struct {
-	key          string // 路径 + 大小 + mtime；文件变了自动重读
-	loaded       bool
-	updated      time.Time
-	built        time.Time
-	ranges       []provinceRange
-	foreignCount int
-	loadErr      string
+	key            string // 路径 + 大小 + mtime；文件变了自动重读
+	loaded         bool
+	updated        time.Time
+	built          time.Time // IPv4 xdb 构建时间
+	built6         time.Time // IPv6 xdb 构建时间（旧 FCPDB2 为空）
+	ranges         []provinceRange
+	rangesV6       []provinceRangeV6
+	foreignCount   int
+	foreignCountV6 int
+	loadErr        string
 }
 
 var provinceDBCache struct {
@@ -515,17 +636,24 @@ func provinceDBCurrent() *provinceDBState {
 	case loadErr != nil:
 		ns.loadErr = "读取离线分省库失败：" + loadErr.Error()
 	default:
-		updated, built, ranges, derr := decodeProvinceDB(blob)
+		content, derr := decodeProvinceDB(blob)
 		if derr != nil {
 			ns.loadErr = derr.Error()
 		} else {
 			ns.loaded = true
-			ns.updated = updated
-			ns.built = built
-			ns.ranges = ranges
-			for _, r := range ranges {
+			ns.updated = content.updated
+			ns.built = content.built4
+			ns.built6 = content.built6
+			ns.ranges = content.ranges4
+			ns.rangesV6 = content.ranges6
+			for _, r := range content.ranges4 {
 				if r.prov == provinceForeignIdx {
 					ns.foreignCount++
+				}
+			}
+			for _, r := range content.ranges6 {
+				if r.prov == provinceForeignIdx {
+					ns.foreignCountV6++
 				}
 			}
 		}
@@ -540,24 +668,46 @@ func provinceDBCurrent() *provinceDBState {
 }
 
 // lookupProvinceOffline 离线匹配：命中返回 ("CN", 省份简称, true) 或
-// ("FOREIGN", "", true)；未命中/无库返回 ok=false。只覆盖 IPv4（IPv6 走在线兜底）。
+// ("FOREIGN", "", true)；未命中/无库返回 ok=false。
+// IPv4-mapped IPv6 先 Unmap() 走 IPv4 表；纯 IPv6 查 IPv6 表（旧 FCPDB2 /
+// FCPDB1 没有 IPv6 表，返回未命中走在线兜底）。
 func lookupProvinceOffline(ip netip.Addr) (country, province string, ok bool) {
 	if !ip.IsValid() {
 		return "", "", false
 	}
 	ip = ip.Unmap()
-	if !ip.Is4() {
+	if !ip.Is4() && !ip.Is6() {
 		return "", "", false
 	}
 	db := provinceDBCurrent()
-	if db == nil || !db.loaded || len(db.ranges) == 0 {
+	if db == nil || !db.loaded {
 		return "", "", false
 	}
-	v := binary.BigEndian.Uint32(ip.AsSlice())
-	ranges := db.ranges
-	// 区间按 end 升序且不重叠：找到第一个 end >= v 的段再核对 start。
-	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
-	if i < len(ranges) && ranges[i].start <= v {
+	if ip.Is4() {
+		if len(db.ranges) == 0 {
+			return "", "", false
+		}
+		v := binary.BigEndian.Uint32(ip.AsSlice())
+		ranges := db.ranges
+		// 区间按 end 升序且不重叠：找到第一个 end >= v 的段再核对 start。
+		i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
+		if i < len(ranges) && ranges[i].start <= v {
+			if ranges[i].prov == provinceForeignIdx {
+				return "FOREIGN", "", true
+			}
+			if int(ranges[i].prov) < len(cnProvinces) {
+				return "CN", cnProvinces[ranges[i].prov], true
+			}
+		}
+		return "", "", false
+	}
+	if len(db.rangesV6) == 0 {
+		return "", "", false
+	}
+	v := ip.As16()
+	ranges := db.rangesV6
+	i := sort.Search(len(ranges), func(i int) bool { return compareIP16(ranges[i].end, v) >= 0 })
+	if i < len(ranges) && compareIP16(ranges[i].start, v) <= 0 {
 		if ranges[i].prov == provinceForeignIdx {
 			return "FOREIGN", "", true
 		}
@@ -587,6 +737,9 @@ func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, er
 	endPtr := int(binary.LittleEndian.Uint32(blob[12:16]))
 	if ver < 2 || ver > 3 {
 		return nil, time.Time{}, fmt.Errorf("不支持的 xdb 版本 %d", ver)
+	}
+	if binary.LittleEndian.Uint16(blob[16:18]) == 6 {
+		return nil, time.Time{}, fmt.Errorf("这是 IPv6 xdb，不是 IPv4 xdb")
 	}
 	if startPtr < 256 || endPtr < startPtr || endPtr >= len(blob) || (endPtr-startPtr)%14 != 0 {
 		return nil, time.Time{}, fmt.Errorf("xdb 段索引越界或损坏")
@@ -634,6 +787,79 @@ func parseIP2RegionXDB(blob []byte) (ranges []provinceRange, built time.Time, er
 	}
 	if !sort.SliceIsSorted(out, func(i, j int) bool { return out[i].start < out[j].start }) {
 		return nil, time.Time{}, fmt.Errorf("xdb 分省区间顺序异常")
+	}
+	return out, built, nil
+}
+
+// parseIP2RegionXDB6 解析 lionsoul2014/ip2region 的 IPv6 xdb（v3）：头 20 字节比
+// IPv4 xdb 多出 IPVersion u16=6 与 RuntimePtrBytes u16=4（小端），仍然 256 字节头
+// + 512KiB 向量索引；段索引每段 38 字节：startIP [16]byte、endIP [16]byte（
+// 16 字节网络字节序原样存放）、dataLen u16、dataPtr u32（后两项小端）。
+// region 字符串格式同 IPv4（国家|省份|城市|ISP|iso-alpha2），下标规则与合并
+// 方式也相同（Reserved iso=0 跳过，相邻同下标合并）。
+func parseIP2RegionXDB6(blob []byte) (ranges []provinceRangeV6, built time.Time, err error) {
+	if len(blob) < 256+512*1024 {
+		return nil, time.Time{}, fmt.Errorf("IPv6 xdb 文件过小（%d 字节）", len(blob))
+	}
+	ver := binary.LittleEndian.Uint16(blob[0:2])
+	created := binary.LittleEndian.Uint32(blob[4:8])
+	startPtr := int(binary.LittleEndian.Uint32(blob[8:12]))
+	endPtr := int(binary.LittleEndian.Uint32(blob[12:16]))
+	ipVer := binary.LittleEndian.Uint16(blob[16:18])
+	if ver < 2 || ver > 3 {
+		return nil, time.Time{}, fmt.Errorf("不支持的 xdb 版本 %d", ver)
+	}
+	if ipVer != 6 {
+		return nil, time.Time{}, fmt.Errorf("不是 IPv6 xdb（ip_version=%d）", ipVer)
+	}
+	const segSize = 38 // 16 + 16 + 2 + 4
+	if startPtr < 256 || endPtr < startPtr || endPtr >= len(blob) || (endPtr-startPtr)%segSize != 0 {
+		return nil, time.Time{}, fmt.Errorf("IPv6 xdb 段索引越界或损坏")
+	}
+	count := (endPtr-startPtr)/segSize + 1
+	if count <= 0 || count > provinceDBMaxCountV6 {
+		return nil, time.Time{}, fmt.Errorf("IPv6 xdb 段数异常（%d）", count)
+	}
+	built = time.Unix(int64(created), 0)
+	out := make([]provinceRangeV6, 0, count/16)
+	var prevEnd [16]byte
+	havePrev := false
+	for i := 0; i < count; i++ {
+		off := startPtr + i*segSize
+		var sip, eip [16]byte
+		copy(sip[:], blob[off:off+16])
+		copy(eip[:], blob[off+16:off+32])
+		dlen := int(binary.LittleEndian.Uint16(blob[off+32 : off+34]))
+		dptr := int(binary.LittleEndian.Uint32(blob[off+34 : off+38]))
+		if compareIP16(sip, eip) > 0 || dlen <= 0 || dptr < 0 || dptr+dlen > len(blob) {
+			return nil, time.Time{}, fmt.Errorf("IPv6 xdb 第 %d 段索引损坏", i)
+		}
+		// 正常 xdb 段按 startIP 升序、互不重叠；坏数据重叠时裁掉重叠部分。
+		if havePrev && compareIP16(sip, prevEnd) <= 0 {
+			if compareIP16(eip, prevEnd) <= 0 {
+				continue
+			}
+			sip = incIP16(prevEnd)
+		}
+		prevEnd = eip
+		havePrev = true
+		idx, ok := segmentIdxFromIP2Region(blob[dptr:dptr+dlen], ver)
+		if !ok {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].prov == idx && compareIP16(sip, incIP16(out[n-1].end)) <= 0 {
+			if compareIP16(eip, out[n-1].end) > 0 {
+				out[n-1].end = eip
+			}
+			continue
+		}
+		out = append(out, provinceRangeV6{start: sip, end: eip, prov: idx})
+	}
+	if len(out) == 0 {
+		return nil, time.Time{}, fmt.Errorf("IPv6 xdb 里没有可用的分省数据")
+	}
+	if !sort.SliceIsSorted(out, func(i, j int) bool { return compareIP16(out[i].start, out[j].start) < 0 }) {
+		return nil, time.Time{}, fmt.Errorf("IPv6 xdb 分省区间顺序异常")
 	}
 	return out, built, nil
 }
@@ -704,6 +930,17 @@ var provinceDBSources = []string{
 	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
 	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
 	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+	"https://gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+}
+
+// IPv6 xdb 约 37MB，超过 jsDelivr 单文件 20MB 上限（实测 cdn.jsdelivr.net /
+// fastly.jsdelivr.net 均 403），所以官方 raw.githubusercontent.com 打头，
+// gh-proxy.com 镜像随后，jsDelivr 放最后（将来若放宽上限可直接生效）。
+var provinceDBSourcesV6 = []string{
+	"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://gh-proxy.com/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+	"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v6.xdb",
+	"https://fastly.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v6.xdb",
 }
 
 var (
@@ -713,7 +950,10 @@ var (
 	// 3.5 万段（其中境外约 9,500 段），阈值留 2 倍左右余量。
 	provinceDBMinRanges        = 20000
 	provinceDBMinForeignRanges = 5000
-	provinceDBMinProvinces     = 30
+	// IPv6 xdb 合并后实测约 1.37 万段（境外约 5,700 段，覆盖 34 省）。
+	provinceDBMinRangesV6        = 8000
+	provinceDBMinForeignRangesV6 = 3000
+	provinceDBMinProvinces       = 30
 	// 新数据段数低于旧数据这个百分比时拒绝替换（防上游临时出错把库弄残）。
 	provinceDBMaxShrinkPct = 70
 	// 离线库多少天没更新算过期（后台自动刷新）。
@@ -722,6 +962,11 @@ var (
 	provinceRefreshBusy atomic.Bool
 	provinceRefreshMu   sync.Mutex
 	provinceLastErr     struct {
+		mu  sync.Mutex
+		msg string
+	}
+	// provinceLastWarn 是部分更新警告（如 IPv6 源失败、沿用旧 IPv6 表）。
+	provinceLastWarn struct {
 		mu  sync.Mutex
 		msg string
 	}
@@ -739,21 +984,37 @@ func getProvinceLastErr() string {
 	return provinceLastErr.msg
 }
 
+func setProvinceLastWarn(msg string) {
+	provinceLastWarn.mu.Lock()
+	provinceLastWarn.msg = msg
+	provinceLastWarn.mu.Unlock()
+}
+
+func getProvinceLastWarn() string {
+	provinceLastWarn.mu.Lock()
+	defer provinceLastWarn.mu.Unlock()
+	return provinceLastWarn.msg
+}
+
 // provinceDBStatus 是 /api/nodes 里的 province_db 状态摘要。
 type provinceDBStatus struct {
-	Loaded       bool   `json:"loaded"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
-	Count        int    `json:"count"`
-	ForeignCount int    `json:"foreign_count,omitempty"`
-	BuiltAt      string `json:"built_at,omitempty"`
-	Stale        bool   `json:"stale,omitempty"`
-	Refreshing   bool   `json:"refreshing,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
-	LoadErr      string `json:"load_err,omitempty"`
+	Loaded         bool   `json:"loaded"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+	Count          int    `json:"count"`
+	ForeignCount   int    `json:"foreign_count,omitempty"`
+	CountV6        int    `json:"count_v6,omitempty"`
+	ForeignCountV6 int    `json:"foreign_count_v6,omitempty"`
+	BuiltAt        string `json:"built_at,omitempty"`
+	BuiltAtV6      string `json:"built_at_v6,omitempty"`
+	Stale          bool   `json:"stale,omitempty"`
+	Refreshing     bool   `json:"refreshing,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+	Warning        string `json:"warning,omitempty"`
+	LoadErr        string `json:"load_err,omitempty"`
 }
 
 func provinceDBStatusNow() provinceDBStatus {
-	st := provinceDBStatus{Refreshing: provinceRefreshBusy.Load(), LastError: getProvinceLastErr()}
+	st := provinceDBStatus{Refreshing: provinceRefreshBusy.Load(), LastError: getProvinceLastErr(), Warning: getProvinceLastWarn()}
 	db := provinceDBCurrent()
 	if db == nil {
 		return st
@@ -762,9 +1023,14 @@ func provinceDBStatusNow() provinceDBStatus {
 		st.Loaded = true
 		st.Count = len(db.ranges)
 		st.ForeignCount = db.foreignCount
+		st.CountV6 = len(db.rangesV6)
+		st.ForeignCountV6 = db.foreignCountV6
 		st.UpdatedAt = db.updated.In(time.Local).Format(time.RFC3339)
 		if !db.built.IsZero() {
 			st.BuiltAt = db.built.In(time.Local).Format(time.RFC3339)
+		}
+		if !db.built6.IsZero() {
+			st.BuiltAtV6 = db.built6.In(time.Local).Format(time.RFC3339)
 		}
 		st.Stale = time.Since(db.updated) > provinceDBStaleAfter
 	} else {
@@ -781,13 +1047,14 @@ func provinceSourceHost(raw string) string {
 }
 
 func defaultProvinceFetch(ctx context.Context, raw string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// IPv6 xdb 约 37MB，慢机/慢线路下给足时间，并放宽最大体积。
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "fanout-province-db/1")
+	req.Header.Set("User-Agent", "fanout-province-db/2")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -796,7 +1063,7 @@ func defaultProvinceFetch(ctx context.Context, raw string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	const maxSize = 32 << 20
+	const maxSize = 96 << 20
 	blob, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
 		return nil, err
@@ -832,16 +1099,35 @@ func validateProvinceDBRanges(ranges []provinceRange, old *provinceDBState) erro
 	return nil
 }
 
-// refreshProvinceDB 拉取最新 xdb、解析校验后原子替换离线库；失败保留旧文件。
-func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
-	if !provinceRefreshBusy.CompareAndSwap(false, true) {
-		return provinceDBStatusNow(), fmt.Errorf("离线分省库正在更新中，请稍候")
+func validateProvinceDBRangesV6(ranges []provinceRangeV6, old *provinceDBState) error {
+	if len(ranges) < provinceDBMinRangesV6 {
+		return fmt.Errorf("离线分省库 IPv6 数据段数过少（%d）", len(ranges))
 	}
-	defer provinceRefreshBusy.Store(false)
-	provinceRefreshMu.Lock()
-	defer provinceRefreshMu.Unlock()
+	seen := map[uint8]bool{}
+	foreign := 0
+	for _, r := range ranges {
+		if r.prov == provinceForeignIdx {
+			foreign++
+			continue
+		}
+		seen[r.prov] = true
+	}
+	if len(seen) < provinceDBMinProvinces {
+		return fmt.Errorf("离线分省库 IPv6 覆盖省份过少（%d 个）", len(seen))
+	}
+	if foreign < provinceDBMinForeignRangesV6 {
+		return fmt.Errorf("离线分省库 IPv6 境外段过少（%d 段）", foreign)
+	}
+	if old != nil && old.loaded && len(old.rangesV6) > 0 && len(ranges)*100 < len(old.rangesV6)*provinceDBMaxShrinkPct {
+		return fmt.Errorf("离线分省库 IPv6 段数明显变少（%d → %d），保留旧数据", len(old.rangesV6), len(ranges))
+	}
+	return nil
+}
 
+// fetchProvinceRangesV4 依次尝试 IPv4 源，返回第一个解析+校验通过的段表。
+func fetchProvinceRangesV4(ctx context.Context) ([]provinceRange, time.Time, error) {
 	var lastErr error
+	old := provinceDBCurrent()
 	for _, src := range provinceDBSources {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
@@ -857,34 +1143,107 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 			lastErr = fmt.Errorf("%s 数据无效：%v", provinceSourceHost(src), err)
 			continue
 		}
-		if err := validateProvinceDBRanges(ranges, provinceDBCurrent()); err != nil {
+		if err := validateProvinceDBRanges(ranges, old); err != nil {
 			lastErr = err
 			continue
 		}
-		updated := time.Now()
-		data := encodeProvinceDB(updated, built, ranges)
-		if err := writeFileAtomic(provinceDBPath(), data, 0600); err != nil {
-			lastErr = fmt.Errorf("写入离线分省库失败：%v", err)
-			continue
-		}
-		// 写成功立即作废内存缓存（同一 mtime 粒度下也能读到新库）。
-		invalidateProvinceDBCache()
-		setProvinceLastErr("")
-		// 内核门控（连接时秒拒境外/非允许省份）读的就是这份离线库：
-		// 已有节点开着省份限制且内核支持时，立即重建 00-limiter.json
-		// 并 reload，让新库（尤其是 FCPDB2 的境外段）马上生效。
-		if provinceLimitReady() && len(nodeAllowedProvinces()) > 0 {
-			if rerr := syncLimiterAndReload(); rerr != nil {
-				log.Printf("离线分省库更新后重载限速配置失败: %v", rerr)
-			}
-		}
-		return provinceDBStatusNow(), nil
+		return ranges, built, nil
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("离线分省库更新失败")
+		lastErr = fmt.Errorf("离线分省库 IPv4 更新失败")
 	}
-	setProvinceLastErr(lastErr.Error())
-	return provinceDBStatusNow(), lastErr
+	return nil, time.Time{}, lastErr
+}
+
+// fetchProvinceRangesV6 依次尝试 IPv6 源，返回第一个解析+校验通过的段表。
+func fetchProvinceRangesV6(ctx context.Context) ([]provinceRangeV6, time.Time, error) {
+	var lastErr error
+	old := provinceDBCurrent()
+	for _, src := range provinceDBSourcesV6 {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		blob, err := provinceFetch(ctx, src)
+		if err != nil {
+			lastErr = fmt.Errorf("%s 拉取失败：%v", provinceSourceHost(src), err)
+			continue
+		}
+		ranges, built, err := parseIP2RegionXDB6(blob)
+		if err != nil {
+			lastErr = fmt.Errorf("%s 数据无效：%v", provinceSourceHost(src), err)
+			continue
+		}
+		if err := validateProvinceDBRangesV6(ranges, old); err != nil {
+			lastErr = err
+			continue
+		}
+		return ranges, built, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("离线分省库 IPv6 更新失败")
+	}
+	return nil, time.Time{}, lastErr
+}
+
+// refreshProvinceDB 拉取最新 IPv4 + IPv6 xdb、解析校验后原子替换离线库。
+//   - IPv4 拉取/校验失败：整体刷新失败（与旧版同口径），旧库文件原样保留。
+//   - IPv4 成功、IPv6 拉取/校验失败：成功写入，但日志与状态 warning 明确
+//     报错；若旧库已有 IPv6 段表则原样沿用（绝不覆盖成空表），旧库没有时
+//     IPv6 段表为空（IPv6 暂走在线复核）。
+func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
+	if !provinceRefreshBusy.CompareAndSwap(false, true) {
+		return provinceDBStatusNow(), fmt.Errorf("离线分省库正在更新中，请稍候")
+	}
+	defer provinceRefreshBusy.Store(false)
+	provinceRefreshMu.Lock()
+	defer provinceRefreshMu.Unlock()
+
+	old := provinceDBCurrent()
+	r4, b4, err4 := fetchProvinceRangesV4(ctx)
+	if err4 != nil {
+		setProvinceLastErr(err4.Error())
+		setProvinceLastWarn("")
+		return provinceDBStatusNow(), err4
+	}
+	content := provinceDBContent{updated: time.Now(), built4: b4, ranges4: r4}
+	warnMsg := ""
+	r6, b6, err6 := fetchProvinceRangesV6(ctx)
+	if err6 != nil {
+		if old != nil && old.loaded && len(old.rangesV6) > 0 {
+			content.ranges6 = old.rangesV6
+			content.built6 = old.built6
+			warnMsg = "IPv6 更新失败，沿用旧 IPv6 段表：" + err6.Error()
+		} else {
+			warnMsg = "IPv6 更新失败（IPv6 暂走在线复核）：" + err6.Error()
+		}
+	} else {
+		content.ranges6 = r6
+		content.built6 = b6
+	}
+	if warnMsg != "" {
+		log.Printf("离线分省库部分更新：%s", warnMsg)
+	}
+	data := encodeProvinceDB(content)
+	if err := writeFileAtomic(provinceDBPath(), data, 0600); err != nil {
+		err := fmt.Errorf("写入离线分省库失败：%v", err)
+		setProvinceLastErr(err.Error())
+		setProvinceLastWarn(warnMsg)
+		return provinceDBStatusNow(), err
+	}
+	// 写成功立即作废内存缓存（同一 mtime 粒度下也能读到新库）。
+	invalidateProvinceDBCache()
+	setProvinceLastErr("")
+	setProvinceLastWarn(warnMsg)
+	// 内核门控（连接时秒拒境外/非允许省份）读的就是这份离线库：
+	// 已有节点开着省份限制且内核支持时，立即重建 00-limiter.json
+	// 并 reload，让新库（尤其是 FCPDB3 的 IPv6 段表）马上生效。
+	if provinceLimitReady() && len(nodeAllowedProvinces()) > 0 {
+		if rerr := syncLimiterAndReload(); rerr != nil {
+			log.Printf("离线分省库更新后重载限速配置失败: %v", rerr)
+		}
+	}
+	return provinceDBStatusNow(), nil
 }
 
 // provinceAutoRefreshGate 限频：自动刷新失败后最多每小时重试一次。
@@ -907,7 +1266,7 @@ func maybeAutoRefreshProvinceDB() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 		defer cancel()
 		if _, err := refreshProvinceDB(ctx); err != nil {
 			log.Printf("离线分省库自动更新失败: %v", err)
@@ -1273,10 +1632,10 @@ func apiNodeProvincesRefresh(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
 	defer cancel()
 	st, err := refreshProvinceDB(ctx)
-	detail := fmt.Sprintf("%d 段", st.Count)
+	detail := fmt.Sprintf("IPv4 %d 段 / IPv6 %d 段", st.Count, st.CountV6)
 	if err != nil {
 		detail = "失败：" + err.Error()
 	}

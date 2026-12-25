@@ -1,6 +1,7 @@
 package bandwidth
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -17,21 +18,25 @@ import (
 )
 
 // Connection-time province / foreign-IP gate backed by the panel's offline
-// province database (cn_province_db.bin, format FCPDB2).
+// province database (cn_province_db.bin, format FCPDB3).
 //
-// The panel builds the database from ip2region_v4.xdb: ranges 0..33 are the
-// 34 Chinese provincial-level divisions (fixed order in cnProvinces, matching
-// fanout/node_province.go) and index 254 marks IPv4 ranges of any other
-// country (FOREIGN). The file layout is byte-for-byte the panel's, all
-// integers big endian:
+// The panel builds the database from the upstream ip2region_v4.xdb and
+// ip2region_v6.xdb: ranges 0..33 are the 34 Chinese provincial-level divisions
+// (fixed order in cnProvinces, matching fanout/node_province.go) and index 254
+// marks ranges of any other country (FOREIGN). The file layout is byte-for-byte
+// the panel's, all integers big endian:
 //
-//	magic "FCPDB2\n" | updated u64 | built u64 | count u32 | crc32 u32
-//	| count * { start u32 | end u32 | idx u8 }
+//	magic "FCPDB3\n" | updated u64 | built4 u64 | built6 u64
+//	| count4 u32 | count6 u32 | crc32 u32
+//	| count4 * { start u32 | end u32 | idx u8 }                      (IPv4)
+//	| count6 * { start [16]byte | end [16]byte | idx u8 }            (IPv6, network order)
 //
-// sorted by start and non-overlapping, with CRC32 (IEEE) over the entry
-// bytes. The legacy magic "FCPDB1\n" (only 0..33, no foreign ranges) is still
-// accepted so a freshly upgraded kernel keeps enforcing Chinese province
-// lists until the panel refreshes the database file.
+// sorted by start and non-overlapping, with CRC32 (IEEE) over all entry bytes
+// (the IPv4 table followed by the IPv6 table). The older magics "FCPDB2\n" and
+// "FCPDB1\n" (IPv4 table only; FCPDB1 without FOREIGN) are still accepted so a
+// freshly upgraded kernel keeps enforcing Chinese province lists until the
+// panel refreshes the database file; without an IPv6 table IPv6 stays
+// fail-open for the panel's online fallback.
 //
 // A gate is only built when inbound_allowed_provinces configures at least one
 // inbound with a recognized province AND inbound_province_db loads and
@@ -41,19 +46,24 @@ import (
 // configuration reloaded.
 //
 // check() is fail-open whenever it cannot decide: unknown inbound, invalid /
-// loopback / private / link-local / unspecified / multicast source, IPv6 (the
-// panel's online fallback covers it), or an IPv4 outside every range of the
-// database (newly allocated blocks). It rejects only when the source is in a
+// loopback / private / link-local / unspecified / multicast source, an IPv6
+// source with no IPv6 table, or an address outside every range of the database
+// (newly allocated blocks). IPv4-mapped IPv6 (::ffff:a.b.c.d) is unmapped and
+// checked against the IPv4 table. It rejects only when the source is in a
 // FOREIGN range or in a Chinese province outside the inbound's allow-list.
 // Rejections are throttled per inbound+IP: the first one per
 // ipLimitLogInterval is logged as an error, repeats as debug.
 
 const (
-	provinceDBMagic       = "FCPDB2\n"
+	provinceDBMagic       = "FCPDB3\n"
+	provinceDBMagicV2     = "FCPDB2\n"
 	provinceDBMagicLegacy = "FCPDB1\n"
-	provinceDBHeadLen     = 7 + 8 + 8 + 4 + 4 // magic + updated + built + count + crc32 = 31
-	provinceDBEntrySize   = 9                 // start u32 + end u32 + idx u8
+	provinceDBHeadLen     = 7 + 8 + 8 + 8 + 4 + 4 + 4 // magic + updated + built4 + built6 + count4 + count6 + crc32 = 43
+	provinceDBHeadLenV2   = 7 + 8 + 8 + 4 + 4         // = 31
+	provinceDBEntrySize   = 9                         // start u32 + end u32 + idx u8
+	provinceDBEntrySizeV6 = 33                        // start [16]byte + end [16]byte + idx u8
 	provinceDBMaxCount    = 2000000
+	provinceDBMaxCountV6  = 2000000
 	// provinceForeignIdx marks ranges that belong to a known non-CN/HK/MO/TW
 	// country. 0..33 are cnProvinces.
 	provinceForeignIdx = 254
@@ -110,73 +120,135 @@ type provinceGateRange struct {
 	idx   uint8
 }
 
+// provinceGateRangeV6 is one IPv6 range (inclusive, network byte order).
+type provinceGateRangeV6 struct {
+	start [16]byte
+	end   [16]byte
+	idx   uint8
+}
+
+// provinceGateDB is the decoded database: IPv4 table plus the IPv6 table
+// (empty for legacy FCPDB2 / FCPDB1 files).
+type provinceGateDB struct {
+	ranges4 []provinceGateRange
+	ranges6 []provinceGateRangeV6
+}
+
+func compareProvinceIP16(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }
+
 // provinceGate is immutable once built except for the rejection-log throttle
 // map (guarded by mtx), so check() is safe for concurrent use.
 type provinceGate struct {
-	ranges  []provinceGateRange
-	allowed map[string]provinceMask
-	now     func() time.Time
+	ranges   []provinceGateRange
+	rangesV6 []provinceGateRangeV6
+	allowed  map[string]provinceMask
+	now      func() time.Time
 
 	mtx          sync.Mutex
 	rejectLogged map[string]time.Time
 }
 
-// parseProvinceDB strictly decodes FCPDB2 (or legacy FCPDB1): header, range
-// count, CRC32, sorted non-overlapping [start, end, idx] entries.
-func parseProvinceDB(blob []byte) ([]provinceGateRange, error) {
-	if len(blob) < provinceDBHeadLen {
-		return nil, fmt.Errorf("province db too small (%d bytes)", len(blob))
+// parseProvinceDB strictly decodes FCPDB3 (or legacy FCPDB2 / FCPDB1): header,
+// range counts, CRC32, sorted non-overlapping [start, end, idx] entries for
+// IPv4 and IPv6.
+func parseProvinceDB(blob []byte) (provinceGateDB, error) {
+	var db provinceGateDB
+	if len(blob) < len(provinceDBMagic) {
+		return db, fmt.Errorf("province db too small (%d bytes)", len(blob))
 	}
 	magic := string(blob[:len(provinceDBMagic)])
+	var headLen, count4, count6 int
+	var crc uint32
 	legacy := false
 	switch magic {
 	case provinceDBMagic:
-	case provinceDBMagicLegacy:
-		legacy = true
+		headLen = provinceDBHeadLen
+		if len(blob) < headLen {
+			return db, fmt.Errorf("province db too small (%d bytes)", len(blob))
+		}
+		p := len(provinceDBMagic)
+		// updated / built4 / built6 timestamps are informational only.
+		p += 24
+		count4 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		count6 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		crc = binary.BigEndian.Uint32(blob[p : p+4])
+	case provinceDBMagicV2, provinceDBMagicLegacy:
+		headLen = provinceDBHeadLenV2
+		if len(blob) < headLen {
+			return db, fmt.Errorf("province db too small (%d bytes)", len(blob))
+		}
+		legacy = magic == provinceDBMagicLegacy
+		p := len(provinceDBMagic)
+		p += 16 // updated / built
+		count4 = int(binary.BigEndian.Uint32(blob[p : p+4]))
+		p += 4
+		crc = binary.BigEndian.Uint32(blob[p : p+4])
 	default:
-		return nil, fmt.Errorf("not a province db file")
+		return db, fmt.Errorf("not a province db file")
 	}
-	p := len(provinceDBMagic)
-	// updated / built timestamps are informational only.
-	p += 16
-	count := int(binary.BigEndian.Uint32(blob[p : p+4]))
-	p += 4
-	crc := binary.BigEndian.Uint32(blob[p : p+4])
-	p += 4
-	if count <= 0 || count > provinceDBMaxCount {
-		return nil, fmt.Errorf("invalid province db range count %d", count)
+	if count4 <= 0 || count4 > provinceDBMaxCount {
+		return db, fmt.Errorf("invalid province db range count %d", count4)
 	}
-	if len(blob) != provinceDBHeadLen+count*provinceDBEntrySize {
-		return nil, fmt.Errorf("province db size mismatch: got %d, want %d", len(blob), provinceDBHeadLen+count*provinceDBEntrySize)
+	if count6 < 0 || count6 > provinceDBMaxCountV6 {
+		return db, fmt.Errorf("invalid province db IPv6 range count %d", count6)
 	}
-	entries := blob[provinceDBHeadLen:]
+	wantLen := headLen + count4*provinceDBEntrySize + count6*provinceDBEntrySizeV6
+	if len(blob) != wantLen {
+		return db, fmt.Errorf("province db size mismatch: got %d, want %d", len(blob), wantLen)
+	}
+	entries := blob[headLen:]
 	if crc32.ChecksumIEEE(entries) != crc {
-		return nil, fmt.Errorf("province db checksum mismatch")
+		return db, fmt.Errorf("province db checksum mismatch")
 	}
-	ranges := make([]provinceGateRange, count)
+	db.ranges4 = make([]provinceGateRange, count4)
 	var prevEnd uint32
-	for i := 0; i < count; i++ {
+	for i := 0; i < count4; i++ {
 		off := i * provinceDBEntrySize
 		start := binary.BigEndian.Uint32(entries[off:])
 		end := binary.BigEndian.Uint32(entries[off+4:])
 		idx := entries[off+8]
 		if start > end {
-			return nil, fmt.Errorf("province db range %d invalid (start > end)", i)
+			return db, fmt.Errorf("province db range %d invalid (start > end)", i)
 		}
 		if i > 0 && start <= prevEnd {
-			return nil, fmt.Errorf("province db range %d overlaps previous", i)
+			return db, fmt.Errorf("province db range %d overlaps previous", i)
 		}
 		if idx == provinceForeignIdx {
 			if legacy {
-				return nil, fmt.Errorf("province db range %d invalid index %d", i, idx)
+				return db, fmt.Errorf("province db range %d invalid index %d", i, idx)
 			}
 		} else if int(idx) >= len(cnProvinces) {
-			return nil, fmt.Errorf("province db range %d invalid province index %d", i, idx)
+			return db, fmt.Errorf("province db range %d invalid province index %d", i, idx)
 		}
-		ranges[i] = provinceGateRange{start: start, end: end, idx: idx}
+		db.ranges4[i] = provinceGateRange{start: start, end: end, idx: idx}
 		prevEnd = end
 	}
-	return ranges, nil
+	if count6 > 0 {
+		base := count4 * provinceDBEntrySize
+		db.ranges6 = make([]provinceGateRangeV6, count6)
+		var prevEnd6 [16]byte
+		for i := 0; i < count6; i++ {
+			off := base + i*provinceDBEntrySizeV6
+			var start, end [16]byte
+			copy(start[:], entries[off:off+16])
+			copy(end[:], entries[off+16:off+32])
+			idx := entries[off+32]
+			if compareProvinceIP16(start, end) > 0 {
+				return db, fmt.Errorf("province db IPv6 range %d invalid (start > end)", i)
+			}
+			if i > 0 && compareProvinceIP16(start, prevEnd6) <= 0 {
+				return db, fmt.Errorf("province db IPv6 range %d overlaps previous", i)
+			}
+			if idx != provinceForeignIdx && int(idx) >= len(cnProvinces) {
+				return db, fmt.Errorf("province db IPv6 range %d invalid province index %d", i, idx)
+			}
+			db.ranges6[i] = provinceGateRangeV6{start: start, end: end, idx: idx}
+			prevEnd6 = end
+		}
+	}
+	return db, nil
 }
 
 // newProvinceGate builds the gate from the raw database bytes and the
@@ -184,7 +256,7 @@ func parseProvinceDB(blob []byte) ([]provinceGateRange, error) {
 // left ungated (fail-open). It returns (nil, error) on a bad database, and
 // (nil, nil) when no inbound has a usable allow-list.
 func newProvinceGate(blob []byte, allowed map[string][]string) (*provinceGate, error) {
-	ranges, err := parseProvinceDB(blob)
+	db, err := parseProvinceDB(blob)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +282,8 @@ func newProvinceGate(blob []byte, allowed map[string][]string) (*provinceGate, e
 		return nil, nil
 	}
 	return &provinceGate{
-		ranges:       ranges,
+		ranges:       db.ranges4,
+		rangesV6:     db.ranges6,
 		allowed:      masks,
 		now:          time.Now,
 		rejectLogged: make(map[string]time.Time),
@@ -269,9 +342,10 @@ func skipProvinceGateSource(a netip.Addr) bool {
 }
 
 // check decides whether the connection described by metadata may proceed.
-// A nil gate, unknown inbound, unusable/IPv6/private source or an address not
-// present in the database all pass (nil). Only FOREIGN ranges and provinces
-// outside the inbound's allow-list are rejected.
+// A nil gate, unknown inbound, unusable/private source, an IPv6 source with no
+// IPv6 table, or an address not present in the database all pass (nil).
+// IPv4-mapped IPv6 is unmapped and checked against the IPv4 table. Only
+// FOREIGN ranges and provinces outside the inbound's allow-list are rejected.
 func (g *provinceGate) check(metadata *adapter.InboundContext) error {
 	if g == nil || metadata == nil || metadata.Inbound == "" {
 		return nil
@@ -281,27 +355,44 @@ func (g *provinceGate) check(metadata *adapter.InboundContext) error {
 		return nil
 	}
 	sourceIP := metadata.Source.Addr.Unmap().WithZone("")
-	if !sourceIP.IsValid() || !sourceIP.Is4() || skipProvinceGateSource(sourceIP) {
+	if !sourceIP.IsValid() || skipProvinceGateSource(sourceIP) {
 		return nil
 	}
-	raw := sourceIP.As4()
-	v := binary.BigEndian.Uint32(raw[:])
-	ranges := g.ranges
-	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
-	if i >= len(ranges) || ranges[i].start > v {
+	if sourceIP.Is4() {
+		raw := sourceIP.As4()
+		v := binary.BigEndian.Uint32(raw[:])
+		ranges := g.ranges
+		i := sort.Search(len(ranges), func(i int) bool { return ranges[i].end >= v })
+		if i >= len(ranges) || ranges[i].start > v {
+			return nil
+		}
+		r := ranges[i]
+		return g.decide(metadata, sourceIP, r.idx, mask)
+	}
+	if !sourceIP.Is6() || len(g.rangesV6) == 0 {
 		return nil
 	}
-	r := ranges[i]
-	if r.idx == provinceForeignIdx {
-		return g.reject(metadata, sourceIP, r.idx)
-	}
-	if int(r.idx) >= len(cnProvinces) {
+	v := sourceIP.As16()
+	ranges := g.rangesV6
+	i := sort.Search(len(ranges), func(i int) bool { return compareProvinceIP16(ranges[i].end, v) >= 0 })
+	if i >= len(ranges) || compareProvinceIP16(ranges[i].start, v) > 0 {
 		return nil
 	}
-	if mask[r.idx] {
+	return g.decide(metadata, sourceIP, ranges[i].idx, mask)
+}
+
+// decide applies the allow-list mask to a matched range index.
+func (g *provinceGate) decide(metadata *adapter.InboundContext, sourceIP netip.Addr, idx uint8, mask provinceMask) error {
+	if idx == provinceForeignIdx {
+		return g.reject(metadata, sourceIP, idx)
+	}
+	if int(idx) >= len(cnProvinces) {
 		return nil
 	}
-	return g.reject(metadata, sourceIP, r.idx)
+	if mask[idx] {
+		return nil
+	}
+	return g.reject(metadata, sourceIP, idx)
 }
 
 // reject builds the rejection error and throttles logging: one non-throttled

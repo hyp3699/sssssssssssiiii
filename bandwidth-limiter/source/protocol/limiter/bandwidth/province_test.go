@@ -49,8 +49,75 @@ func provinceTestRanges(t *testing.T) []provinceGateRange {
 	}
 }
 
-// encodeProvinceTestDB writes the panel's FCPDB2 layout (big endian).
+func ip6Test(t *testing.T, s string) [16]byte {
+	t.Helper()
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatalf("bad IPv6 %q: %v", s, err)
+	}
+	return a.As16()
+}
+
+// provinceTestRangesV6: 2001:4860:4860::/48 FOREIGN, 2408::/48 香港,
+// 2408:8::/48 澳门, 2409::/48 北京, 240e:1::/48 广东, 2606:4700::/48 FOREIGN.
+func provinceTestRangesV6(t *testing.T) []provinceGateRangeV6 {
+	t.Helper()
+	mk := func(start, end string, idx uint8) provinceGateRangeV6 {
+		return provinceGateRangeV6{start: ip6Test(t, start), end: ip6Test(t, end), idx: idx}
+	}
+	return []provinceGateRangeV6{
+		mk("2001:4860:4860::", "2001:4860:4860::ffff", provinceForeignIdx),
+		mk("2408::", "2408::ffff", provinceTestIndex(t, "香港")),
+		mk("2408:8::", "2408:8::ffff", provinceTestIndex(t, "澳门")),
+		mk("2409::", "2409::ffff", provinceTestIndex(t, "北京")),
+		mk("240e:1::", "240e:1::ffff", provinceTestIndex(t, "广东")),
+		mk("2606:4700::", "2606:4700::ffff", provinceForeignIdx),
+	}
+}
+
+// encodeProvinceTestDB writes the panel's FCPDB3 layout (big endian) with
+// the given IPv4 ranges and no IPv6 table (count6 = 0).
 func encodeProvinceTestDB(t *testing.T, ranges []provinceGateRange) []byte {
+	t.Helper()
+	return encodeProvinceTestDBFull(t, ranges, nil)
+}
+
+func encodeProvinceTestDBFull(t *testing.T, ranges4 []provinceGateRange, ranges6 []provinceGateRangeV6) []byte {
+	t.Helper()
+	entries := make([]byte, 0, len(ranges4)*provinceDBEntrySize+len(ranges6)*provinceDBEntrySizeV6)
+	for _, r := range ranges4 {
+		var b [9]byte
+		binary.BigEndian.PutUint32(b[0:], r.start)
+		binary.BigEndian.PutUint32(b[4:], r.end)
+		b[8] = r.idx
+		entries = append(entries, b[:]...)
+	}
+	for _, r := range ranges6 {
+		var b [33]byte
+		copy(b[0:16], r.start[:])
+		copy(b[16:32], r.end[:])
+		b[32] = r.idx
+		entries = append(entries, b[:]...)
+	}
+	out := append([]byte(nil), provinceDBMagic...)
+	var b8 [8]byte
+	binary.BigEndian.PutUint64(b8[:], uint64(1_700_000_000))
+	out = append(out, b8[:]...) // updated
+	out = append(out, b8[:]...) // built4
+	out = append(out, b8[:]...) // built6
+	var b4 [4]byte
+	binary.BigEndian.PutUint32(b4[:], uint32(len(ranges4)))
+	out = append(out, b4[:]...)
+	binary.BigEndian.PutUint32(b4[:], uint32(len(ranges6)))
+	out = append(out, b4[:]...)
+	binary.BigEndian.PutUint32(b4[:], crc32.ChecksumIEEE(entries))
+	out = append(out, b4[:]...)
+	return append(out, entries...)
+}
+
+// encodeProvinceTestDBLegacy writes the old FCPDB2 / FCPDB1 layout (31-byte
+// header, IPv4 table only).
+func encodeProvinceTestDBLegacy(t *testing.T, magic string, ranges []provinceGateRange) []byte {
 	t.Helper()
 	entries := make([]byte, len(ranges)*provinceDBEntrySize)
 	for i, r := range ranges {
@@ -59,7 +126,7 @@ func encodeProvinceTestDB(t *testing.T, ranges []provinceGateRange) []byte {
 		binary.BigEndian.PutUint32(entries[off+4:], r.end)
 		entries[off+8] = r.idx
 	}
-	out := append([]byte(nil), provinceDBMagic...)
+	out := append([]byte(nil), magic...)
 	var b8 [8]byte
 	binary.BigEndian.PutUint64(b8[:], uint64(1_700_000_000))
 	out = append(out, b8[:]...)
@@ -75,7 +142,7 @@ func encodeProvinceTestDB(t *testing.T, ranges []provinceGateRange) []byte {
 func provinceWriteTestDB(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "cn_province_db.bin")
-	if err := os.WriteFile(path, encodeProvinceTestDB(t, provinceTestRanges(t)), 0600); err != nil {
+	if err := os.WriteFile(path, encodeProvinceTestDBFull(t, provinceTestRanges(t), provinceTestRangesV6(t)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -197,21 +264,37 @@ func provinceConnect(t *testing.T, limiter *Outbound, cm *recordingConnectionMan
 	}
 }
 
-// ---- FCPDB2 parsing ----
+// ---- FCPDB3 / FCPDB2 / FCPDB1 parsing ----
 
 func TestProvinceGateParseDB(t *testing.T) {
 	ranges := provinceTestRanges(t)
-	blob := encodeProvinceTestDB(t, ranges)
-	got, err := parseProvinceDB(blob)
+	blob := encodeProvinceTestDB(t, ranges) // FCPDB3, IPv6 table empty
+	db, err := parseProvinceDB(blob)
 	if err != nil {
 		t.Fatalf("parseProvinceDB: %v", err)
 	}
-	if len(got) != len(ranges) {
-		t.Fatalf("parsed %d ranges, want %d", len(got), len(ranges))
+	if len(db.ranges4) != len(ranges) || len(db.ranges6) != 0 {
+		t.Fatalf("parsed %d v4 / %d v6 ranges, want %d / 0", len(db.ranges4), len(db.ranges6), len(ranges))
 	}
 	for i := range ranges {
-		if got[i] != ranges[i] {
-			t.Errorf("range %d = %+v, want %+v", i, got[i], ranges[i])
+		if db.ranges4[i] != ranges[i] {
+			t.Errorf("range %d = %+v, want %+v", i, db.ranges4[i], ranges[i])
+		}
+	}
+
+	// FCPDB3 with both tables
+	ranges6 := provinceTestRangesV6(t)
+	full := encodeProvinceTestDBFull(t, ranges, ranges6)
+	db, err = parseProvinceDB(full)
+	if err != nil {
+		t.Fatalf("parseProvinceDB(v4+v6): %v", err)
+	}
+	if len(db.ranges4) != len(ranges) || len(db.ranges6) != len(ranges6) {
+		t.Fatalf("parsed %d v4 / %d v6 ranges, want %d / %d", len(db.ranges4), len(db.ranges6), len(ranges), len(ranges6))
+	}
+	for i := range ranges6 {
+		if db.ranges6[i] != ranges6[i] {
+			t.Errorf("v6 range %d = %+v, want %+v", i, db.ranges6[i], ranges6[i])
 		}
 	}
 
@@ -221,25 +304,30 @@ func TestProvinceGateParseDB(t *testing.T) {
 	if _, err := parseProvinceDB(bad); err == nil {
 		t.Error("bad magic accepted")
 	}
-	// CRC mismatch
-	bad = append([]byte(nil), blob...)
+	// CRC mismatch (flip a v6 entry byte)
+	bad = append([]byte(nil), full...)
 	bad[len(bad)-1] ^= 0xff
 	if _, err := parseProvinceDB(bad); err == nil {
 		t.Error("bad checksum accepted")
 	}
 	// truncated
-	if _, err := parseProvinceDB(blob[:len(blob)-1]); err == nil {
+	if _, err := parseProvinceDB(full[:len(full)-1]); err == nil {
 		t.Error("truncated db accepted")
 	}
 	// too small
 	if _, err := parseProvinceDB(blob[:10]); err == nil {
 		t.Error("tiny db accepted")
 	}
-	// count mismatch
+	// count mismatch (count4 at 7+24, count6 at 7+28)
 	bad = append([]byte(nil), blob...)
-	binary.BigEndian.PutUint32(bad[7+16:7+20], 99)
+	binary.BigEndian.PutUint32(bad[7+24:7+28], 99)
 	if _, err := parseProvinceDB(bad); err == nil {
 		t.Error("count mismatch accepted")
+	}
+	bad = append([]byte(nil), full...)
+	binary.BigEndian.PutUint32(bad[7+28:7+32], 99)
+	if _, err := parseProvinceDB(bad); err == nil {
+		t.Error("IPv6 count mismatch accepted")
 	}
 	// zero count
 	if _, err := parseProvinceDB(encodeProvinceTestDB(t, nil)); err == nil {
@@ -261,22 +349,57 @@ func TestProvinceGateParseDB(t *testing.T) {
 	if _, err := parseProvinceDB(encodeProvinceTestDB(t, []provinceGateRange{{start: 1, end: 2, idx: 250}})); err == nil {
 		t.Error("invalid index 250 accepted")
 	}
-	// FOREIGN index 254 accepted in FCPDB2
+	// FOREIGN index 254 accepted in FCPDB3
 	foreign := []provinceGateRange{{start: 1, end: 2, idx: provinceForeignIdx}}
-	if rr, err := parseProvinceDB(encodeProvinceTestDB(t, foreign)); err != nil || len(rr) != 1 || rr[0].idx != provinceForeignIdx {
-		t.Fatalf("FOREIGN range rejected: %v %+v", err, rr)
+	if d, err := parseProvinceDB(encodeProvinceTestDB(t, foreign)); err != nil || len(d.ranges4) != 1 || d.ranges4[0].idx != provinceForeignIdx {
+		t.Fatalf("FOREIGN range rejected: %v %+v", err, d)
+	}
+
+	// IPv6 table validation: overlap / reversed / invalid index rejected, FOREIGN accepted
+	v6 := func(rr ...provinceGateRangeV6) []byte {
+		return encodeProvinceTestDBFull(t, []provinceGateRange{{start: 1, end: 2, idx: 0}}, rr)
+	}
+	mk6 := func(start, end string, idx uint8) provinceGateRangeV6 {
+		return provinceGateRangeV6{start: ip6Test(t, start), end: ip6Test(t, end), idx: idx}
+	}
+	if _, err := parseProvinceDB(v6(mk6("240e:1::", "240e:1::ffff", 250))); err == nil {
+		t.Error("IPv6 invalid index 250 accepted")
+	}
+	if _, err := parseProvinceDB(v6(mk6("240e:2::", "240e:1::", 0))); err == nil {
+		t.Error("IPv6 reversed range accepted")
+	}
+	if _, err := parseProvinceDB(v6(
+		mk6("240e:1::", "240e:1::ffff", 0),
+		mk6("240e:1::ffff", "240e:2::ffff", 1),
+	)); err == nil {
+		t.Error("IPv6 overlapping ranges accepted")
+	}
+	if d, err := parseProvinceDB(v6(mk6("2606:4700::", "2606:4700::ffff", provinceForeignIdx))); err != nil || len(d.ranges6) != 1 || d.ranges6[0].idx != provinceForeignIdx {
+		t.Fatalf("IPv6 FOREIGN range rejected: %v %+v", err, d)
+	}
+	if d, err := parseProvinceDB(v6(mk6("240e:1::", "240e:1::ffff", 3))); err != nil || len(d.ranges6) != 1 || d.ranges6[0].idx != 3 {
+		t.Fatalf("IPv6 province range rejected: %v %+v", err, d)
+	}
+
+	// legacy FCPDB2 magic accepted, IPv4 with FOREIGN, no IPv6 table
+	legacy2 := encodeProvinceTestDBLegacy(t, provinceDBMagicV2, provinceTestRanges(t))
+	if d, err := parseProvinceDB(legacy2); err != nil || len(d.ranges4) != len(ranges) || len(d.ranges6) != 0 {
+		t.Fatalf("legacy FCPDB2 rejected: %v %+v", err, d)
 	}
 	// legacy FCPDB1 magic accepted for Chinese-only databases
-	legacy := append([]byte(nil), encodeProvinceTestDB(t, []provinceGateRange{{start: 1, end: 2, idx: 3}})...)
-	copy(legacy, provinceDBMagicLegacy)
+	legacy := encodeProvinceTestDBLegacy(t, provinceDBMagicLegacy, []provinceGateRange{{start: 1, end: 2, idx: 3}})
 	if _, err := parseProvinceDB(legacy); err != nil {
 		t.Errorf("legacy FCPDB1 rejected: %v", err)
 	}
 	// but legacy FCPDB1 cannot carry FOREIGN
-	legacyForeign := append([]byte(nil), encodeProvinceTestDB(t, foreign)...)
-	copy(legacyForeign, provinceDBMagicLegacy)
+	legacyForeign := encodeProvinceTestDBLegacy(t, provinceDBMagicLegacy, foreign)
 	if _, err := parseProvinceDB(legacyForeign); err == nil {
 		t.Error("legacy FCPDB1 accepted FOREIGN range")
+	}
+	// legacy FCPDB2 can carry FOREIGN
+	legacy2Foreign := encodeProvinceTestDBLegacy(t, provinceDBMagicV2, foreign)
+	if d, err := parseProvinceDB(legacy2Foreign); err != nil || len(d.ranges4) != 1 || d.ranges4[0].idx != provinceForeignIdx {
+		t.Fatalf("legacy FCPDB2 FOREIGN rejected: %v %+v", err, d)
 	}
 }
 
@@ -382,6 +505,133 @@ func TestProvinceGateCheck(t *testing.T) {
 	// no allow-list → gate nil
 	if g, err := newProvinceGate(blob, nil); err != nil || g != nil {
 		t.Errorf("nil allow-list gate = %v, %v; want nil, nil", g, err)
+	}
+}
+
+// ---- check(): IPv6 table, v4-mapped IPv6, legacy FCPDB2 compatibility ----
+
+func TestProvinceGateCheckIPv6(t *testing.T) {
+	blob := encodeProvinceTestDBFull(t, provinceTestRanges(t), provinceTestRangesV6(t))
+	gate, err := newProvinceGate(blob, map[string][]string{"vless-1": {"广东"}})
+	if err != nil || gate == nil {
+		t.Fatalf("newProvinceGate = %v, %v", gate, err)
+	}
+	cases := []struct {
+		name     string
+		inbound  string
+		ip       string
+		reject   bool
+		foreign  bool
+		province string
+	}{
+		{"allowed province v6", "vless-1", "240e:1::5", false, false, ""},
+		{"allowed province v6 tail", "vless-1", "240e:1::ffff", false, false, ""},
+		{"other province v6", "vless-1", "2409::5", true, false, "北京"},
+		{"hong kong v6 not allowed", "vless-1", "2408::1", true, false, "香港"},
+		{"macau v6 not allowed", "vless-1", "2408:8::1", true, false, "澳门"},
+		{"foreign v6 cloudflare", "vless-1", "2606:4700::1111", true, true, "FOREIGN"},
+		{"foreign v6 google", "vless-1", "2001:4860:4860::8888", true, true, "FOREIGN"},
+		{"unmatched v6 fail-open", "vless-1", "240e:9::1", false, false, ""},
+		{"v6 loopback", "vless-1", "::1", false, false, ""},
+		{"v6 link local", "vless-1", "fe80::1", false, false, ""},
+		{"v6 private", "vless-1", "fd00::1", false, false, ""},
+		{"mapped allowed v4", "vless-1", "::ffff:1.0.1.5", false, false, ""},
+		{"mapped other v4", "vless-1", "::ffff:2.0.0.9", true, false, "北京"},
+		{"mapped foreign v4", "vless-1", "::ffff:5.0.0.1", true, true, "FOREIGN"},
+		{"foreign v6 on unknown inbound", "tuic-1", "2606:4700::1111", false, false, ""},
+		{"empty inbound", "", "2606:4700::1111", false, false, ""},
+	}
+	for _, c := range cases {
+		md := ipMetadata("alice", c.inbound, c.ip)
+		err := gate.check(md)
+		if !c.reject {
+			if err != nil {
+				t.Errorf("%s: check = %v, want nil (fail-open)", c.name, err)
+			}
+			continue
+		}
+		var rejected *provinceRejectedError
+		if !errors.As(err, &rejected) {
+			t.Errorf("%s: check = %T %v, want *provinceRejectedError", c.name, err, err)
+			continue
+		}
+		if rejected.foreign != c.foreign || rejected.province != c.province {
+			t.Errorf("%s: rejection = %+v, want foreign=%v province=%q", c.name, rejected, c.foreign, c.province)
+		}
+	}
+
+	// per-inbound masks for IPv6 too
+	multi, err := newProvinceGate(blob, map[string][]string{
+		"vless-1": {"广东"},
+		"tuic-1":  {"香港"},
+	})
+	if err != nil || multi == nil {
+		t.Fatalf("multi gate = %v, %v", multi, err)
+	}
+	expect := []struct {
+		inbound, ip string
+		reject      bool
+	}{
+		{"vless-1", "2408::1", true},
+		{"tuic-1", "2408::1", false},
+		{"tuic-1", "240e:1::5", true},
+		{"tuic-1", "2606:4700::1111", true},
+		{"vless-1", "240e:1::5", false},
+		{"vless-1", "2606:4700::1111", true},
+	}
+	for _, c := range expect {
+		err := multi.check(ipMetadata("alice", c.inbound, c.ip))
+		if (err != nil) != c.reject {
+			t.Errorf("multi check(%s, %s) = %v, want reject=%v", c.inbound, c.ip, err, c.reject)
+		}
+	}
+
+	// legacy FCPDB2 (no IPv6 table): IPv4 still enforced, IPv6 fails open
+	legacy := encodeProvinceTestDBLegacy(t, provinceDBMagicV2, provinceTestRanges(t))
+	legacyGate, err := newProvinceGate(legacy, map[string][]string{"vless-1": {"广东"}})
+	if err != nil || legacyGate == nil {
+		t.Fatalf("legacy gate = %v, %v", legacyGate, err)
+	}
+	if err := legacyGate.check(ipMetadata("alice", "vless-1", "2606:4700::1111")); err != nil {
+		t.Errorf("legacy FCPDB2: IPv6 must fail open, got %v", err)
+	}
+	if err := legacyGate.check(ipMetadata("alice", "vless-1", "2409::5")); err != nil {
+		t.Errorf("legacy FCPDB2: IPv6 must fail open, got %v", err)
+	}
+	if err := legacyGate.check(ipMetadata("alice", "vless-1", "5.0.0.1")); err == nil {
+		t.Error("legacy FCPDB2: FOREIGN IPv4 must still be rejected")
+	}
+	if err := legacyGate.check(ipMetadata("alice", "vless-1", "1.0.1.5")); err != nil {
+		t.Errorf("legacy FCPDB2: allowed IPv4 rejected: %v", err)
+	}
+}
+
+func TestProvinceGateIPv6Connect(t *testing.T) {
+	dbPath := provinceWriteTestDB(t)
+	limiter, cm, _ := provinceNewOutbound(t, option.BandwidthLimiterOutboundOptions{
+		InboundProvinceDB:       dbPath,
+		InboundAllowedProvinces: map[string][]string{"vless-1": {"广东"}},
+	}, nil)
+	if limiter.ipLimits != nil {
+		t.Fatal("ipLimits should be nil without ip_limit / inbound_ip_limits")
+	}
+	if provinceConnect(t, limiter, cm, "vless-1", "", "2606:4700::1111") {
+		t.Fatal("foreign IPv6 connection forwarded")
+	}
+	if provinceConnect(t, limiter, cm, "vless-1", "", "2001:4860:4860::8888") {
+		t.Fatal("foreign IPv6 connection forwarded")
+	}
+	if provinceConnect(t, limiter, cm, "vless-1", "", "2409::5") {
+		t.Fatal("non-allowed province IPv6 connection forwarded")
+	}
+	if provinceConnect(t, limiter, cm, "vless-1", "", "::ffff:5.0.0.1") {
+		t.Fatal("v4-mapped foreign connection forwarded")
+	}
+	if !provinceConnect(t, limiter, cm, "vless-1", "", "240e:1::5") {
+		t.Fatal("allowed province IPv6 connection not forwarded")
+	}
+	if !provinceConnect(t, limiter, cm, "vless-1", "", "240e:9::1") {
+		t.Fatal("unmatched IPv6 source should fail open")
 	}
 }
 

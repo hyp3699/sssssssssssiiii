@@ -11,7 +11,7 @@ LIMITS = os.environ.get("SB_USER_LIMITS", "/etc/sing-box/user_manager/user_limit
 SB_BIN = os.environ.get("SB_BIN", "/etc/sing-box/sing-box")
 OUT = os.path.join(CONF_DIR, "00-limiter.json")
 TAG = "limit-users"
-# 离线分省库（FCPDB2）与 user_limits.json 同目录；连接时省份门控直接读它。
+# 离线分省库（FCPDB3，兼容旧 FCPDB2/FCPDB1）与 user_limits.json 同目录；连接时省份门控直接读它。
 PROVINCE_DB = os.path.join(os.path.dirname(LIMITS), "cn_province_db.bin")
 
 
