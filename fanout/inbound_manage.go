@@ -131,19 +131,20 @@ func handleNodes(w http.ResponseWriter, r *http.Request) {
 			SHA256: fp.SHA256, SHA256Colon: fp.SHA256Colon, PinSHA256: fp.PinSHA256, SPKISHA256: fp.SPKISHA256}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"nodes":            nodes,
-		"kinds":            nodeKindOptions(),
-		"combos":           comboOptions(),
-		"reality_sites":    realitySites,
-		"cert_domains":     certDomains,
-		"self_certs":       selfCerts,
-		"self_shared":      selfShared,
-		"outbound_options": nodeBindOutboundOptions(),
-		"quick":            listQuickTunnels(),
-		"public_ip":        hostPublicIP(),
-		"ips":              certIPOptions(),
-		"vision_enc":       visionEncSupported(),  // v1.7.28：本机内核支持 VLESS 加密 + Vision
-		"province_db":      provinceDBStatusNow(), // 连接限制的离线分省库状态
+		"nodes":             nodes,
+		"kinds":             nodeKindOptions(),
+		"combos":            comboOptions(),
+		"reality_sites":     realitySites,
+		"cert_domains":      certDomains,
+		"self_certs":        selfCerts,
+		"self_shared":       selfShared,
+		"outbound_options":  nodeBindOutboundOptions(),
+		"quick":             listQuickTunnels(),
+		"public_ip":         hostPublicIP(),
+		"ips":               certIPOptions(),
+		"vision_enc":        visionEncSupported(),   // v1.7.28：本机内核支持 VLESS 加密 + Vision
+		"province_db":       provinceDBStatusNow(),  // 连接限制的离线分省库状态
+		"province_settings": loadProvinceSettings(), // 连接限制全局开关（纯离线 / 仅官方源）
 	})
 }
 
@@ -168,7 +169,7 @@ func handleNodeDetail(w http.ResponseWriter, r *http.Request) {
 	if n.Kind == "hysteria2" {
 		obfsPwd = hy2ObfsPassword(n)
 	}
-	out := map[string]any{"node": n, "config": cfg, "obfs_password": obfsPwd, "province_db": provinceDBStatusNow()}
+	out := map[string]any{"node": n, "config": cfg, "obfs_password": obfsPwd, "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()}
 	if n.Kind == wgKind {
 		// 每 peer 自己的链接与 .conf（含私钥，管理员分发用）。
 		out["wg_peers"] = wgPeersPublic(n)

@@ -1442,6 +1442,9 @@ func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
 	oldMinR6, oldMinF6 := provinceDBMinRangesV6, provinceDBMinForeignRangesV6
 	oldFetch := provinceFetch
 	oldOnlineFetch := provinceOnlineFetch
+	oldReload := singboxReloadCall
+	reloadCalls := 0
+	singboxReloadCall = func() error { reloadCalls++; return nil }
 	provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = 1, 1, 1
 	provinceDBMinRangesV6, provinceDBMinForeignRangesV6 = 1, 1
 	provinceFetch = sampleProvinceFetch(t)
@@ -1453,6 +1456,7 @@ func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
 		provinceDBMinRangesV6, provinceDBMinForeignRangesV6 = oldMinR6, oldMinF6
 		provinceFetch = oldFetch
 		provinceOnlineFetch = oldOnlineFetch
+		singboxReloadCall = oldReload
 		setProvinceLastWarn("")
 		invalidateProvinceDBCache()
 	})
@@ -1484,13 +1488,33 @@ func TestRefreshProvinceDBTriggersLimiterReload(t *testing.T) {
 	if !fake.has(lp.Bin + " check") {
 		t.Error("重建后应跑 sing-box check 再 reload")
 	}
+	if reloadCalls == 0 {
+		t.Fatal("离线库首次生效（门控字段新增）应触发 reload")
+	}
+	// 回归：00-limiter.json 内容未变（文件路径字符串相同，changed==false）时，
+	// 只更新 cn_province_db.bin 也必须 reload，否则内核继续用旧库。
+	reloadCalls = 0
+	mark := fake.snapshot()
+	if _, err := refreshProvinceDB(context.Background()); err != nil {
+		t.Fatalf("第二次刷新离线库失败: %v", err)
+	}
+	if reloadCalls != 1 {
+		t.Fatalf("00-limiter.json 内容未变时刷新离线库也必须 reload（实际 %d 次）", reloadCalls)
+	}
+	if !fake.hasSince(mark, lp.Bin+" check") {
+		t.Error("强制重载前仍应跑 sing-box check")
+	}
 	// 重载失败透传：check 失败导致 syncLimiterAndReload 报错时，刷新本身
 	// 仍成功（文件已更新），但 status.warning 要带上重载失败原因。
 	fake.fail = []string{lp.Bin + " check"}
+	reloadCalls = 0
 	st2, err := refreshProvinceDB(context.Background())
 	fake.fail = nil
 	if err != nil {
 		t.Fatalf("重载失败不应把已更新的文件判成刷新失败: %v", err)
+	}
+	if reloadCalls != 0 {
+		t.Fatalf("check 失败时不应 reload（实际 %d 次）", reloadCalls)
 	}
 	if !strings.Contains(st2.Warning, "离线库已更新，但重载内核失败") {
 		t.Fatalf("warning 应透传重载失败: %+v", st2)
@@ -1807,6 +1831,225 @@ func TestProvinceDBSourceStatus(t *testing.T) {
 	db, _ := out["province_db"].(map[string]any)
 	if db["source_v4"] != "cdn.jsdelivr.net" || db["source_v6"] != "raw.githubusercontent.com" {
 		t.Fatalf("/api/nodes 的 province_db 应含来源域名: %+v", db)
+	}
+}
+
+// 纯离线模式：离线库未命中时不调用在线接口（不向 ipwho.is 等外发），
+// 直接 fail-open 放行；离线命中的判定照旧。
+func TestProvinceOfflineOnlySkipsOnlineLookup(t *testing.T) {
+	setupProvinceTest(t)
+	installSampleDB(t)
+	oldOnlineFetch := provinceOnlineFetch
+	var onlineCalls atomic.Int32
+	provinceOnlineFetch = func(ctx context.Context, u string) ([]byte, error) {
+		onlineCalls.Add(1)
+		return []byte(`{"success":true,"country_code":"CN","region":"浙江省"}`), nil
+	}
+	t.Cleanup(func() { provinceOnlineFetch = oldOnlineFetch })
+	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{},
+		NodeProvinces: map[string][]string{}, ProvinceOfflineOnly: true}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	// 离线未命中（样本库里没有 9.9.9.10）：不查在线、不入队、直接放行
+	if kick, _ := provinceVerdict("9.9.9.10", []string{"广东"}); kick {
+		t.Fatal("纯离线模式离线未命中应直接放行")
+	}
+	if kick, _ := provinceVerdict("9.9.9.10", []string{"广东"}); kick {
+		t.Fatal("纯离线模式第二轮仍应放行")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if onlineCalls.Load() != 0 {
+		t.Fatalf("纯离线模式不应调用在线接口（实际 %d 次）", onlineCalls.Load())
+	}
+	if provinceOnlinePending.Load() != 0 {
+		t.Fatalf("纯离线模式不应入队在线查询（pending=%d）", provinceOnlinePending.Load())
+	}
+	if _, hit := onlineCacheGet("9.9.9.10", provinceNow()); hit {
+		t.Fatal("纯离线模式不应写入在线缓存")
+	}
+	// 离线命中仍照常判定：允许省份放行，非允许省份/境外照旧踢
+	if kick, _ := provinceVerdict("1.0.1.5", []string{"广东"}); kick {
+		t.Fatal("离线命中广东且在允许列表应放行")
+	}
+	if kick, _ := provinceVerdict("1.0.1.5", []string{"北京"}); !kick {
+		t.Fatal("离线命中广东但只允许北京应踢")
+	}
+	if kick, _ := provinceVerdict("5.0.0.7", []string{"广东"}); !kick {
+		t.Fatal("离线命中境外段应踢")
+	}
+	if kick, _ := provinceVerdict("240e:1::5", []string{"广东"}); kick {
+		t.Fatal("离线命中广东 IPv6 且允许应放行")
+	}
+	// 关掉开关恢复在线复核
+	st.ProvinceOfflineOnly = false
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if kick, _ := provinceVerdict("9.9.9.10", []string{"广东"}); kick {
+		t.Fatal("关闭纯离线后首轮应放行（异步查询）")
+	}
+	waitProvinceCond(t, func() bool {
+		return onlineCalls.Load() > 0 && func() bool { _, hit := onlineCacheGet("9.9.9.10", provinceNow()); return hit }()
+	})
+	if kick, reason := provinceVerdict("9.9.9.10", []string{"广东"}); !kick || !strings.Contains(reason, "浙江") {
+		t.Fatalf("关闭纯离线后在线查出浙江、允许广东应踢: %v %q", kick, reason)
+	}
+}
+
+// 仅官方 GitHub 源：开启后只尝试 raw.githubusercontent.com / github.com/raw，
+// 不碰 jsDelivr、gh-proxy 等第三方镜像；关闭时保持旧的首选顺序。
+func TestProvinceOfficialSourcesOnly(t *testing.T) {
+	setupProvinceTest(t)
+	oldFetch := provinceFetch
+	base := sampleProvinceFetch(t)
+	var got []string
+	provinceFetch = func(ctx context.Context, src string) ([]byte, error) {
+		got = append(got, src)
+		return base(ctx, src)
+	}
+	t.Cleanup(func() { provinceFetch = oldFetch })
+	// 判断函数本身
+	for _, u := range []string{
+		"https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+		"https://github.com/lionsoul2014/ip2region/raw/master/data/ip2region_v4.xdb",
+	} {
+		if !provinceOfficialSource(u) {
+			t.Fatalf("应认作官方源: %s", u)
+		}
+	}
+	for _, u := range []string{
+		"https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+		"https://gh-proxy.org/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+		"https://ghfile.geekertao.top/https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+		"https://github.com/lionsoul2014/ip2region",
+	} {
+		if provinceOfficialSource(u) {
+			t.Fatalf("不应认作官方源: %s", u)
+		}
+	}
+	// 默认关闭：首选仍是 jsDelivr
+	if _, _, src4, err := fetchProvinceRangesV4(context.Background()); err != nil || src4 != "cdn.jsdelivr.net" {
+		t.Fatalf("默认应仍走首选源 cdn.jsdelivr.net: %q %v", src4, err)
+	}
+	st := &userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{},
+		NodeProvinces: map[string][]string{}, ProvinceOfficialSourcesOnly: true}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	r4, _, src4, err := fetchProvinceRangesV4(context.Background())
+	if err != nil || src4 != "raw.githubusercontent.com" || len(r4) == 0 {
+		t.Fatalf("仅官方源时 IPv4 应走 raw.githubusercontent.com: %q %d %v", src4, len(r4), err)
+	}
+	for _, u := range got {
+		if !provinceOfficialSource(u) {
+			t.Fatalf("仅官方源模式不应请求第三方镜像: %s", u)
+		}
+	}
+	got = nil
+	r6, _, src6, err := fetchProvinceRangesV6(context.Background())
+	if err != nil || src6 != "raw.githubusercontent.com" || len(r6) == 0 {
+		t.Fatalf("仅官方源时 IPv6 应走 raw.githubusercontent.com: %q %d %v", src6, len(r6), err)
+	}
+	for _, u := range got {
+		if !provinceOfficialSource(u) {
+			t.Fatalf("仅官方源模式 IPv6 不应请求第三方镜像: %s", u)
+		}
+	}
+	// 官方源全失败：只尝试官方源（数量等于清单里的官方源条目），不回落第三方
+	got = nil
+	provinceFetch = func(ctx context.Context, src string) ([]byte, error) {
+		got = append(got, src)
+		return nil, fmt.Errorf("blocked")
+	}
+	if _, _, _, err := fetchProvinceRangesV4(context.Background()); err == nil {
+		t.Fatal("官方源全失败应报错")
+	}
+	want := 0
+	for _, u := range provinceDBSources {
+		if provinceOfficialSource(u) {
+			want++
+		}
+	}
+	if len(got) != want {
+		t.Fatalf("仅官方源失败后应只尝试 %d 个官方源，实际 %d: %v", want, len(got), got)
+	}
+	for _, u := range got {
+		if !provinceOfficialSource(u) {
+			t.Fatalf("失败重试也不应碰第三方镜像: %s", u)
+		}
+	}
+}
+
+// 连接限制设置接口：GET 默认都关（旧配置缺字段向后兼容），POST 只改
+// 给定字段并落盘，/api/nodes 与 /api/nodes/detail 都带 province_settings。
+func TestProvinceSettingsAPI(t *testing.T) {
+	lp := setupProvinceTest(t)
+	writeTestNode(t, lp, "vless-1.json", expiryVlessNode)
+	if err := saveUserLimits(&userLimitStore{Users: map[string]*userLimitEntry{}, Nodes: map[string]int{},
+		NodeProvinces: map[string][]string{"vless-1.json": {"广东"}}}); err != nil {
+		t.Fatal(err)
+	}
+	mux := newAdminMux()
+	code, out := callAPI(t, mux, http.MethodGet, "/api/nodes/provinces/settings", "")
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("读取设置失败: %d %+v", code, out)
+	}
+	set, _ := out["settings"].(map[string]any)
+	if set["offline_only"] != false || set["official_sources_only"] != false {
+		t.Fatalf("默认两个开关都应关闭: %+v", set)
+	}
+	// 只开纯离线：另一个保持关闭
+	code, out = callAPI(t, mux, http.MethodPost, "/api/nodes/provinces/settings", `{"offline_only":true}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("保存设置失败: %d %+v", code, out)
+	}
+	set, _ = out["settings"].(map[string]any)
+	if set["offline_only"] != true || set["official_sources_only"] != false {
+		t.Fatalf("应只开启纯离线: %+v", set)
+	}
+	// 再开官方源：纯离线保持开启（部分更新不要覆盖另一个字段）
+	code, out = callAPI(t, mux, http.MethodPost, "/api/nodes/provinces/settings", `{"official_sources_only":true}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("保存官方源设置失败: %d %+v", code, out)
+	}
+	set, _ = out["settings"].(map[string]any)
+	if set["offline_only"] != true || set["official_sources_only"] != true {
+		t.Fatalf("两个开关都应开启: %+v", set)
+	}
+	if !loadProvinceSettings().OfflineOnly || !loadProvinceSettings().OfficialSourcesOnly {
+		t.Fatalf("设置应落盘: %+v", loadProvinceSettings())
+	}
+	// 原节点省份白名单不能被写没
+	if got := nodeAllowedProvincesOf("vless-1.json"); len(got) != 1 || got[0] != "广东" {
+		t.Fatalf("保存设置不应丢 node_provinces: %v", got)
+	}
+	// /api/nodes 与 /api/nodes/detail 都带 province_settings
+	_, out = callAPI(t, mux, http.MethodGet, "/api/nodes", "")
+	ps, _ := out["province_settings"].(map[string]any)
+	if ps["offline_only"] != true || ps["official_sources_only"] != true {
+		t.Fatalf("/api/nodes 应带 province_settings: %+v", out["province_settings"])
+	}
+	_, out = callAPI(t, mux, http.MethodGet, "/api/nodes/detail?file=vless-1.json", "")
+	pd, _ := out["province_settings"].(map[string]any)
+	if pd["offline_only"] != true || pd["official_sources_only"] != true {
+		t.Fatalf("/api/nodes/detail 应带 province_settings: %+v", out["province_settings"])
+	}
+	// 关掉两个开关
+	code, out = callAPI(t, mux, http.MethodPost, "/api/nodes/provinces/settings", `{"offline_only":false,"official_sources_only":false}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("关闭设置失败: %d %+v", code, out)
+	}
+	if loadProvinceSettings().OfflineOnly || loadProvinceSettings().OfficialSourcesOnly {
+		t.Fatalf("两个开关应已关闭: %+v", loadProvinceSettings())
+	}
+	// 旧配置没有这两个字段：直接读文件仍是默认关
+	if err := os.WriteFile(userLimitsPath(), []byte(`{"users":{},"node_provinces":{"vless-1.json":["广东"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadProvinceSettings(); got.OfflineOnly || got.OfficialSourcesOnly {
+		t.Fatalf("旧配置缺字段应默认关闭: %+v", got)
 	}
 }
 

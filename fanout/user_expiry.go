@@ -106,6 +106,14 @@ type userLimitStore struct {
 	// NodeProvinces 是节点连接限制（中国省份白名单）：入站文件名 → 规范省份简称列表；
 	// 空/缺失 = 不限（见 node_province.go）。
 	NodeProvinces map[string][]string `json:"node_provinces,omitempty"`
+	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
+	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
+	// 缺失/false = 关闭，保持旧行为。
+	ProvinceOfflineOnly bool `json:"province_offline_only,omitempty"`
+	// ProvinceOfficialSourcesOnly 是离线分省库的「仅官方 GitHub 源」：开启后
+	// 只从 raw.githubusercontent.com / github.com 下载，禁用第三方 gh-proxy 镜像。
+	// 缺失/false = 关闭，保持旧行为。
+	ProvinceOfficialSourcesOnly bool `json:"province_official_sources_only,omitempty"`
 }
 
 // userLimitsPath 是到期/IP 限制存储（与限速/流量同在 user_manager 下）。
@@ -1158,8 +1166,17 @@ func setUserLimit(name, expireAt string, ipLimit int) error {
 	return nil
 }
 
-// syncLimiterAndReload 重建 00-limiter.json（check 不过回滚）并 reload。
-func syncLimiterAndReload() error {
+// singboxReloadCall 是 syncLimiterAndReload* 里真正让内核重载的入口；
+// 单测可替换它来断言是否触发了 reload。
+var singboxReloadCall = applySingboxReload
+
+// syncLimiterAndReload 重建 00-limiter.json（check 不过回滚），内容有变化才 reload。
+func syncLimiterAndReload() error { return syncLimiterAndReloadForce(false) }
+
+// syncLimiterAndReloadForce 与 syncLimiterAndReload 同款，force=true 时即使
+// 00-limiter.json 内容没变也 reload：离线分省库 cn_province_db.bin 本身更新了、
+// 文件路径字符串不变，内核要重新读取新库，不能因为 changed==false 就跳过重载。
+func syncLimiterAndReloadForce(force bool) error {
 	restore, changed, err := syncLimiterFile(panelPaths().ConfDir)
 	if err != nil {
 		restore()
@@ -1169,8 +1186,8 @@ func syncLimiterAndReload() error {
 		restore()
 		return err
 	}
-	if changed {
-		return applySingboxReload()
+	if changed || force {
+		return singboxReloadCall()
 	}
 	return nil
 }

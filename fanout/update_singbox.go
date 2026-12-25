@@ -81,7 +81,13 @@ type SingboxUpdateStatus struct {
 	Reinstall bool   `json:"reinstall,omitempty"`
 	Notes     string `json:"notes"`
 	URL       string `json:"url"`
+	// UpgradeHint 是系统页更新弹窗里的升级顺序提示（先面板后内核）。
+	UpgradeHint string `json:"upgrade_hint,omitempty"`
 }
+
+// singboxUpgradeOrderHint 是系统页更新 sing-box 弹窗里的升级顺序提示。
+// 旧面板不认识新内核新增的参数或能力标记，先升内核可能报错或提示不准确。
+const singboxUpgradeOrderHint = "建议先更新面板到最新版，再更新/重装 sing-box 内核（否则旧面板遇到新内核参数或标记可能报错提示不准确）"
 
 var reSingboxVersionLine = regexp.MustCompile(`sing-box version\s+(\S+)`)
 var reSemverToken = regexp.MustCompile(`v?\d+\.\d+\.\d+`)
@@ -180,12 +186,13 @@ func checkSingboxUpdate() (*SingboxUpdateStatus, error) {
 		has = true
 	}
 	return &SingboxUpdateStatus{
-		Current:   cur,
-		Latest:    latest,
-		HasUpdate: has,
-		Reinstall: sameVersion,
-		Notes:     strings.TrimSpace(rel.Body),
-		URL:       rel.HTMLURL,
+		Current:     cur,
+		Latest:      latest,
+		HasUpdate:   has,
+		Reinstall:   sameVersion,
+		Notes:       strings.TrimSpace(rel.Body),
+		URL:         rel.HTMLURL,
+		UpgradeHint: singboxUpgradeOrderHint,
 	}, nil
 }
 

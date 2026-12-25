@@ -38,6 +38,9 @@ package main
 //   - 配置复用 user_limits.json 的 node_provinces 段（入站文件名 → 省份简称列表，
 //     空/缺失 = 不限），向后兼容；启用后 limiter 的 inbound 规则会把该节点流量
 //     送进 limiter（占位名单 + 空名占位），但不会写假的 inbound_ip_limits。
+//   - 两个全局开关同样存在 user_limits.json（缺省 false 保持原行为）：
+//     province_offline_only（纯离线模式：离线未命中不查在线接口、直接放行）；
+//     province_official_sources_only（仅官方 GitHub 源：禁用第三方 gh-proxy 镜像）。
 
 import (
 	"bytes"
@@ -219,6 +222,25 @@ func nodeAllowedProvinces() map[string][]string {
 func nodeAllowedProvincesOf(file string) []string {
 	return cleanProvinceNames(loadUserLimits().NodeProvinces[file])
 }
+
+// provinceSettings 是连接限制的两个全局开关（存 user_limits.json，默认都关，
+// 旧配置缺字段时保持原行为）。
+type provinceSettings struct {
+	// OfflineOnly 纯离线模式：离线库未命中不调用在线查询接口，直接放行。
+	OfflineOnly bool `json:"offline_only"`
+	// OfficialSourcesOnly 仅官方 GitHub 源：离线库只从 raw.githubusercontent.com /
+	// github.com 下载，禁用第三方 gh-proxy 等镜像。
+	OfficialSourcesOnly bool `json:"official_sources_only"`
+}
+
+func loadProvinceSettings() provinceSettings {
+	st := loadUserLimits()
+	return provinceSettings{OfflineOnly: st.ProvinceOfflineOnly, OfficialSourcesOnly: st.ProvinceOfficialSourcesOnly}
+}
+
+func provinceOfflineOnlyEnabled() bool { return loadUserLimits().ProvinceOfflineOnly }
+
+func provinceOfficialSourcesOnlyEnabled() bool { return loadUserLimits().ProvinceOfficialSourcesOnly }
 
 // nodeProvincesByTag 把省份白名单（按入站文件名存）换算成按入站 tag 的映射
 // （轮询连接判定用，与 limiter 的 nodeProvincesByTagFor 同口径）；节点文件
@@ -1266,11 +1288,15 @@ func validateProvinceDBRangesV6(ranges []provinceRangeV6, old *provinceDBState) 
 
 // fetchProvinceRangesV4 依次尝试 IPv4 源，返回第一个解析+校验通过的段表
 // 及来源域名。只接受 https:// 源；新库 built 比当前库旧超过 1 天视为回滚，
-// 拒绝替换并继续试下一个源。
+// 拒绝替换并继续试下一个源。开启「仅官方 GitHub 源」时跳过所有第三方镜像。
 func fetchProvinceRangesV4(ctx context.Context) (ranges []provinceRange, built time.Time, source string, err error) {
 	var lastErr error
 	old := provinceDBCurrent()
+	officialOnly := provinceOfficialSourcesOnlyEnabled()
 	for _, src := range provinceDBSources {
+		if officialOnly && !provinceOfficialSource(src) {
+			continue
+		}
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
 			break
@@ -1306,11 +1332,16 @@ func fetchProvinceRangesV4(ctx context.Context) (ranges []provinceRange, built t
 }
 
 // fetchProvinceRangesV6 依次尝试 IPv6 源，返回第一个解析+校验通过的段表
-// 及来源域名；同样只接受 https:// 源并防 built 回滚。
+// 及来源域名；同样只接受 https:// 源并防 built 回滚。开启「仅官方 GitHub 源」
+// 时跳过所有第三方镜像。
 func fetchProvinceRangesV6(ctx context.Context) (ranges []provinceRangeV6, built time.Time, source string, err error) {
 	var lastErr error
 	old := provinceDBCurrent()
+	officialOnly := provinceOfficialSourcesOnlyEnabled()
 	for _, src := range provinceDBSourcesV6 {
+		if officialOnly && !provinceOfficialSource(src) {
+			continue
+		}
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
 			break
@@ -1343,6 +1374,24 @@ func fetchProvinceRangesV6(ctx context.Context) (ranges []provinceRangeV6, built
 		lastErr = fmt.Errorf("离线分省库 IPv6 更新失败")
 	}
 	return nil, time.Time{}, "", lastErr
+}
+
+// provinceOfficialSource 判断下载源是不是官方 GitHub 源：只认
+// raw.githubusercontent.com 与 github.com/.../raw/...，其余（jsDelivr、
+// 各类 gh-proxy / jsd.onmicrosoft.cn / ghproxy.net）都算第三方镜像。
+func provinceOfficialSource(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Port() != "" {
+		return false
+	}
+	switch strings.ToLower(u.Host) {
+	case "raw.githubusercontent.com":
+		return true
+	case "github.com":
+		return strings.Contains(u.Path, "/raw/")
+	default:
+		return false
+	}
 }
 
 // checkProvinceDBRollback 防回滚：当前已加载的旧库有该族构建时间，而新
@@ -1422,8 +1471,11 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 	// 内核门控（连接时秒拒境外/非允许省份）读的就是这份离线库：
 	// 已有节点开着省份限制且内核支持时，立即重建 00-limiter.json
 	// 并 reload，让新库（尤其是 FCPDB3 的 IPv6 段表）马上生效。
+	// 这里必须强制 reload：库里只有 cn_province_db.bin 内容变了，
+	// 00-limiter.json 里的文件路径字符串不变（changed==false），
+	// 不能因此跳过重载，否则内核继续用旧库。
 	if provinceLimitReady() && len(nodeAllowedProvinces()) > 0 {
-		if rerr := syncLimiterAndReload(); rerr != nil {
+		if rerr := syncLimiterAndReloadForce(true); rerr != nil {
 			log.Printf("离线分省库更新后重载限速配置失败: %v", rerr)
 			if warnMsg != "" {
 				warnMsg += "；"
@@ -1746,10 +1798,17 @@ func provinceAllowed(prov string, allowed []string) bool {
 // provinceVerdict 判断一个来源 IP 是否该踢。
 //   - 离线命中境外段（FOREIGN）→ 直接踢，不触发在线查询；
 //   - 离线命中中国分省：省份在允许列表 → 放行，否则踢；
-//   - 离线未命中：查在线缓存。成功且非 CN/HK/MO/TW → 踢；成功且 CN/HK/MO/TW →
+//   - 离线未命中：纯离线模式下直接放行（不查缓存、不发任何外部请求）；
+//     否则查在线缓存。成功且非 CN/HK/MO/TW → 踢；成功且 CN/HK/MO/TW →
 //     省份未知放行，否则按允许列表判定；失败 → 放行（fail-open）；没缓存 →
 //     入队异步查询，当前轮放行。
 func provinceVerdict(ipStr string, allowed []string) (kick bool, reason string) {
+	return provinceVerdictMode(ipStr, allowed, provinceOfflineOnlyEnabled())
+}
+
+// provinceVerdictMode 带显式纯离线标记的判定（轮询里每条连接复用同一个开关值，
+// 不反复读 user_limits.json）。
+func provinceVerdictMode(ipStr string, allowed []string, offlineOnly bool) (kick bool, reason string) {
 	if len(allowed) == 0 {
 		return false, ""
 	}
@@ -1766,6 +1825,9 @@ func provinceVerdict(ipStr string, allowed []string) (kick bool, reason string) 
 			return false, ""
 		}
 		return true, country + "/" + prov
+	}
+	if offlineOnly {
+		return false, ""
 	}
 	key := a.String()
 	now := provinceNow()
@@ -1792,13 +1854,14 @@ func provinceLimitKicks(conns []clashConn, allowedByTag map[string][]string) []s
 	if len(allowedByTag) == 0 {
 		return nil
 	}
+	offlineOnly := provinceOfflineOnlyEnabled()
 	kickSet := map[string]bool{}
 	for _, c := range conns {
 		allowed := allowedByTag[c.Node]
 		if len(allowed) == 0 || c.ID == "" || c.SourceIP == "" {
 			continue
 		}
-		if kick, _ := provinceVerdict(c.SourceIP, allowed); kick {
+		if kick, _ := provinceVerdictMode(c.SourceIP, allowed, offlineOnly); kick {
 			kickSet[c.ID] = true
 		}
 	}
@@ -1825,7 +1888,7 @@ func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
 		Provinces []string `json:"provinces"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "province_db": provinceDBStatusNow()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
 		return
 	}
 	err := setNodeProvinces(in.File, in.Provinces)
@@ -1839,10 +1902,10 @@ func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
 	}
 	recordOp("连接限制", detail, err)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": provinceDBStatusNow()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
 		return
 	}
-	resp := map[string]any{"ok": true, "province_db": provinceDBStatusNow()}
+	resp := map[string]any{"ok": true, "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()}
 	if n, _, nerr := loadNode(in.File); nerr == nil {
 		resp["node"] = n
 	}
@@ -1863,8 +1926,55 @@ func apiNodeProvincesRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	recordOp("更新离线省库", detail, err)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": st})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": st, "province_settings": loadProvinceSettings()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "province_db": st})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "province_db": st, "province_settings": loadProvinceSettings()})
+}
+
+// apiNodeProvinceSettings 读取/保存连接限制的两个全局开关
+// （纯离线模式 province_offline_only / 仅官方 GitHub 源
+// province_official_sources_only，存 user_limits.json，默认都关）。
+// GET 返回当前值；POST 只改请求里给出的字段，缺省字段保持原值。
+func apiNodeProvinceSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": loadProvinceSettings()})
+	case http.MethodPost:
+		var in struct {
+			OfflineOnly         *bool `json:"offline_only"`
+			OfficialSourcesOnly *bool `json:"official_sources_only"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "settings": loadProvinceSettings()})
+			return
+		}
+		userLimitMu.Lock()
+		st := loadUserLimits()
+		if in.OfflineOnly != nil {
+			st.ProvinceOfflineOnly = *in.OfflineOnly
+		}
+		if in.OfficialSourcesOnly != nil {
+			st.ProvinceOfficialSourcesOnly = *in.OfficialSourcesOnly
+		}
+		err := saveUserLimits(st)
+		userLimitMu.Unlock()
+		cur := loadProvinceSettings()
+		if err != nil {
+			recordOp("连接限制设置", "保存失败", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存设置失败：" + err.Error(), "settings": cur})
+			return
+		}
+		onOff := func(b bool) string {
+			if b {
+				return "开"
+			}
+			return "关"
+		}
+		recordOp("连接限制设置", "纯离线模式 "+onOff(cur.OfflineOnly)+" / 仅官方 GitHub 源 "+onOff(cur.OfficialSourcesOnly), nil)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": cur})
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 GET / POST"})
+	}
 }

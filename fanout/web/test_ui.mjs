@@ -1416,6 +1416,8 @@ await ctx.openUpdateModal('singbox');
 assert(el('#updvers').innerHTML.includes('v1.14.7') && el('#updvers').innerHTML.includes('v1.14.8-xhttp-limiter'), 'sing-box 弹窗显示当前版与最新版');
 assert(!el('#updGo').hidden && el('#updGo').textContent.includes('更新到 v1.14.8-xhttp-limiter'), 'sing-box 有新版时弹窗里有更新按钮');
 assert(el('#updnote').textContent.includes('只升版本号'), 'sing-box 弹窗注明只升版本号');
+assert(el('#updnote').textContent.includes('建议先更新面板到最新版，再更新/重装 sing-box 内核'),
+  'sing-box 弹窗提示先更新面板再更新内核');
 // sing-box 同版本号缺标记（同版本重打）：提示重装最新包
 responses['api/update/singbox/check'] = { current: 'v1.14.11', latest: 'v1.14.11-xhttp-limiter', has_update: true, reinstall: true, notes: '', url: '' };
 await ctx.openUpdateModal('singbox');
@@ -6801,6 +6803,18 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(provHtml.includes('新内核连接时直接拒绝境外与非允许省份（0 字节放行）') &&
     provHtml.includes('离线库同时覆盖 IPv4 与 IPv6') && provHtml.includes('未命中的新段由在线接口复核'),
     '提示新内核连接时秒拒、IPv4/IPv6 离线覆盖与在线复核');
+  assert(provHtml.includes('id="nProvOfflineOnly"') && provHtml.includes('id="nProvOfficialOnly"'),
+    '连接限制弹窗有纯离线 / 仅官方源两个开关');
+  assert(!provHtml.includes('id="nProvOfflineOnly" checked') && !provHtml.includes('id="nProvOfficialOnly" checked'),
+    '两个开关默认关闭');
+  const provToggles = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true }, { offline_only: true, official_sources_only: true });
+  assert(provToggles.includes('id="nProvOfflineOnly" checked') && provToggles.includes('id="nProvOfficialOnly" checked'),
+    '两个开关开启时回显勾选');
+  assert(provToggles.includes('纯离线模式') && provToggles.includes('仅官方 GitHub 源'), '两个开关文案清晰');
+  const provSrc = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 10, source_v4: 'raw.githubusercontent.com', source_v6: 'github.com' });
+  assert(provSrc.includes('来源 raw.githubusercontent.com / github.com'), '显示 source_v4 / source_v6 来源');
+  assert(provHtml.includes('建议先更新面板到最新版，再更新/重装 sing-box 内核'), '连接限制弹窗提示先更新面板再更新内核');
+  assert(adminJs.includes("postJSON('/api/nodes/provinces/settings'"), '开关保存走 /api/nodes/provinces/settings');
   const provNoV6 = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 34861, foreign_count: 9451, updated_at: '2026-12-24T22:00:00+08:00' });
   assert(provNoV6.includes('/ IPv6 0 段'), '旧 FCPDB2 无 IPv6 表时显示 IPv6 0 段');
   const provWarn = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 34861, foreign_count: 9451, count_v6: 13676, foreign_count_v6: 5725, warning: 'IPv6 更新失败，沿用旧 IPv6 段表', updated_at: '2026-12-24T22:00:00+08:00' });

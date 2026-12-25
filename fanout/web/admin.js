@@ -805,6 +805,7 @@ async function openNodeSheet(file){
   nodeCur = d.node;
   nodeCur.obfs_password = d.obfs_password || '';
   nodeCur.province_db = d.province_db || null;
+  nodeCur.province_settings = d.province_settings || (typeof nodesState !== 'undefined' && nodesState.province_settings) || null;
   await Promise.all([usersP, refreshNodeCertOpts(file)]);
   if(my !== nodeSheetSeq) return;
   $('#nodetitle').textContent = nodeCur.tag;
@@ -1176,6 +1177,7 @@ function bindNodeSheet(n){
         nodeCur = fresh.node;
         nodeCur.obfs_password = fresh.obfs_password || '';
         nodeCur.province_db = fresh.province_db || null;
+        nodeCur.province_settings = fresh.province_settings || null;
         await refreshNodeCertOpts(file);
         $('#nodebody').innerHTML = nodeSheetHTML(nodeCur, fresh.config || '');
         dselSyncAll($('#nodebody')); // 同 openNodeSheet：重建后面板里可能有新 select，同步增强
@@ -1343,6 +1345,7 @@ var nodeFwData = {};
 var nodeProvCur = null;
 var nodeProvSel = new Set();
 var nodeProvDB = null;
+var nodeProvSettings = {offline_only: false, official_sources_only: false};
 
 // ---- 修改端口 ----
 function nodePortBoxHTML(n){
@@ -1433,6 +1436,7 @@ function renderNodeFwBox(n, fw){
           nodeCur = d.node;
           nodeCur.obfs_password = d.obfs_password || '';
           nodeCur.province_db = d.province_db || null;
+          nodeCur.province_settings = d.province_settings || null;
           $('#nodebody').innerHTML = nodeSheetHTML(nodeCur, d.config || '');
           dselSyncAll($('#nodebody'));
           bindNodeSheet(nodeCur);
@@ -1480,27 +1484,37 @@ function provinceDBLine(db){
     return '离线分省库未下载：未命中在线复核，查不到默认放行' + ((db && db.load_err) ? '（' + db.load_err + '）' : '');
   }
   const t = String(db.updated_at || '').replace('T', ' ').slice(0, 16);
+  const src4 = String(db.source_v4 || ''), src6 = String(db.source_v6 || '');
+  const src = src4 && src6 ? (src4 === src6 ? src4 : src4 + ' / ' + src6) : (src4 || src6);
   return '离线分省库已加载：IPv4 ' + (db.count || 0) + ' 段'
     + (db.foreign_count ? '（含境外 ' + db.foreign_count + ' 段）' : '')
     + ' / IPv6 ' + (db.count_v6 || 0) + ' 段'
     + (db.foreign_count_v6 ? '（含境外 ' + db.foreign_count_v6 + ' 段）' : '')
     + (t ? ' · 更新于 ' + t : '') + (db.stale ? '（已超过 7 天，建议更新）' : '')
+    + (src ? ' · 来源 ' + src : '')
     + (db.warning ? '（' + db.warning + '）' : '');
 }
 
-function nodeProvBoxHTML(n, selected, db){
+function nodeProvBoxHTML(n, selected, db, settings){
   db = db || n.province_db || {};
+  settings = settings || nodeProvSettings || {};
   const sel = new Set(selected || []);
   const block = n.province_limit_block || '';
   const chips = CN_PROVINCES.map(p => '<button class="pchip' + (sel.has(p) ? ' on' : '') + '" data-prov="' + p + '"'
     + (block ? ' disabled' : '') + '>' + p + '</button>').join('');
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
     + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db)) + '</div>'
-    + '<div class="rowbtn" style="margin-top:8px"><button id="nProvDBRefresh">更新离线库</button></div></div></div>'
+    + '<div class="rowbtn" style="margin-top:8px"><button id="nProvDBRefresh">更新离线库</button></div>'
+    + '<label class="chk" style="margin-top:9px"><input type="checkbox" id="nProvOfflineOnly"'
+    + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（不外发客户端 IP）</label>'
+    + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
+    + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
+    + '<div class="hintline">纯离线：离线库未命中直接放行，不查在线接口；仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载。</div>'
+    + '</div></div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；离线库同时覆盖 IPv4 与 IPv6，未命中的新段由在线接口复核（默认只走 HTTPS 的 ipwho.is；明文 ip-api.com 默认关闭，需设环境变量 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI=1 才启用；缓存 24 小时），两边都查不到时默认放行。</div></div>';
+    + '<div class="hintline">建议先更新面板到最新版，再更新/重装 sing-box 内核。只允许勾选省份的中国 IP 连接本节点；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；离线库同时覆盖 IPv4 与 IPv6，未命中的新段由在线接口复核（默认只走 HTTPS 的 ipwho.is；明文 ip-api.com 默认关闭，需设环境变量 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI=1 才启用；缓存 24 小时），两边都查不到时默认放行。</div></div>';
 }
 
 function bindNodeProvChips(){
@@ -1516,15 +1530,35 @@ function bindNodeProvChips(){
     const btn = (e && e.currentTarget) || ref;
     const r = await withBusy(btn, () => postJSON('/api/nodes/provinces/refresh', {}));
     if(r && r.province_db) nodeProvDB = r.province_db;
+    if(r && r.province_settings) nodeProvSettings = r.province_settings;
     if(r && r.error){ toast('更新离线库失败：' + r.error, true); renderNodeProvBox(); return; }
     toast('离线分省库已更新');
     renderNodeProvBox();
   };
+  const bindProvToggle = (id, key, onText, offText) => {
+    const cb = $('#' + id);
+    if(!cb) return;
+    cb.onchange = async () => {
+      const before = Object.assign({}, nodeProvSettings);
+      const next = {offline_only: !!nodeProvSettings.offline_only, official_sources_only: !!nodeProvSettings.official_sources_only};
+      next[key] = !!cb.checked;
+      nodeProvSettings = next;
+      const r = await postJSON('/api/nodes/provinces/settings', next);
+      if(r && r.error){ nodeProvSettings = before; toast('保存设置失败：' + r.error, true); renderNodeProvBox(); return; }
+      if(r && r.settings) nodeProvSettings = r.settings;
+      if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings;
+      if(nodeProvCur) nodeProvCur.province_settings = nodeProvSettings;
+      toast(nodeProvSettings[key] ? onText : offText);
+      renderNodeProvBox();
+    };
+  };
+  bindProvToggle('nProvOfflineOnly', 'offline_only', '已开启纯离线模式', '已关闭纯离线模式');
+  bindProvToggle('nProvOfficialOnly', 'official_sources_only', '已开启仅官方 GitHub 源', '已关闭仅官方 GitHub 源');
 }
 
 function renderNodeProvBox(){
   const n = nodeProvCur; if(!n) return;
-  $('#nodeprovbody').innerHTML = nodeProvBoxHTML(n, Array.from(nodeProvSel), nodeProvDB || n.province_db || {});
+  $('#nodeprovbody').innerHTML = nodeProvBoxHTML(n, Array.from(nodeProvSel), nodeProvDB || n.province_db || {}, nodeProvSettings);
   bindNodeProvChips();
   const save = $('#nProvSave');
   if(save){
@@ -1539,6 +1573,7 @@ function openNodeProvBox(n){
   nodeProvCur = n;
   nodeProvSel = new Set(n.allowed_provinces || []);
   nodeProvDB = n.province_db || (typeof nodesState !== 'undefined' && nodesState.province_db) || null;
+  nodeProvSettings = n.province_settings || (typeof nodesState !== 'undefined' && nodesState.province_settings) || {offline_only: false, official_sources_only: false};
   $('#nodeprovtitle').textContent = '连接限制 · ' + (n.tag || n.file);
   renderNodeProvBox();
   $('#nProvClear').onclick = () => { nodeProvSel = new Set(); renderNodeProvBox(); };
@@ -1550,6 +1585,7 @@ function openNodeProvBox(n){
     toast(list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭');
     if(r.province_db) nodeProvDB = r.province_db;
     if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
+    if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
     closeModal('nodeprov');
     openNodeSheet(cur.file);
     loadNodes(true);
@@ -4451,7 +4487,7 @@ async function refreshUpdateModal(){
     if(st.error){ setUpdStatus(st.error); return; }
     // 只显示一句固定说明，不显示 Release 全文（正文很长，会撑满弹窗）。
     $('#updnote').textContent = kind === 'nginx' ? (st.notes || '来源：nginx.org mainline 源')
-      : kind === 'singbox' ? '只升版本号，不换版本类型；配置原样保留'
+      : kind === 'singbox' ? ('只升版本号，不换版本类型；配置原样保留。' + (st.upgrade_hint || '建议先更新面板到最新版，再更新/重装 sing-box 内核（否则旧面板遇到新内核参数或标记可能报错提示不准确）'))
       : kind === 'cloudflared' ? '只升 cloudflared，正在跑的隧道会重启一次（域名会变）'
       : '服务会重启，界面会短暂断开。';
     if(st.has_update){
