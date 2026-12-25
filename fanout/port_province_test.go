@@ -271,10 +271,10 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 		"add element inet filter prov_v6_443 { 240e:1::/32 }\n",
 		"delete rule inet filter script_input handle 12\n",
 		"delete rule inet filter script_input handle 13\n",
-		"insert rule inet filter script_input iif != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iif != \"lo\" ip saddr != @prov_v4_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iif != \"lo\" ip6 saddr != @prov_v6_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
-		"insert rule inet filter script_input iif != \"lo\" ip6 saddr != @prov_v6_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
+		"insert rule inet filter script_input iifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
+		"insert rule inet filter script_input iifname != \"lo\" ip saddr != @prov_v4_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
+		"insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_443 tcp dport 443 drop comment \"fanout_prov_443\"\n",
+		"insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_443 udp dport 443 drop comment \"fanout_prov_443\"\n",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("脚本缺: %q\n脚本:\n%s", want, script)
@@ -297,7 +297,7 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 	if strings.Contains(emptyV6, "add element inet filter prov_v6_8443") {
 		t.Error("IPv6 无段时不该写 add element")
 	}
-	if !strings.Contains(emptyV6, "insert rule inet filter script_input iif != \"lo\" ip6 saddr != @prov_v6_8443 tcp dport 8443 drop") {
+	if !strings.Contains(emptyV6, "insert rule inet filter script_input iifname != \"lo\" ip6 saddr != @prov_v6_8443 tcp dport 8443 drop") {
 		t.Error("IPv6 无段时仍要有 IPv6 drop 规则（否则 IPv6 可绕过地区限制）")
 	}
 	// 分块：600 条 CIDR → 3 条 add element。
@@ -321,7 +321,7 @@ func TestBuildPortProvNFTEnableScript(t *testing.T) {
 }
 
 func TestNftPortOpenIgnoresDropRule(t *testing.T) {
-	dropOnly := "\t\tiif != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n"
+	dropOnly := "\t\tiifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n"
 	if nftPortOpen(dropOnly, 443, "tcp") {
 		t.Error("只有 drop 规则时不能当成已放行")
 	}
@@ -345,7 +345,7 @@ func TestPortProvincesAPIPersistAndNft(t *testing.T) {
 	fake.out["nft list chain inet filter script_input"] = "\t\ttcp dport 443 accept comment \"ScriptManaged\"\n"
 	fake.out["nft -a list chain inet filter script_input"] =
 		"\t\ttcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
-			"\t\tiif != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\" # handle 99\n"
+			"\t\tiifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\" # handle 99\n"
 	fake.out["nft list ruleset"] = "table inet filter {\n\tchain input {\n\t\tjump script_input\n\t}\n\tchain script_input {\n\t\ttcp dport 443 accept comment \"ScriptManaged\"\n\t}\n}\n"
 	// 模拟集合还不存在。
 	fake.fail = append(fake.fail, "nft list set inet filter prov_v4_443", "nft list set inet filter prov_v6_443")
@@ -392,8 +392,8 @@ func TestPortProvincesAPIPersistAndNft(t *testing.T) {
 		"add element inet filter prov_v4_443 { 1.0.0.0/23, 2.0.0.0/24 }",
 		"add element inet filter prov_v6_443 { 2409::/112, 240e:1::/32, 240e:2::/32 }",
 		"delete rule inet filter script_input handle 99",
-		`insert rule inet filter script_input iif != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
-		`insert rule inet filter script_input iif != "lo" ip6 saddr != @prov_v6_443 udp dport 443 drop comment "fanout_prov_443"`,
+		`insert rule inet filter script_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
+		`insert rule inet filter script_input iifname != "lo" ip6 saddr != @prov_v6_443 udp dport 443 drop comment "fanout_prov_443"`,
 	} {
 		if !strings.Contains(sc, want) {
 			t.Errorf("nft 脚本缺 %q\n%s", want, sc)
@@ -536,7 +536,7 @@ func TestPortProvincesRefreshProvinceDBRebuildsSets(t *testing.T) {
 		"add element inet filter prov_v4_443 { 1.0.0.0/23 }",
 		"flush set inet filter prov_v6_443",
 		"add element inet filter prov_v6_443 { 240e:1::/32, 240e:2::/32 }",
-		`insert rule inet filter script_input iif != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
+		`insert rule inet filter script_input iifname != "lo" ip saddr != @prov_v4_443 tcp dport 443 drop comment "fanout_prov_443"`,
 	} {
 		if !strings.Contains(sc, want) {
 			t.Errorf("刷新后重建脚本缺 %q\n%s", want, sc)
@@ -561,9 +561,9 @@ func TestClosePortProtoCleansPortProvinces(t *testing.T) {
 	// 关闭前的链：accept handle 7 + drop handle 99。
 	fake.out["nft -a list chain inet filter script_input"] =
 		"\t\ttcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
-			"\t\tiif != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\" # handle 99\n"
+			"\t\tiifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\" # handle 99\n"
 	fake.out["nft list chain inet filter script_input"] =
-		"\t\tiif != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n"
+		"\t\tiifname != \"lo\" ip saddr != @prov_v4_443 tcp dport 443 drop comment \"fanout_prov_443\"\n"
 	fake.out["nft list ruleset"] = "table inet filter {\n\tchain input {\n\t\tjump script_input\n\t}\n\tchain script_input {\n\t}\n}\n"
 	fake.fail = append(fake.fail, "nft list set inet filter prov_v4_443", "nft list set inet filter prov_v6_443")
 	before := fake.snapshot()
@@ -596,9 +596,9 @@ func TestClosePortProtoCleansPortProvinces(t *testing.T) {
 	fake.fail = nil
 	fake.out["nft -a list chain inet filter script_input"] =
 		"\t\tudp dport 8443 accept comment \"ScriptManaged\" # handle 8\n" +
-			"\t\tiif != \"lo\" ip saddr != @prov_v4_8443 tcp dport 8443 drop comment \"fanout_prov_8443\" # handle 100\n"
+			"\t\tiifname != \"lo\" ip saddr != @prov_v4_8443 tcp dport 8443 drop comment \"fanout_prov_8443\" # handle 100\n"
 	fake.out["nft list chain inet filter script_input"] =
-		"\t\tiif != \"lo\" ip saddr != @prov_v4_8443 tcp dport 8443 drop comment \"fanout_prov_8443\"\n"
+		"\t\tiifname != \"lo\" ip saddr != @prov_v4_8443 tcp dport 8443 drop comment \"fanout_prov_8443\"\n"
 	mark := fake.snapshot()
 	closeScripts = nil
 	if err := closePortProto(8443, "udp"); err != nil {

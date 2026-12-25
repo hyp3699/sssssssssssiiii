@@ -16,8 +16,8 @@ package main
 //
 // 规则插在 script_input 链最前面（insert rule），对每个受限端口加 4 条：
 //
-//	iif != "lo" ip  saddr != @prov_v4_<port> tcp|udp dport <port> drop
-//	iif != "lo" ip6 saddr != @prov_v6_<port> tcp|udp dport <port> drop
+//	iifname != "lo" ip  saddr != @prov_v4_<port> tcp|udp dport <port> drop
+//	iifname != "lo" ip6 saddr != @prov_v6_<port> tcp|udp dport <port> drop
 //
 // 来源不在集合内直接丢弃（只信任离线库，不在库里的新号段需更新离线库）。
 // 回环（lo）不判定；script_input 里原有 accept 规则仍在其后照常放行。
@@ -338,7 +338,7 @@ func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 		{provSetName(true, p.port), "ip6"},
 	} {
 		for _, proto := range []string{"tcp", "udp"} {
-			fmt.Fprintf(&b, "insert rule inet filter script_input iif != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
+			fmt.Fprintf(&b, "insert rule inet filter script_input iifname != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
 				fam.kw, fam.set, proto, p.port, comment)
 		}
 	}
