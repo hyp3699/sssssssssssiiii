@@ -216,22 +216,27 @@ func (s *sshStore) update(id string, fn func(h *sshHost) error) error {
 
 var sshSealAAD = []byte("fanout-ssh-v1")
 
-// masterKey 取 32 字节主密钥；没有就生成一份（0600）。
-func (s *sshStore) masterKey() ([]byte, error) {
-	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
-	if len(s.key) == 32 {
-		return s.key, nil
-	}
-	p := filepath.Join(s.dir, sshMasterKeyFile)
+// panelMasterKeyMu 是全进程唯一的主密钥文件锁：SSH 保存与 ZeroTrust
+// saved Secret 共用同一把 sshhosts.key，必须走同一个函数生成，
+// 否则两边各持一把锁并发首创时会各生成一把、后写的覆盖先写的，
+// 先加密的数据就解不开了。
+var panelMasterKeyMu sync.Mutex
+
+// loadOrCreateMasterKey 读 32 字节主密钥；没有就生成一份（0600）。
+// 存量文件权限过宽时顺手收紧到 0600。
+func loadOrCreateMasterKey(p string) ([]byte, error) {
+	panelMasterKeyMu.Lock()
+	defer panelMasterKeyMu.Unlock()
 	b, err := os.ReadFile(p)
 	switch {
 	case err == nil:
 		if len(b) != 32 {
-			return nil, errors.New("SSH 主密钥文件损坏（长度不对）")
+			return nil, errors.New("主密钥文件损坏（长度不对）")
 		}
-		s.key = append([]byte(nil), b...)
-		return s.key, nil
+		if st, serr := os.Stat(p); serr == nil && st.Mode().Perm() != 0600 {
+			_ = os.Chmod(p, 0600)
+		}
+		return append([]byte(nil), b...), nil
 	case !os.IsNotExist(err):
 		return nil, err
 	}
@@ -240,6 +245,20 @@ func (s *sshStore) masterKey() ([]byte, error) {
 		return nil, err
 	}
 	if err := writeFileAtomic(p, k, 0600); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// masterKey 取 32 字节主密钥；没有就生成一份（0600）。
+func (s *sshStore) masterKey() ([]byte, error) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if len(s.key) == 32 {
+		return s.key, nil
+	}
+	k, err := loadOrCreateMasterKey(filepath.Join(s.dir, sshMasterKeyFile))
+	if err != nil {
 		return nil, err
 	}
 	s.key = k

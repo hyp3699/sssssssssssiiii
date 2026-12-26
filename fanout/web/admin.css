@@ -458,7 +458,9 @@ button.wide{width:100%;justify-content:center;padding:9px}
 .card.warpcard{padding:10px 12px}
 .card.warpcard .top{gap:6px;flex-wrap:nowrap;align-items:center;min-width:0}
 .card.warpcard .name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.card.warpcard .top>.badge{flex:none}
+.card.warpcard .top>.badge{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.badge.ztbadge{max-width:min(230px,58vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#warpmanage .wmtags .badge{max-width:min(260px,72vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card.warpcard .warpacts{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none}
 .card.warpcard .warpacts button.icon{width:30px;height:30px;min-height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   border-radius:7px;background:#222833;border-color:var(--line);color:var(--dim);-webkit-tap-highlight-color:transparent}
@@ -492,6 +494,7 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #warpmanage .wmep{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center}
 #warpmanage .wmep input{width:100%;min-width:0;margin:0}
 #warpmanage .wmep button{min-height:34px;justify-content:center;padding:5px 10px;font-size:12px;white-space:nowrap}
+#warpmanage .wmlicense{grid-template-columns:minmax(0,1fr) auto}
 #warpmanage .wmtrans{display:flex;align-items:center;gap:8px;margin-top:9px;min-width:0}
 #warpmanage .wmtrans>.dim{font-size:11px;flex:none}
 #warpmanage .wseg,#warpztbox .wseg{display:flex;gap:0;flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;overflow:hidden;background:#0e1116}

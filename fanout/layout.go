@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -325,6 +327,20 @@ func validPort(p int) bool { return p >= 1 && p <= 65535 }
 // 两个并发写同一文件会撞同一个临时文件，一方 rename 走后另一方报
 // "no such file or directory"，还可能互相截断内容。
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicTmpPrefix(path, data, mode, ".fanout-tmp-*")
+}
+
+// syncUnsupported 判断 fsync 错误是不是文件系统不支持 sync
+// （ENOSYS/EINVAL/EOPNOTSUPP）：只有这类可以降级放行，其他
+// fsync 错误（IO 错误等）必须报错，不能假装落盘成功。
+func syncUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.EOPNOTSUPP)
+}
+
+// writeFileAtomicTmpPrefix 同 writeFileAtomic，临时文件名前缀可指定
+// （warp 自有文件用 .warp-tmp-*，清理时只扫自己的前缀）。
+func writeFileAtomicTmpPrefix(path string, data []byte, mode os.FileMode, tmpPattern string) error {
 	// v1.7.2：内容和权限都没变就不写（后台每分钟刷订阅文件、状态文件，省掉无谓落盘）
 	if sameFileContent(path, data, mode) {
 		return nil
@@ -332,7 +348,7 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".fanout-tmp-*")
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), tmpPattern)
 	if err != nil {
 		return err
 	}
@@ -347,6 +363,13 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	// 落盘刷盘：先 Sync 临时文件再改名，改名后 Sync 目录项，崩溃/断电
+	// 时不至于改名成功但内容是空的（warp-nodes.json 这类含私钥文件尤其）。
+	if err := tmpFile.Sync(); err != nil && !syncUnsupported(err) {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -354,6 +377,12 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	// 目录 Sync 尽力而为：个别文件系统不支持时改名已生效，
+	// 不能因为它报错让调用方以为没写成、重复执行。
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }

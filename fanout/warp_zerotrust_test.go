@@ -19,7 +19,7 @@ import (
 	"testing"
 )
 
-const testZTJWT = "eyJhbGciOiJSUzI1NiJ9.eyJ0ZWFtIjoibXktdGVhbSJ9.c2lnbmF0dXJl"
+const testZTJWT = "eyJhbGciOiJSUzI1NiJ9.eyJ0ZWFtIjoibXktdGVhbSIsImV4cCI6NDEwMjQ0NDgwMH0.c2lnbmF0dXJl"
 
 func TestExtractWarpZTToken(t *testing.T) {
 	cases := map[string]string{
@@ -477,7 +477,7 @@ func TestWarpZTSavedEncryptedAtRest(t *testing.T) {
 	}
 	if view["saved"] != true || view["team"] != "my-team" || view["mode"] != "service" ||
 		view["client_id"] != "abc123.access" || view["has_secret"] != true ||
-		view["secret_hint"] != "****abcd" {
+		view["secret_hint"] != "" {
 		t.Fatalf("GET saved 返回不对: %v", view)
 	}
 }
@@ -563,8 +563,8 @@ func TestWarpZeroTrustReuseSavedAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	if sv3.Team != "paste-team" || sv3.Mode != "paste" ||
-		sv3.ClientID != "abc123.access" || sv3.SecretEnc != sv1.SecretEnc {
-		t.Fatalf("粘贴模式保存不对（应保留 client_id/secret_enc）: %+v", sv3)
+		sv3.ClientID != "" || sv3.SecretEnc != "" {
+		t.Fatalf("粘贴模式换团队保存不对（应清掉旧团队 client_id/secret_enc）: %+v", sv3)
 	}
 
 	// DELETE 彻底删除

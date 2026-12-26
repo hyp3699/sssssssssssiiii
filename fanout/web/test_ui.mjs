@@ -48,7 +48,7 @@ const document = {
   querySelector: (sel) => el(sel),
   querySelectorAll: () => [],
   getElementById: (id) => el(id),
-  addEventListener: (t, fn) => { docListeners.push([t, fn]); },
+  addEventListener: (t, fn, cap) => { docListeners.push([t, fn, cap === true || !!(cap && cap.capture)]); },
   createElement: () => new El(),
   activeElement: null,
   body: new El('body'),
@@ -5221,10 +5221,19 @@ async function run(name, want, fn){
   assert(wmBlock.length > 500 && wmBlock.includes('id="wmTitle"') && wmBlock.includes('id="wmEndpoint"') &&
     wmBlock.includes('id="wmProbe"') && wmBlock.includes('id="wmProbeHint"') && wmBlock.includes('id="wmProbeList"'),
     '有 WARP 管理弹窗 #warpmanage（输入框/测速区/结果区）');
-  for(const t of ['节点信息与导出', 'Endpoint（手改 + 优选）', '维护操作'])
+  for(const t of ['节点信息与导出', 'Endpoint（手改 + 优选）', '绑定 WARP+ license', '维护操作'])
     assert(wmBlock.includes(t), 'WARP 管理弹窗有分组：' + t);
-  for(const a of ['link', 'qr', 'throne', 'json', 'epsave', 'probe', 'probeclose', 'regen', 'delete'])
+  for(const a of ['link', 'qr', 'throne', 'json', 'epsave', 'probe', 'probeclose', 'license', 'regen', 'delete'])
     assert(wmBlock.includes('data-wmact="' + a + '"'), 'WARP 管理弹窗含按钮：' + a);
+  assert(wmBlock.includes('id="wmLicenseWrap"') && wmBlock.includes('<input type="password" id="wmLicense"'),
+    '管理弹窗补绑 license 输入框为 password 型');
+  const warpBoxBlock = webGoWarp.slice(webGoWarp.indexOf('id="warpbox"'), webGoWarp.indexOf('id="warpsubbox"'));
+  assert(warpBoxBlock.includes('id="warpLicense" type="password"') &&
+    warpBoxBlock.includes('id="warpGo"') && warpBoxBlock.includes('id="warpType"') &&
+    warpBoxBlock.includes('id="warpName"'), '生成弹窗 license 输入框为 password 型，类型/名称/生成按钮齐全');
+  assert(warpCss.includes('.badge.ztbadge{max-width:min(230px,58vw);overflow:hidden;text-overflow:ellipsis') &&
+    warpCss.includes('.card.warpcard .top>.badge{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}'),
+    '长团队名徽标截断不撑爆手机卡片');
   assert(wmBlock.includes('>收起<') && wmBlock.includes('data-wmact="probeclose"'), '管理弹窗测速区右上角有「收起」按钮');
   assert(wmBlock.includes('data-close="warpmanage"') && wmBlock.includes('>关闭<'), '管理弹窗底部关闭按钮');
   // 出口订阅：维护行最左 [订阅链接] [重新生成] [删除]，分步小窗默认全选、默认关闭
@@ -5982,13 +5991,35 @@ async function run(name, want, fn){
     el('#warpZTDeleteSaved').hidden === false &&
     el('#warpZTSvcWrap').hidden === false,
     '打开 ZT 弹窗回填已保存团队名/客户端 ID 与密钥掩码，显示删除按钮');
-  // 重新生成节点时 replaceNode.team 优先于已保存团队名
+  // 重新生成节点且团队与已保存记录对不上：不回填客户端 ID、不宣称留空沿用
   await ctx.openWarpZT({id: 'w3', team: 'node-team', zt_auth: 'service-token'});
   assert(el('#warpZTTeam').value === 'node-team' &&
+    el('#warpZTClientID').value === '' &&
+    el('#warpZTClientSecret').placeholder === '已保存密钥不适用，填客户端密钥' &&
+    el('#warpZTSavedInfo').textContent.includes('saved-team'),
+    'saved 团队不匹配时不回填客户端 ID、占位符不宣称留空沿用（保存信息仍标明所属团队）');
+  // 不匹配时自己填了客户端 ID、密钥留空：不许沿用旧团队密钥，拦下不发请求
+  const ztSentMismatch = {};
+  const fetchBeforeMismatch = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ ztSentMismatch[url] = JSON.parse(opts.body); }catch(e){} }
+    return fetchBeforeMismatch(url, opts);
+  };
+  el('#warpZTClientID').value = 'other.access';
+  el('#warpZTClientSecret').value = '';
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册'}});
+  ctx.fetch = fetchBeforeMismatch;
+  assert(!ztSentMismatch['api/warp/zerotrust'] &&
+    el('#toast').textContent === '先填客户端密钥' &&
+    el('#warpztbox').classList.contains('open'),
+    'saved 不匹配且密钥留空时拦下提交，不把旧团队密钥发到新团队');
+  // 团队对上时才回填客户端 ID 并宣称留空沿用
+  await ctx.openWarpZT({id: 'w3', team: 'saved-team', zt_auth: 'service-token'});
+  assert(el('#warpZTTeam').value === 'saved-team' &&
     el('#warpZTClientID').value === 'saved.access' &&
     el('#warpZTClientSecret').placeholder === '已保存（****9xyz），留空沿用',
-    '重新生成时 replaceNode 团队名优先，客户端 ID/密钥掩码仍回填');
-  // 服务令牌模式且服务端有已存密钥：密钥留空允许提交并带 use_saved_secret
+    'saved 团队对上时回填客户端 ID 并显示留空沿用');
+  // 服务令牌模式且已存密钥对得上：密钥留空允许提交并带 use_saved_secret
   const ztSent = {};
   const realFetchZT = ctx.fetch;
   ctx.fetch = async (url, opts) => {
@@ -5999,12 +6030,12 @@ async function run(name, want, fn){
   el('#warpZTClientSecret').value = '';
   await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册'}});
   assert(ztSent['api/warp/zerotrust'] &&
-    ztSent['api/warp/zerotrust'].team === 'node-team' &&
+    ztSent['api/warp/zerotrust'].team === 'saved-team' &&
     ztSent['api/warp/zerotrust'].client_id === 'saved.access' &&
     ztSent['api/warp/zerotrust'].client_secret === '' &&
     ztSent['api/warp/zerotrust'].use_saved_secret === true,
     'ZT 服务令牌密钥留空时允许提交并带 use_saved_secret');
-  assert(el('#toast').textContent === 'ZeroTrust 身份已重新生成',
+  assert(el('#toast').textContent === 'ZeroTrust 身份已重新生成（旧身份链接仍可用）',
     'ZT 留空沿存密钥注册成功提示，实际「' + el('#toast').textContent + '」');
   // 重新打开（非替换模式）后点「删除已保存信息」：DELETE 接口、清空表单、恢复占位符、隐藏状态
   await ctx.openWarpZT(null);
@@ -6016,11 +6047,21 @@ async function run(name, want, fn){
     return realFetchZT(url, opts);
   };
   responses['api/warp/zerotrust/saved'] = {ok: true};
+  const realConfirmSaved = ctx.confirmBox;
+  const savedAsks = [];
+  let savedAnswer = false;
+  ctx.confirmBox = async (text) => { savedAsks.push(text); return savedAnswer; };
   await el('#warpZTDeleteSaved').onclick({currentTarget: el('#warpZTDeleteSaved')});
-  assert(ztDelMethod === 'DELETE', '点删除已保存信息调用 DELETE /api/warp/zerotrust/saved');
+  assert(savedAsks.length === 1 && savedAsks[0].includes('删除已保存的 Zero Trust 信息') &&
+    ztDelMethod === '' && el('#warpZTSavedBox').hidden === false,
+    '删已保存信息先弹确认，点取消不调接口');
+  savedAnswer = true;
+  await el('#warpZTDeleteSaved').onclick({currentTarget: el('#warpZTDeleteSaved')});
+  ctx.confirmBox = realConfirmSaved;
+  assert(ztDelMethod === 'DELETE', '确认后调用 DELETE /api/warp/zerotrust/saved');
   assert(el('#warpZTTeam').value === '' && el('#warpZTClientID').value === '' &&
     el('#warpZTClientSecret').value === '' &&
-    el('#warpZTClientSecret').placeholder === '加密保存在面板，留空沿用' &&
+    el('#warpZTClientSecret').placeholder === '加密保存在面板' &&
     el('#warpZTSavedBox').hidden === true && el('#warpZTDeleteSaved').hidden === true &&
     el('#toast').textContent === '已删除保存的 Zero Trust 信息',
     '删除已保存信息后清空团队名/客户端 ID/密钥、恢复占位符并隐藏在保存状态');
@@ -6030,7 +6071,7 @@ async function run(name, want, fn){
     has_secret: false, secret_hint: ''};
   await ctx.openWarpZT(null);
   assert(el('#warpZTTeam').value === '' && el('#warpZTClientID').value === '' &&
-    el('#warpZTClientSecret').placeholder === '加密保存在面板，留空沿用' &&
+    el('#warpZTClientSecret').placeholder === '加密保存在面板' &&
     el('#warpZTSavedBox').hidden === true && el('#warpZTDeleteSaved').hidden === true,
     '没有已保存记录时 ZT 弹窗保持空白且不显示删除按钮');
   delete responses['api/warp/zerotrust/saved'];
@@ -6067,7 +6108,8 @@ async function run(name, want, fn){
   await clickWact('w1', 'manage');
   responses['api/warp/regen'] = {ok: true, revoked: true, nodes: [], license_error: 'license 绑定失败'};
   await clickWm('regen');
-  assert(el('#toast').textContent === 'license 绑定失败', 'WARP 重新生成保留 license_error 提示');
+  assert(el('#toast').textContent === '已重新生成，旧链接已作废；license 绑定失败',
+    'WARP 重新生成成功与 license_error 合并一条 toast 不互相覆盖');
   ctx.confirmBox = realConfirm;
   assert(confirmCalls === 0, 'WARP 删除/重新生成不弹确认窗');
 
@@ -6104,6 +6146,574 @@ async function run(name, want, fn){
   assert(el('#wmTags').innerHTML.includes('免费版') && el('#wmThroneBtn').hidden === true && el('#wmJSONBtn').hidden === true,
     '没有 throne/json 的节点不显示对应导出按钮');
   ctx.closeModal('warpmanage');
+
+  // ---- 审计修复覆盖：生成整条 / busy 并发 / 异步覆盖 / 失败路径 / ZT 各分支 ----
+  const fetchBeforeNew = ctx.fetch;
+  const deferred = () => { let res; const p = new Promise(r => { res = r; }); return {p, res}; };
+  const jsonResp = (obj) => ({ok: true, status: 200, json: async () => obj});
+  const flushMicro = async () => { await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+  const clickDataClose = async (id) => {
+    const fakeBtn = {dataset: {close: id}};
+    for(const [t, fn] of docListeners) if(t === 'click')
+      await fn({target: {closest: sel => sel === '[data-close]' ? fakeBtn : null}});
+  };
+
+  // 生成弹窗整条：打开清残留 → 提交带 name/type/license → 成功合并 license_error
+  el('#warpName').value = '旧名字';
+  el('#warpLicense').value = 'old-license';
+  el('#warpNew').onclick();
+  assert(el('#warpbox').classList.contains('open') && el('#warpName').value === '' &&
+    el('#warpLicense').value === '', '打开生成弹窗清空名称与 license 残留');
+  const genSent = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ genSent[url] = JSON.parse(opts.body); }catch(e){} }
+    return fetchBeforeNew(url, opts);
+  };
+  responses['api/warp/generate'] = {ok: true, nodes: mkNodes(), license_error: 'license 绑定失败：bad key'};
+  el('#warpName').value = '新节点';
+  el('#warpType').value = 'masque';
+  el('#warpLicense').value = 'lic-123';
+  await el('#warpGo').onclick({currentTarget: {disabled: false, textContent: '生成', dataset: {}}});
+  assert(genSent['api/warp/generate'] && genSent['api/warp/generate'].name === '新节点' &&
+    genSent['api/warp/generate'].type === 'masque' &&
+    genSent['api/warp/generate'].license === 'lic-123', '生成提交带 name/type/license');
+  assert(el('#toast').textContent === 'WARP 节点已生成；license 绑定失败：bad key' &&
+    !el('#warpbox').classList.contains('open') && el('#warpLicense').value === '' &&
+    el('#warpnodes').innerHTML.includes('WARP-MASQUE'),
+    '生成成功与 license_error 合并 toast、关弹窗清 license、刷新列表');
+  // 生成失败：弹窗不关、busy 解除、可重试成功
+  el('#warpNew').onclick();
+  responses['api/warp/generate'] = {error: '注册失败：429'};
+  el('#warpLicense').value = 'lic-456';
+  await el('#warpGo').onclick({currentTarget: {disabled: false, textContent: '生成', dataset: {}}});
+  assert(el('#toast').textContent === '注册失败：429' && el('#warpbox').classList.contains('open') &&
+    !ctx.warpBusyModals.warpbox, '生成失败提示错误、弹窗保持打开、busy 解除');
+  responses['api/warp/generate'] = {ok: true, nodes: mkNodes()};
+  await el('#warpGo').onclick({currentTarget: {disabled: false, textContent: '生成', dataset: {}}});
+  assert(el('#toast').textContent === 'WARP 节点已生成' && !el('#warpbox').classList.contains('open'),
+    '生成失败后可重试成功');
+  // 生成 busy：进行中全部动作按钮禁用（关闭除外）、重复点击不重复提交、完成后恢复
+  el('#warpNew').onclick();
+  const genDef = deferred();
+  let genCalls = 0;
+  ctx.fetch = async (url, opts) => {
+    if(url === 'api/warp/generate'){ genCalls++; return genDef.p.then(() => jsonResp({ok: true, nodes: mkNodes()})); }
+    return fetchBeforeNew(url, opts);
+  };
+  const genBtnFake = {disabled: false, textContent: '生成', dataset: {}, isConnected: true};
+  const genCancelFake = {disabled: false, textContent: '取消', dataset: {}};
+  const genCloseFake = {disabled: false, textContent: '', dataset: {close: 'warpbox'}};
+  el('#warpbox').querySelectorAll = () => [genBtnFake, genCancelFake, genCloseFake];
+  const genPromise = el('#warpGo').onclick({currentTarget: genBtnFake});
+  await flushMicro();
+  assert(ctx.warpBusyModals.warpbox === true && genCancelFake.disabled === true &&
+    genCloseFake.disabled === false, '生成进行中弹窗动作按钮全禁用（关闭按钮除外）');
+  await el('#warpGo').onclick({currentTarget: {disabled: false, textContent: '生成', dataset: {}}});
+  assert(genCalls === 1, '生成进行中重复点击不重复提交');
+  genDef.res();
+  await genPromise;
+  assert(!ctx.warpBusyModals.warpbox && genCancelFake.disabled === false &&
+    genBtnFake.disabled === false && genBtnFake.textContent === '生成',
+    '生成完成后 busy 解除、按钮恢复不永久禁用');
+  el('#warpbox').querySelectorAll = () => [];
+  ctx.fetch = fetchBeforeNew;
+  // 关生成弹窗清 license 残留
+  el('#warpNew').onclick();
+  el('#warpLicense').value = 'lic-secret';
+  await clickDataClose('warpbox');
+  assert(el('#warpLicense').value === '' && !el('#warpbox').classList.contains('open'),
+    '关生成弹窗清空 license 输入残留');
+
+  // 管理弹窗补绑 license：普通身份显示、提交、成功清输入刷新；ZT 身份不显示
+  ctx.renderWarp(mkNodes().concat([baseW3]));
+  await clickWact('w1', 'manage');
+  assert(el('#wmLicenseWrap').hidden === false, '普通 WARP 身份管理弹窗显示补绑 license 入口');
+  const licSent = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ licSent[url] = JSON.parse(opts.body); }catch(e){} }
+    return fetchBeforeNew(url, opts);
+  };
+  responses['api/warp/license'] = {ok: true, nodes: mkNodes({has_license: true, account_type: 'unlimited'})};
+  el('#wmLicense').value = 'lic-bind-1';
+  await clickWm('license');
+  assert(licSent['api/warp/license'] && licSent['api/warp/license'].id === 'w1' &&
+    licSent['api/warp/license'].license === 'lic-bind-1', '补绑提交 POST /api/warp/license 带 id+license');
+  assert(el('#toast').textContent === 'WARP+ license 已绑定' && el('#wmLicense').value === '' &&
+    el('#wmTags').innerHTML.includes('WARP+'), '补绑成功提示、清输入、列表/标签刷新');
+  responses['api/warp/license'] = {ok: true, nodes: mkNodes(), license_error: 'license 绑定失败：bad'};
+  el('#wmLicense').value = 'lic-bind-2';
+  await clickWm('license');
+  assert(el('#toast').textContent === 'license 绑定失败：bad' &&
+    el('#wmLicense').value === 'lic-bind-2' && el('#warpmanage').classList.contains('open'),
+    '补绑 license_error 明示失败、保留输入可重试');
+  responses['api/warp/license'] = {error: '绑定接口失败'};
+  await clickWm('license');
+  assert(el('#toast').textContent === '绑定接口失败' && !ctx.warpBusyModals.warpmanage &&
+    el('#warpmanage').classList.contains('open'), '补绑接口错误提示、busy 解除、弹窗不关');
+  el('#wmLicense').value = '   ';
+  delete licSent['api/warp/license'];
+  await clickWm('license');
+  assert(!licSent['api/warp/license'] && el('#toast').textContent === '先填 WARP+ license',
+    '补绑 license 为空时拦下不发请求');
+  ctx.renderWarp(mkNodes().concat([baseW3]));
+  await clickWact('w3', 'manage');
+  await flushMicro();
+  assert(el('#wmLicenseWrap').hidden === true, 'ZeroTrust 身份管理弹窗不显示补绑 license 入口');
+  el('#wmLicense').value = 'lic-zt';
+  await clickWm('license');
+  assert(!licSent['api/warp/license'], 'ZeroTrust 身份点补绑不发请求');
+  ctx.fetch = fetchBeforeNew;
+  // 关管理弹窗清补绑 license 残留
+  await clickDataClose('warpmanage');
+  assert(el('#wmLicense').value === '', '关管理弹窗清空补绑 license 输入残留');
+
+  // 管理操作失败路径：epsave/transport/delete/probe 失败都提示、弹窗不关、busy 解除
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  responses['api/warp/endpoint'] = {error: 'endpoint 不合法'};
+  el('#wmEndpoint').value = 'bad-endpoint';
+  await clickWm('epsave');
+  assert(el('#toast').textContent === 'endpoint 不合法' && el('#wmEndpoint').value === 'bad-endpoint' &&
+    el('#warpmanage').classList.contains('open') && !ctx.warpBusyModals.warpmanage,
+    '保存 endpoint 失败提示、保留输入、弹窗不关、busy 解除');
+  await clickWact('w2', 'manage');
+  await flushMicro();
+  responses['api/warp/transport'] = {error: '传输切换失败'};
+  await clickWm('transport', {wtransport: 'h2'});
+  assert(el('#toast').textContent === '传输切换失败' && el('#warpmanage').classList.contains('open'),
+    '切换传输失败提示且弹窗不关');
+  responses['api/warp/delete'] = {error: '删除失败'};
+  await clickWm('delete');
+  assert(el('#toast').textContent === '删除失败' && el('#warpmanage').classList.contains('open') &&
+    !ctx.warpBusyModals.warpmanage, '删除失败提示、弹窗不关、busy 解除（可重试）');
+  responses['api/warp/probe'] = {error: '测速失败：无回包'};
+  await clickWm('probe');
+  assert(el('#toast').textContent === '测速失败：无回包' && el('#wmProbe').hidden === false &&
+    el('#wmProbeHint').textContent === '测速失败：无回包' && el('#wmProbeList').innerHTML === '',
+    '测速失败在结果区显示失败文案并提示');
+
+  // 管理 busy 并发 + 测速串节点：测速进行中删/点候选都被拦，换节点后旧结果丢弃
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  const probeDef = deferred();
+  const busyCalls = [];
+  ctx.fetch = async (url, opts) => {
+    busyCalls.push(url);
+    if(url === 'api/warp/probe')
+      return probeDef.p.then(() => jsonResp({ok: true,
+        results: [{endpoint: '162.159.192.99:2408', ms: 9}], stats: {tried: 1, answered: 1}}));
+    return fetchBeforeNew(url, opts);
+  };
+  const wmDelFake = {disabled: false, textContent: '删除', dataset: {wmact: 'delete'}};
+  const wmCloseFake = {disabled: false, textContent: '关闭', dataset: {close: 'warpmanage'}};
+  el('#warpmanage').querySelectorAll = () => [wmDelFake, wmCloseFake];
+  const probePromise = clickWm('probe');
+  await flushMicro();
+  assert(ctx.warpBusyModals.warpmanage === true && wmDelFake.disabled === true &&
+    wmCloseFake.disabled === false, '测速进行中管理弹窗动作按钮全禁用（关闭除外）');
+  await clickWm('delete');
+  await clickWendpoint('162.159.192.99:2408');
+  assert(!busyCalls.includes('api/warp/delete') && !busyCalls.includes('api/warp/endpoint'),
+    '测速进行中点删除/点候选都被 busy 锁拦下');
+  await clickWact('w2', 'manage'); // 关掉换另一个节点
+  await flushMicro();
+  probeDef.res();
+  await probePromise;
+  await flushMicro();
+  assert(el('#wmName').textContent === 'WARP-MASQUE' && el('#wmProbe').hidden === true &&
+    !el('#wmProbeList').innerHTML.includes('162.159.192.99') &&
+    !ctx.warpBusyModals.warpmanage && wmDelFake.disabled === false,
+    '换节点后旧测速结果丢弃不串节点，busy 解除按钮恢复');
+  el('#warpmanage').querySelectorAll = () => [];
+  ctx.fetch = fetchBeforeNew;
+  // busy 解除后正常测速仍可用（回归）
+  await clickWact('w1', 'manage');
+  responses['api/warp/probe'] = {ok: true,
+    results: [{endpoint: '162.159.192.1:2408', ms: 12}], stats: {tried: 1, answered: 1}};
+  await clickWm('probe');
+  assert(el('#wmProbeList').innerHTML.includes('162.159.192.1:2408'),
+    'busy 解除后测速结果正常渲染到发起节点');
+
+  // endpoint 输入 dirty：异步刷新/端点加载回来不覆盖用户已改输入；换节点才重置
+  await clickWact('w2', 'manage');
+  await flushMicro();
+  el('#wmEndpoint').value = '9.9.9.9:443';
+  ctx.renderWarpManage();
+  assert(el('#wmEndpoint').value === '9.9.9.9:443', '管理弹窗重渲染不覆盖用户已改的 endpoint');
+  await ctx.loadWarpEndpoints(false);
+  assert(el('#wmEndpoint').value === '9.9.9.9:443', '端点池异步加载回来不覆盖用户已改的 endpoint');
+  await clickWact('w1', 'manage');
+  assert(el('#wmEndpoint').value === '162.159.192.6:2408', '换节点打开管理弹窗 endpoint 重置为该节点值');
+  // 端点加载失败显示失败文案，不一直加载中；恢复后正常显示
+  ctx.warpEpData = null;
+  ctx.warpEpLoadError = '';
+  responses['api/warp/endpoints'] = {error: '端点接口挂了'};
+  await clickWact('w2', 'manage');
+  await flushMicro();
+  assert(el('#wmPresets').innerHTML.includes('加载失败：端点接口挂了') &&
+    !el('#wmPresets').innerHTML.includes('加载中…'), '端点加载失败显示失败文案');
+  responses['api/warp/endpoints'] = {groups: warpEpGroups, updated_at: 0, total: 41,
+    builtin: true, stale: false, masque_total: 41, nat64_total: 33};
+  await ctx.loadWarpEndpoints(false);
+  assert(el('#wmPresets').innerHTML.includes('共 41 条'), '端点恢复加载后正常显示条数');
+
+  // ZT 粘贴模式提交 + 注册失败恢复 + revoke_error/saved_error 明示
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'saved-team', mode: 'service',
+    client_id: 'saved.access', has_secret: true, secret_hint: '****9xyz'};
+  const ztSent2 = {};
+  ctx.fetch = async (url, opts) => {
+    if(opts && opts.body){ try{ ztSent2[url] = JSON.parse(opts.body); }catch(e){} }
+    return fetchBeforeNew(url, opts);
+  };
+  await ctx.openWarpZT(null);
+  el('#warpZTModePaste').onclick();
+  el('#warpZTTeam').value = 'paste-team';
+  el('#warpZTToken').value = 'tok-abc';
+  responses['api/warp/zerotrust'] = {ok: true, nodes: mkNodes()};
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(ztSent2['api/warp/zerotrust'] && ztSent2['api/warp/zerotrust'].team === 'paste-team' &&
+    ztSent2['api/warp/zerotrust'].token === 'tok-abc' &&
+    !('client_id' in ztSent2['api/warp/zerotrust']),
+    'ZT 粘贴模式提交带 team+token、不带客户端 ID');
+  assert(el('#toast').textContent === 'ZeroTrust 节点已注册' &&
+    !el('#warpztbox').classList.contains('open') && el('#warpZTToken').value === '',
+    'ZT 粘贴注册成功关弹窗清 token');
+  await ctx.openWarpZT(null);
+  el('#warpZTModePaste').onclick();
+  el('#warpZTTeam').value = 'paste-team';
+  el('#warpZTToken').value = 'tok-expired';
+  responses['api/warp/zerotrust'] = {error: '令牌已过期'};
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(el('#toast').textContent === '令牌已过期' && el('#warpztbox').classList.contains('open') &&
+    !ctx.warpBusyModals.warpztbox && el('#warpZTToken').value === 'tok-expired',
+    'ZT 注册失败提示、弹窗不关、busy 解除、token 保留可重试');
+  el('#warpZTToken').value = 'tok-fresh';
+  responses['api/warp/zerotrust'] = {ok: true, nodes: mkNodes(), saved_error: '磁盘满'};
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(el('#toast').textContent === 'ZeroTrust 节点已注册；注册信息保存失败：磁盘满',
+    'ZT 注册成功但保存失败明示，不一律报成功');
+  await ctx.openWarpZT({id: 'w3', team: 'saved-team', zt_auth: 'service-token'});
+  responses['api/warp/zerotrust'] = {ok: true, nodes: mkNodes(), revoked: false,
+    revoke_error: 'HTTP 500', saved_error: '磁盘满'};
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(el('#toast').textContent.includes('旧身份作废失败，旧链接仍可用') &&
+    el('#toast').textContent.includes('注册信息保存失败：磁盘满') &&
+    !el('#warpztbox').classList.contains('open'),
+    'ZT 重新生成 revoke_error+saved_error 都明示');
+  ctx.fetch = fetchBeforeNew;
+
+  // ZT 注册 busy：进行中删 saved/切模式被拦，完成后恢复
+  await ctx.openWarpZT(null);
+  const ztDef = deferred();
+  const ztBusyCalls = [];
+  ctx.fetch = async (url, opts) => {
+    ztBusyCalls.push(url + (opts && opts.method ? ' ' + opts.method : ''));
+    if(url === 'api/warp/zerotrust')
+      return ztDef.p.then(() => jsonResp({ok: true, nodes: mkNodes()}));
+    return fetchBeforeNew(url, opts);
+  };
+  const ztDelFake = {disabled: false, textContent: '删除已保存信息', dataset: {}};
+  const ztCloseFake = {disabled: false, textContent: '取消', dataset: {close: 'warpztbox'}};
+  el('#warpztbox').querySelectorAll = () => [ztDelFake, ztCloseFake];
+  const ztPromise = el('#warpZTGo').onclick(
+    {currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  await flushMicro();
+  assert(ctx.warpBusyModals.warpztbox === true && ztDelFake.disabled === true &&
+    ztCloseFake.disabled === false, 'ZT 注册进行中弹窗动作按钮全禁用（关闭除外）');
+  const realConfirmBusy = ctx.confirmBox;
+  ctx.confirmBox = async () => true;
+  await el('#warpZTDeleteSaved').onclick({currentTarget: ztDelFake});
+  ctx.confirmBox = realConfirmBusy;
+  el('#warpZTModePaste').onclick();
+  assert(!ztBusyCalls.some(u => u.includes('DELETE')) &&
+    el('#warpZTSvcWrap').hidden === false,
+    'ZT 注册进行中删 saved 与切模式都被拦下');
+  ztDef.res();
+  await ztPromise;
+  assert(!ctx.warpBusyModals.warpztbox && ztDelFake.disabled === false,
+    'ZT 注册完成后 busy 解除、删除按钮恢复');
+  el('#warpztbox').querySelectorAll = () => [];
+  ctx.fetch = fetchBeforeNew;
+
+  // ZT saved 后到不覆盖用户已改的 team/client_id/模式；saved 拉取失败给提示
+  const savedDef = deferred();
+  ctx.fetch = async (url, opts) => {
+    if(url === 'api/warp/zerotrust/saved')
+      return savedDef.p.then(() => jsonResp({saved: true, team: 'saved-team', mode: 'paste',
+        client_id: 'saved.access', has_secret: true, secret_hint: '****9xyz'}));
+    return fetchBeforeNew(url, opts);
+  };
+  const ztOpenPromise = ctx.openWarpZT(null);
+  el('#warpZTTeam').value = 'my-team';
+  el('#warpZTClientID').value = 'mine.access';
+  el('#warpZTModeSvc').onclick();
+  savedDef.res();
+  await ztOpenPromise;
+  assert(el('#warpZTTeam').value === 'my-team' && el('#warpZTClientID').value === 'mine.access' &&
+    el('#warpZTSvcWrap').hidden === false &&
+    el('#warpZTClientSecret').placeholder === '已保存密钥不适用，填客户端密钥',
+    'saved 后到不覆盖用户已改的团队/客户端 ID/模式，占位符按比对显示');
+  ctx.fetch = fetchBeforeNew;
+  responses['api/warp/zerotrust/saved'] = {error: 'saved 接口挂了'};
+  await ctx.openWarpZT(null);
+  assert(el('#toast').textContent === '读取已保存信息失败：saved 接口挂了',
+    'ZT saved 拉取失败给提示不静默吞');
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'saved-team', mode: 'service',
+    client_id: 'saved.access', has_secret: true, secret_hint: '****9xyz'};
+  // 关 ZT 弹窗清 token/secret 残留
+  el('#warpZTToken').value = 'tok-left';
+  el('#warpZTClientSecret').value = 'secret-left';
+  await clickDataClose('warpztbox');
+  assert(el('#warpZTToken').value === '' && el('#warpZTClientSecret').value === '' &&
+    !el('#warpztbox').classList.contains('open'), '关 ZT 弹窗清空 token/secret 输入残留');
+  // 长团队名徽标带截断类与 title
+  const longTeam = 'a'.repeat(80);
+  ctx.renderWarp([Object.assign({}, baseW3, {team: longTeam})]);
+  assert(el('#warpnodes').innerHTML.includes('badge acc ztbadge') &&
+    el('#warpnodes').innerHTML.includes('title="' + longTeam + '"'),
+    '长团队名徽标带 ztbadge 截断类与完整 title');
+
+  // ---- 修后复查回归 ----
+  // Esc 取消确认窗时不清 secret（ZT 弹窗还开着）；Esc 真关弹窗时才清
+  await ctx.openWarpZT(null);
+  el('#warpZTClientSecret').value = 'keep-me';
+  const pressEsc = () => {
+    // 捕获阶段监听先于冒泡阶段（与真实浏览器一致）
+    const ls = docListeners.filter(([t]) => t === 'keydown')
+      .sort((a, b) => (b[2] ? 1 : 0) - (a[2] ? 1 : 0));
+    for(const [, fn] of ls) fn({key: 'Escape'});
+  };
+  el('#confirmbox').classList.add('open');
+  pressEsc();
+  assert(el('#warpZTClientSecret').value === 'keep-me',
+    'Esc 取消确认窗不清 ZT secret 输入');
+  pressEsc();
+  assert(el('#warpZTClientSecret').value === '', 'Esc 关 ZT 弹窗清 secret 输入');
+  ctx.closeModal('warpztbox');
+  // 客户端 ID 清空后占位符不再宣称留空沿用，填回对上才恢复
+  await ctx.openWarpZT(null);
+  assert(el('#warpZTClientSecret').placeholder === '已保存（****9xyz），留空沿用',
+    '团队+客户端 ID 对上时占位符显示留空沿用');
+  el('#warpZTClientID').value = '';
+  ctx.applyWarpZTSaved();
+  assert(el('#warpZTClientSecret').placeholder === '已保存密钥不适用，填客户端密钥',
+    '客户端 ID 清空后占位符不宣称留空沿用');
+  el('#warpZTClientID').value = 'saved.access';
+  ctx.applyWarpZTSaved();
+  assert(el('#warpZTClientSecret').placeholder === '已保存（****9xyz），留空沿用',
+    '客户端 ID 填回对上后占位符恢复留空沿用');
+  ctx.closeModal('warpztbox');
+  // 管理弹窗节点被删自动关闭时清补绑 license
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  el('#wmLicense').value = 'lic-left';
+  ctx.renderWarp([]);
+  assert(!el('#warpmanage').classList.contains('open') && el('#wmLicense').value === '',
+    '节点消失自动关管理弹窗并清 license 残留');
+  // 注册进行中重开 ZT 弹窗：注册完成后 saved 状态刷新为新记录、不覆盖当前输入
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'old-team', mode: 'service',
+    client_id: 'old.access', has_secret: true, secret_hint: '****old1'};
+  await ctx.openWarpZT(null);
+  const ztReDef = deferred();
+  ctx.fetch = async (url, opts) => {
+    if(url === 'api/warp/zerotrust')
+      return ztReDef.p.then(() => jsonResp({ok: true, nodes: mkNodes()}));
+    return fetchBeforeNew(url, opts);
+  };
+  const ztRePromise = el('#warpZTGo').onclick(
+    {currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  await flushMicro();
+  ctx.closeModal('warpztbox');
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'old-team', mode: 'service',
+    client_id: 'old.access', has_secret: true, secret_hint: '****old1'};
+  await ctx.openWarpZT(null);
+  el('#warpZTTeam').value = 'typing-team';
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'new-team', mode: 'service',
+    client_id: 'new.access', has_secret: true, secret_hint: '****new2'};
+  ztReDef.res();
+  await ztRePromise;
+  await flushMicro();
+  assert(el('#warpztbox').classList.contains('open') &&
+    el('#warpZTTeam').value === 'typing-team' &&
+    el('#warpZTSavedInfo').textContent.includes('new-team') &&
+    el('#warpZTClientSecret').placeholder === '已保存密钥不适用，填客户端密钥',
+    '注册中重开弹窗：完成后 saved 状态刷新、不关新弹窗、不覆盖当前输入');
+  ctx.fetch = fetchBeforeNew;
+  ctx.closeModal('warpztbox');
+  // 保存 endpoint 进行中用户又改了输入：完成同步不覆盖新输入
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  const epDef = deferred();
+  ctx.fetch = async (url, opts) => {
+    if(url === 'api/warp/endpoint')
+      return epDef.p.then(() => jsonResp({ok: true, nodes: mkNodes({endpoint: '162.159.192.8:2408'})}));
+    return fetchBeforeNew(url, opts);
+  };
+  el('#wmEndpoint').value = '162.159.192.8:2408';
+  const epPromise = clickWm('epsave');
+  await flushMicro();
+  el('#wmEndpoint').value = '10.0.0.1:2408';
+  epDef.res();
+  await epPromise;
+  assert(el('#wmEndpoint').value === '10.0.0.1:2408' &&
+    el('#toast').textContent === 'endpoint 已改',
+    '保存进行中改过的 endpoint 输入不被完成同步覆盖');
+  ctx.fetch = fetchBeforeNew;
+
+  // ---- 独立回归复查（第二轮）----
+  // 落盘+注销都失败：生成/regen/ZT 三处 error 带 node 时弹窗给复制
+  const unsavedLink = 'masque://' + 'QUJD'.repeat(60) + '#WARP';
+  const unsavedResp = {error: '身份生成了但保存失败、注销也失败，链接已弹窗显示请点复制手动保存：disk full',
+    node: {name: 'WARP', type: 'masque', link: unsavedLink, throne: 'throne://add/' + 'QUJD'.repeat(40),
+      json: '{"type":"masque-client"}'}};
+  const copied2 = [];
+  const realCopy2 = ctx.copy;
+  ctx.copy = (t, l) => { copied2.push([t, l]); };
+  el('#warpNew').onclick();
+  responses['api/warp/generate'] = unsavedResp;
+  await el('#warpGo').onclick({currentTarget: {disabled: false, textContent: '生成', dataset: {}}});
+  assert(el('#logbox').classList.contains('open') &&
+    el('#logtext').value.includes('链接预览：') &&
+    !el('#logtext').value.includes(unsavedLink) &&
+    el('#toast').textContent.includes('保存失败'),
+    '生成未保存身份弹窗显示截断预览不全量渲染长链接');
+  el('#logcopy').onclick();
+  assert(copied2.length === 1 && copied2[0][0].includes(unsavedLink) &&
+    copied2[0][0].includes('throne://add/') && copied2[0][1] === '已复制未保存身份',
+    '未保存弹窗复制按钮复制完整链接/Throne/JSON');
+  ctx.closeModal('logbox');
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  responses['api/warp/regen'] = unsavedResp;
+  await clickWm('regen');
+  assert(el('#logbox').classList.contains('open') && !el('#logtext').value.includes(unsavedLink),
+    'regen 未保存身份同样弹窗给复制');
+  ctx.closeModal('logbox');
+  responses['api/warp/zerotrust/saved'] = {saved: false};
+  await ctx.openWarpZT(null);
+  el('#warpZTModePaste').onclick();
+  el('#warpZTTeam').value = 'my-team';
+  el('#warpZTToken').value = 'tok-abc';
+  responses['api/warp/zerotrust'] = unsavedResp;
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(el('#logbox').classList.contains('open') && !el('#logtext').value.includes(unsavedLink),
+    'ZT 未保存身份同样弹窗给复制');
+  ctx.closeModal('logbox');
+  ctx.copy = realCopy2;
+
+  // saved secret_error：损坏/解密失败显示警告，不当没保存过
+  responses['api/warp/zerotrust/saved'] = {saved: false, secret_error: '已保存的注册信息读不了：保存文件损坏'};
+  await ctx.openWarpZT(null);
+  assert(el('#warpZTSavedBox').hidden === false &&
+    el('#warpZTSavedInfo').textContent.includes('损坏') &&
+    el('#warpZTDeleteSaved').hidden === false &&
+    el('#warpZTClientSecret').placeholder === '已保存密钥不可用，重新填写',
+    'saved 文件损坏显示警告与删除按钮，不显示没保存过');
+  responses['api/warp/zerotrust/saved'] = {saved: true, team: 'saved-team', mode: 'service',
+    client_id: 'saved.access', has_secret: false,
+    secret_error: '已保存的客户端密钥解密失败（主密钥换了？），请重新填写'};
+  await ctx.openWarpZT(null);
+  assert(el('#warpZTSavedInfo').textContent.includes('解密失败') &&
+    el('#warpZTDeleteSaved').hidden === false,
+    'saved 解密失败显示警告');
+  ctx.closeModal('warpztbox');
+
+  // 订阅 warp_error：显示身份文件损坏而非还没有节点
+  ctx.renderWarpSub(subUrlPayload({has_warp: false, warp_name: '',
+    warp_error: 'WARP 身份文件解析失败（已拒绝继续）'}));
+  assert(el('#warpSubStatus').textContent.includes('身份文件损坏') &&
+    !el('#warpSubStatus').textContent.includes('还没有 WARP 节点') &&
+    el('#warpSubWarpName').textContent.includes('读不了'),
+    '订阅弹窗 warp_error 显示身份文件损坏');
+  ctx.closeModal('warpsubbox');
+
+  // 删除 message/zt_saved 提醒 + revocable=false 文案
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  responses['api/warp/delete'] = {ok: true, revoked: false, revocable: false,
+    revoke_error: '这条旧身份没存注销凭据，作废不了，旧链接仍可用',
+    message: '已保存的 ZeroTrust 服务令牌仍在面板里', zt_saved_secret_remains: true, nodes: []};
+  await clickWm('delete');
+  assert(el('#toast').textContent.includes('旧链接仍可用') &&
+    el('#toast').textContent.includes('不可注销') &&
+    el('#toast').textContent.includes('服务令牌仍在') &&
+    !el('#toast').textContent.includes('作废失败'),
+    '删除 toast 带 saved 密钥残留提醒且不可注销不用作废失败文案，实际「' + el('#toast').textContent + '」');
+  // regen revocable=false + endpoint_note
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  responses['api/warp/regen'] = {ok: true, revoked: false, revocable: false,
+    revoke_error: '作废不了', endpoint_note: '旧 endpoint 162.159.197.2:443 与新身份不匹配，已改用默认 endpoint 162.159.192.6:2408',
+    nodes: mkNodes()};
+  await clickWm('regen');
+  assert(el('#toast').textContent.includes('旧链接仍可用') &&
+    el('#toast').textContent.includes('不可注销') &&
+    el('#toast').textContent.includes('已改用默认 endpoint') &&
+    !el('#toast').textContent.includes('作废失败'),
+    'regen toast 带 endpoint_note 且不可注销文案正确，实际「' + el('#toast').textContent + '」');
+  // ZT revocable=false + endpoint_note + saved_error 单层前缀
+  responses['api/warp/zerotrust/saved'] = {saved: false};
+  await ctx.openWarpZT({id: 'w3', team: 'my-team'});
+  el('#warpZTToken').value = 'tok-abc';
+  responses['api/warp/zerotrust'] = {ok: true, nodes: mkNodes(), revoked: false, revocable: false,
+    revoke_error: '作废不了', endpoint_note: '旧 endpoint 162.159.198.2:443 与新身份不匹配，已改用默认 endpoint 162.159.197.2:443',
+    saved_error: '磁盘满'};
+  await el('#warpZTGo').onclick({currentTarget: {disabled: false, textContent: '注册', dataset: {}}});
+  assert(el('#toast').textContent.includes('不可注销') &&
+    el('#toast').textContent.includes('已改用默认 endpoint') &&
+    (el('#toast').textContent.match(/注册信息保存失败/g) || []).length === 1 &&
+    !el('#toast').textContent.includes('作废失败'),
+    'ZT toast 带 endpoint_note、saved_error 单层前缀，实际「' + el('#toast').textContent + '」');
+
+  // busy 只读放行 + 按节点锁：w1 测速中复制/JSON/二维码可用，换 w2 可操作
+  ctx.renderWarp(mkNodes());
+  await clickWact('w1', 'manage');
+  const probeDef2 = deferred();
+  const busyCalls2 = [];
+  ctx.fetch = async (url, opts) => {
+    busyCalls2.push(url);
+    if(url === 'api/warp/probe')
+      return probeDef2.p.then(() => jsonResp({ok: true, results: [], stats: {tried: 1, answered: 0}}));
+    return fetchBeforeNew(url, opts);
+  };
+  const wmDelFake2 = {disabled: false, textContent: '删除', dataset: {wmact: 'delete'}};
+  const wmLinkFake2 = {disabled: false, textContent: '复制链接', dataset: {wmact: 'link'}};
+  const wmJsonFake2 = {disabled: false, textContent: '复制 JSON', dataset: {wmact: 'json'}};
+  const wmQrFake2 = {disabled: false, textContent: '二维码', dataset: {wmact: 'qr'}};
+  el('#warpmanage').querySelectorAll = () => [wmDelFake2, wmLinkFake2, wmJsonFake2, wmQrFake2];
+  const copied3 = [];
+  ctx.copy = (t, l) => { copied3.push([t, l]); };
+  const probePromise2 = clickWm('probe');
+  await flushMicro();
+  assert(ctx.warpBusyModals.warpmanage === true && wmDelFake2.disabled === true &&
+    wmLinkFake2.disabled === false && wmJsonFake2.disabled === false && wmQrFake2.disabled === false,
+    'busy 时写按钮禁用、复制/JSON/二维码只读按钮不禁用');
+  await clickWm('link');
+  await clickWm('json');
+  await clickWm('qr');
+  await flush(30);
+  assert(copied3.length === 2 && el('#qrbox').classList.contains('open'),
+    'busy 时复制链接/JSON/二维码只读动作放行');
+  ctx.closeModal('qrbox');
+  ctx.copy = realCopy2;
+  await clickWm('delete');
+  assert(!busyCalls2.includes('api/warp/delete'), 'busy 节点写操作仍被拦');
+  await clickWact('w2', 'manage');
+  await flushMicro();
+  assert(wmDelFake2.disabled === false, '换新节点后按钮不被旧操作全锁');
+  responses['api/warp/endpoint'] = {ok: true, nodes: mkNodes({}, {endpoint: '162.159.198.10:443'})};
+  el('#wmEndpoint').value = '162.159.198.10:443';
+  await clickWm('epsave');
+  assert(busyCalls2.includes('api/warp/endpoint') &&
+    el('#toast').textContent === 'endpoint 已改',
+    '旧节点操作进行中新节点可正常保存 endpoint');
+  probeDef2.res();
+  await probePromise2;
+  await flushMicro();
+  assert(!ctx.warpBusyModals.warpmanage, '全部操作完成后 busy 解除');
+  el('#warpmanage').querySelectorAll = () => [];
+  ctx.fetch = fetchBeforeNew;
+
   ctx.fetch = realFetchW;
   ctx.renderWarp([]);
 }

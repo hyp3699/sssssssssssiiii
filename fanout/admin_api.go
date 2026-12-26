@@ -210,6 +210,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/endpoint", handleWarpEndpoint)
 	mux.HandleFunc("/api/warp/transport", handleWarpTransport)
 	mux.HandleFunc("/api/warp/regen", handleWarpRegen)
+	mux.HandleFunc("/api/warp/license", handleWarpLicense)
 	mux.HandleFunc("/api/warp/probe", handleWarpProbe)
 	mux.HandleFunc("/api/warp/endpoints", handleWarpEndpoints)
 	mux.HandleFunc("/api/warp/endpoints/update", handleWarpEndpointsUpdate)

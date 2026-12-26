@@ -1364,7 +1364,7 @@ const indexTemplate = `<!DOCTYPE html>
     <div class="body">
       <label class="field"><span>类型</span><select id="warpType"><option value="wireguard">WireGuard（wg:// 链接）</option><option value="masque">MASQUE</option></select></label>
       <label class="field"><span>名称（留空自动 WARP、WARP-MASQUE…）</span><input id="warpName" type="text" autocomplete="off" spellcheck="false" placeholder="WARP"></label>
-      <label class="field"><span>WARP+ license（可选，留空免费版）</span><input id="warpLicense" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx"></label>
+      <label class="field"><span>WARP+ license（可选，留空免费版）</span><input id="warpLicense" type="password" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx"></label>
     </div>
     <div class="foot">
       <span class="spacer"></span>
@@ -1436,7 +1436,7 @@ const indexTemplate = `<!DOCTYPE html>
       </div>
       <div id="warpZTSvcWrap" hidden>
         <label class="field"><span>客户端 ID（以 .access 结尾）</span><input id="warpZTClientID" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx.access"></label>
-        <label class="field"><span>客户端密钥</span><input id="warpZTClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="加密保存在面板，留空沿用"></label>
+        <label class="field"><span>客户端密钥</span><input id="warpZTClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="加密保存在面板"></label>
       </div>
       <div id="warpZTSavedBox" class="ztsaved" hidden>
         <div class="hint" id="warpZTSavedInfo"></div>
@@ -1492,6 +1492,13 @@ const indexTemplate = `<!DOCTYPE html>
             <button type="button" class="wpclose" data-wmact="probeclose">收起</button>
           </div>
           <div class="wpres" id="wmProbeList"></div>
+        </div>
+      </div>
+      <div class="fgrp" id="wmLicenseWrap">
+        <h3>绑定 WARP+ license</h3>
+        <div class="wmep wmlicense">
+          <input type="password" id="wmLicense" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx">
+          <button type="button" class="primary" data-wmact="license">绑定</button>
         </div>
       </div>
       <div class="fgrp">

@@ -458,7 +458,11 @@ func TestWarpRevokeBranches(t *testing.T) {
 	stored := func() []*warpIdentity {
 		warpStoreMu.Lock()
 		defer warpStoreMu.Unlock()
-		return loadWarpStoreLocked().Nodes
+		st, err := loadWarpStoreLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Nodes
 	}
 	revocable := &warpIdentity{ID: "n1", Name: "WARP", Type: "wireguard",
 		PrivateKey: "priv", PeerPublicKey: warpTestPeer, IPv4: "172.16.0.2",

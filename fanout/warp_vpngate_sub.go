@@ -137,7 +137,7 @@ func saveWarpSubLocked(kind string, st *vpngateSubState) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(p, append(blob, '\n'), 0600)
+	return writeFileAtomicTmpPrefix(p, append(blob, '\n'), 0600, ".warp-tmp-*")
 }
 
 func loadVPNGateSubLocked() *vpngateSubState { return loadWarpSubLocked(warpSubKindVPNGate) }
@@ -700,22 +700,26 @@ func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) 
 }
 
 // selectedWarpIdentity 取订阅选中的 WARP 身份：存了 ID 用存的，
-// 否则第一个。没有身份返回 nil。
-func selectedWarpIdentity(st *vpngateSubState) *warpIdentity {
+// 否则第一个。没有身份返回 nil；身份文件读/解析失败返回错误，
+// 订阅生成必须报错，不能出空订阅把客户端配置冲掉。
+func selectedWarpIdentity(st *vpngateSubState) (*warpIdentity, error) {
 	warpStoreMu.Lock()
 	defer warpStoreMu.Unlock()
-	s := loadWarpStoreLocked()
+	s, err := loadWarpStoreLocked()
+	if err != nil {
+		return nil, err
+	}
 	if len(s.Nodes) == 0 {
-		return nil
+		return nil, nil
 	}
 	if st != nil && st.WarpID != "" {
 		if n := warpFindLocked(s, st.WarpID); n != nil {
 			cp := *n
-			return &cp
+			return &cp, nil
 		}
 	}
 	cp := *s.Nodes[0]
-	return &cp
+	return &cp, nil
 }
 
 // matchWarpSubToken 按令牌找对应的订阅种类；未开启/错令牌返回空。
@@ -758,7 +762,11 @@ func handleVPNGateSub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	warp := selectedWarpIdentity(st)
+	warp, werr := selectedWarpIdentity(st)
+	if werr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": werr.Error()})
+		return
+	}
 	if warp == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "面板还没有 WARP 节点，先生成一个再订阅"})
 		return
@@ -781,7 +789,11 @@ func handleWarpEndpointsSub(w http.ResponseWriter) {
 	vpngateSubMu.Lock()
 	st := loadWarpSubLocked(warpSubKindEndpoints)
 	vpngateSubMu.Unlock()
-	warp := selectedWarpIdentity(st)
+	warp, werr := selectedWarpIdentity(st)
+	if werr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": werr.Error()})
+		return
+	}
 	if warp == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "面板还没有 WARP 节点，先生成一个再订阅"})
 		return
@@ -826,7 +838,11 @@ func vpngateSubPayloadWithWarpID(r *http.Request, kind, warpID string) map[strin
 	if wid := strings.TrimSpace(warpID); wid != "" {
 		st.WarpID = wid
 	}
-	warp := selectedWarpIdentity(&st)
+	warp, warpErr := selectedWarpIdentity(&st)
+	warpErrText := ""
+	if warpErr != nil {
+		warpErrText = warpErr.Error()
+	}
 	warpZT := warp != nil && warp.ZeroTrust
 	scheme := "https"
 	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
@@ -882,6 +898,7 @@ func vpngateSubPayloadWithWarpID(r *http.Request, kind, warpID string) map[strin
 		"warp_name":      warpNameOf(warp),
 		"warp_zerotrust": warpZT,
 		"has_warp":       warp != nil,
+		"warp_error":     warpErrText,
 		"sub_bytes":      st.SubBytes,
 		"last_error":     st.LastError,
 		"generated_at":   st.GeneratedAt,

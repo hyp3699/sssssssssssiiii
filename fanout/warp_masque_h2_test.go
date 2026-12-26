@@ -241,7 +241,7 @@ func TestWarpProbeMasqueEndpointsLocal(t *testing.T) {
 	id := &warpIdentity{Type: "masque", Endpoint: warpMasqueEndpoint}
 
 	good := serve(warpMasqueCertCN)
-	warpMasqueProbeTargets = func(string) []string { return []string{good} }
+	warpMasqueProbeTargets = func(*warpIdentity) []string { return []string{good} }
 	out, err := warpProbeMasqueEndpoints(context.Background(), id)
 	if err != nil || out.Stats.Answered != 1 || len(out.Results) != 1 ||
 		out.Results[0].Endpoint != good || out.Message != "" {
@@ -249,7 +249,7 @@ func TestWarpProbeMasqueEndpointsLocal(t *testing.T) {
 	}
 
 	plain := serve("cloudflareclient.com")
-	warpMasqueProbeTargets = func(string) []string { return []string{plain} }
+	warpMasqueProbeTargets = func(*warpIdentity) []string { return []string{plain} }
 	out, err = warpProbeMasqueEndpoints(context.Background(), id)
 	if err != nil || out.Stats.Answered != 0 || len(out.Results) != 0 ||
 		out.Message == "" || len(out.Candidates) != len(warpMasquePresets) {
