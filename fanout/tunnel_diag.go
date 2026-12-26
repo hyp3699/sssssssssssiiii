@@ -35,7 +35,9 @@ var quickProbeBaseURL = func(domain string) string { return "https://" + domain 
 // （沙箱的 DNS 对任意域名都返回地址，测“解析失败”只能桩）。
 var quickDiagLookupHost = net.LookupHost
 
-var quickDiagURLPortRe = regexp.MustCompile(`--url https?://localhost:(\d+)`)
+// v1.8.9：新单元写 127.0.0.1（入站只听 IPv4 回环，localhost 可能先解析到
+// ::1 连不上），旧单元是 localhost，两种都认。
+var quickDiagURLPortRe = regexp.MustCompile(`--url https?://(?:localhost|127\.0\.0\.1):(\d+)`)
 
 // quickDiag 按顺序验证一条 cf隧道，返回每一步的通过/失败与人话原因。
 // 入站文件不存在时直接返回错误（调用方按 gone 处理：关旧弹窗、刷新列表）。
@@ -80,10 +82,10 @@ func quickDiag(file string) ([]quickDiagStep, error) {
 			Detail: "单元文件里没有 --url，cloudflared 不知道把流量转给哪个端口（单元文件损坏），先点重启重建单元"})
 	} else if m[1] != fmt.Sprint(n.Port) {
 		steps = append(steps, quickDiagStep{Name: "单元回源端口一致", OK: false,
-			Detail: fmt.Sprintf("单元回源到 localhost:%s，但入站监听的是 %d，两边对不上，先点重启重建单元", m[1], n.Port)})
+			Detail: fmt.Sprintf("单元回源到本机端口 %s，但入站监听的是 %d，两边对不上，先点重启重建单元", m[1], n.Port)})
 	} else {
 		steps = append(steps, quickDiagStep{Name: "单元回源端口一致", OK: true,
-			Detail: fmt.Sprintf("单元 --url 指向 localhost:%d，与入站端口一致", n.Port)})
+			Detail: fmt.Sprintf("单元 --url 指向本机回环端口 %d，与入站端口一致", n.Port)})
 	}
 	// 5. 域名已拿到。
 	domain, _, _ := quickTunnelState(unit)

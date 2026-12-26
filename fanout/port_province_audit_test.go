@@ -250,3 +250,68 @@ func TestProvinceWarnAndBlockWording(t *testing.T) {
 		t.Errorf("SSH 死代码 hint 应已清理: %q", hint)
 	}
 }
+
+// v1.8.9：端口地区限制 × CDN —— 端口上挂着开 CDN 的节点、或端口本身是
+// 「仅 CDN IP」放行时，开启（非空省份）一律拒绝并引导用节点级连接限制；
+// 关闭永远可以；风险提示点名 CDN 节点。
+func TestPortProvRefusesCDNNodeAndCDNMode(t *testing.T) {
+	_, fake := setupPortProvTest(t)
+	installSampleDB(t)
+	old := listNodesForPortProv
+	t.Cleanup(func() { listNodesForPortProv = old })
+	nodes := []*node{
+		{File: "vless-ws-1.json", Tag: "vless-ws-1", Port: 443, CDNDomains: []string{"a.example.com"}},
+		{File: "vless-reality-2.json", Tag: "vless-reality-2", Port: 8443},
+		{File: "vmess-ws-3.json", Tag: "vmess-ws-3", Port: 20001, PublicPort: 443},
+	}
+	listNodesForPortProv = func() ([]*node, error) { return nodes, nil }
+	_, err := setPortProvinces(443, []string{"广东"})
+	if err == nil || !strings.Contains(err.Error(), "vless-ws-1") || !strings.Contains(err.Error(), "连接限制") ||
+		!strings.Contains(err.Error(), "CF-Connecting-IP") {
+		t.Fatalf("挂 CDN 节点的端口开地区限制应拒绝并引导用节点连接限制: %v", err)
+	}
+	if len(portAllowedProvincesOf(443)) != 0 {
+		t.Fatal("被拒时不应写入状态")
+	}
+	// 风险提示点名 CDN 节点
+	hint := portProvinceRiskHint(443, "sing-box", ipRestrict{}, ipRestrict{})
+	if !strings.Contains(hint, "vless-ws-1") || !strings.Contains(hint, "连接限制") {
+		t.Fatalf("风险提示应点名 CDN 节点: %q", hint)
+	}
+	// 经 PublicPort 匹配到的 CDN 节点同样拦截
+	nodes[0].CDNDomains = nil
+	nodes[2].CDNDomains = []string{"b.example.com"}
+	if _, err := setPortProvinces(443, []string{"广东"}); err == nil || !strings.Contains(err.Error(), "vmess-ws-3") {
+		t.Fatalf("对外端口 443 上的 CDN 节点也应拦截: %v", err)
+	}
+	// 没 CDN 节点的端口照常可开
+	nodes[2].CDNDomains = nil
+	if _, err := setPortProvinces(443, []string{"广东"}); err != nil {
+		t.Fatalf("无 CDN 节点应可开启: %v", err)
+	}
+	// 关闭（空省份）不受 CDN 拦截影响
+	nodes[0].CDNDomains = []string{"a.example.com"}
+	if _, err := setPortProvinces(443, nil); err != nil {
+		t.Fatalf("关闭永远可以: %v", err)
+	}
+	// 端口是「仅 CDN IP」放行：也拒绝
+	nodes[0].CDNDomains = nil
+	fake.out["nft list chain inet filter script_input"] =
+		"\t\tip saddr @cf_ipv4 tcp dport 8444 accept comment \"ScriptManaged\"\n" +
+			"\t\tip6 saddr @cf_ipv6 tcp dport 8444 accept comment \"ScriptManaged\"\n"
+	if _, err := setPortProvinces(8444, []string{"广东"}); err == nil || !strings.Contains(err.Error(), "仅 CDN IP") {
+		t.Fatalf("仅 CDN IP 放行的端口应拒绝开地区限制: %v", err)
+	}
+	// 列节点失败：保守拒绝（不确定有没有 CDN 节点）
+	fake.out["nft list chain inet filter script_input"] = "\t\ttcp dport 443 accept comment \"ScriptManaged\"\n"
+	listNodesForPortProv = func() ([]*node, error) { return nil, errTestListNodes }
+	if _, err := setPortProvinces(443, []string{"广东"}); err == nil || !strings.Contains(err.Error(), "读取节点列表失败") {
+		t.Fatalf("列节点失败应拒绝: %v", err)
+	}
+}
+
+var errTestListNodes = &testErr{"boom"}
+
+type testErr struct{ s string }
+
+func (e *testErr) Error() string { return e.s }

@@ -101,6 +101,13 @@ func nginxApply() error {
 	if err := nginxTest(); err != nil {
 		return err
 	}
+	return nginxReloadTested()
+}
+
+// nginxReloadTested 同 nginxApply 但不再跑 nginx -t：调用方刚校验过配置，
+// 需要把 reload 紧贴在另一步（如 sing-box 重载）后面、尽量缩短两边形态
+// 不一致的窗口时用（syncSelfStealProxyForm）。
+func nginxReloadTested() error {
 	switch detectService("nginx") {
 	case "systemd":
 		if out, err := adminExec("systemctl", "is-active", "nginx"); err == nil && strings.TrimSpace(out) == "active" {

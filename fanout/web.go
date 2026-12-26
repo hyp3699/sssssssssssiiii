@@ -196,10 +196,12 @@ const indexTemplate = `<!DOCTYPE html>
     <div class="bar ngxbar">
       <h2>Nginx</h2>
       <span class="spacer"></span>
+      <div class="ngxbtns">
       <button id="certMgrOpen">证书</button>
       <button id="ngxTest">测试配置</button>
       <button id="ngxReload">重载</button>
       <button id="ngxNew">反代站点</button>
+      </div>
     </div>
     <div id="ngxstatus"></div>
     <div id="ngxsites"></div>

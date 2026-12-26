@@ -1162,6 +1162,23 @@ type nginxTransaction struct {
 }
 
 func applyNginxChanges(changes []nginxFileChange) (*nginxTransaction, error) {
+	tx, err := stageNginxChanges(changes)
+	if err != nil {
+		return nil, err
+	}
+	if err := nginxApply(); err != nil {
+		if rbErr := tx.rollback(); rbErr != nil {
+			return nil, fmt.Errorf("%v（回滚也失败: %v，请手动检查 nginx 配置）", err, rbErr)
+		}
+		return nil, err
+	}
+	return tx, nil
+}
+
+// stageNginxChanges 只落盘并 nginx -t 校验，不 reload：返回的事务可回滚。
+// 失败时已自动回滚（恢复文件并让 nginx 读回旧配置）。调用方之后自己
+// nginxReloadTested/nginxApply 让配置生效，失败再 tx.rollback()。
+func stageNginxChanges(changes []nginxFileChange) (*nginxTransaction, error) {
 	// 同路径多条改动只留最后一条。
 	byPath := map[string]nginxFileChange{}
 	var order []string
@@ -1205,10 +1222,7 @@ func applyNginxChanges(changes []nginxFileChange) (*nginxTransaction, error) {
 				return fmt.Errorf("写 %s 失败: %w", path, err)
 			}
 		}
-		if err := nginxTest(); err != nil {
-			return err
-		}
-		return nginxApply()
+		return nginxTest()
 	}
 	if err := apply(); err != nil {
 		if rbErr := tx.rollback(); rbErr != nil {
@@ -1736,57 +1750,113 @@ func syncSelfStealProxyForm() {
 		log.Printf("SNI 分流形态对账：生成 nginx 计划失败（保持现状，下一轮重试）: %v", err)
 		return
 	}
-	setField := func(want bool) error {
+	// setField 只改入站文件里的 proxy_protocol（写盘 + sing-box check），
+	// 不重载；changed 表示文件确实变了（需要重载 sing-box）。
+	setField := func(want bool) (changed bool, err error) {
 		doc, err := readNodeDoc(routed.File)
 		if err != nil {
-			return err
+			return false, err
 		}
 		ib := firstInbound(doc)
 		if ib == nil {
-			return fmt.Errorf("%s 里没有入站", routed.File)
+			return false, fmt.Errorf("%s 里没有入站", routed.File)
 		}
 		if want {
 			if ib["proxy_protocol"] == true {
-				return nil
+				return false, nil
 			}
 			ib["proxy_protocol"] = true
 		} else {
 			if _, ok := ib["proxy_protocol"]; !ok {
-				return nil
+				return false, nil
 			}
 			delete(ib, "proxy_protocol")
 		}
 		if err := saveNodeDoc(routed.File, doc); err != nil {
-			return err
+			return false, err
 		}
-		return applySingboxReload()
+		return true, nil
 	}
-	if err := setField(desired); err != nil {
-		log.Printf("SNI 分流形态对账：改 %s 的 proxy_protocol 失败（nginx 未动，下一轮重试）: %v", routed.File, err)
-		return
-	}
-	var tx *nginxTransaction
-	if len(plan.Changes) > 0 {
-		tx, err = applyNginxChanges(plan.Changes)
-		if err != nil {
-			log.Printf("SNI 分流形态对账：切 nginx stream 失败（已回滚，入站字段改回）: %v", err)
-			if rerr := setField(inbound); rerr != nil {
-				log.Printf("SNI 分流形态对账：入站字段改回也失败，下一轮对账继续修: %v", rerr)
-			}
+	// restoreField 把入站字段改回原值并立即重载（回滚用；失败只记日志，
+	// 下一轮对账继续修）。
+	restoreField := func(reload bool) {
+		if _, rerr := setField(inbound); rerr != nil {
+			log.Printf("SNI 分流形态对账：入站字段改回也失败，下一轮对账继续修: %v", rerr)
 			return
 		}
+		if reload {
+			if rerr := singboxReloadNowFn(); rerr != nil {
+				log.Printf("SNI 分流形态对账：回滚后重载 sing-box 失败，下一轮对账继续修: %v", rerr)
+			}
+		}
+	}
+	// v1.8.9 缩短切换窗口：nginx 新配置先落盘并 nginx -t、入站字段先落盘并
+	// sing-box check，两边都准备好之后再把两次重载背靠背执行（中间不做别的
+	// 事）——以前是先改入站并排队重载 sing-box（最长等 5 秒兜底）、再切
+	// nginx，两边形态不一致的几秒里 Reality 握手全部失败。
+	//   - 打开 proxy_protocol（直连形态）：先立即重载 sing-box 让入站认 PROXY
+	//     头，紧接着 reload nginx 开始发头；
+	//   - 关掉（剥头形态）：先 reload nginx 停止发头，紧接着重载 sing-box。
+	// 这里直接调 singboxReloadNowFn 同步重载，不走延迟 ack 队列（后台对账没有
+	// 前端刷新可等，排队只会把窗口拉长到 5 秒）。
+	var tx *nginxTransaction
+	if len(plan.Changes) > 0 {
+		tx, err = stageNginxChanges(plan.Changes)
+		if err != nil {
+			log.Printf("SNI 分流形态对账：nginx stream 新配置校验失败（已回滚，入站未动，下一轮重试）: %v", err)
+			return
+		}
+	}
+	rollbackNginx := func() {
+		if tx != nil {
+			if rerr := tx.rollback(); rerr != nil {
+				log.Printf("SNI 分流形态对账：nginx 回滚失败，请手动检查 nginx 配置: %v", rerr)
+			}
+		}
+	}
+	fieldChanged, err := setField(desired)
+	if err != nil {
+		log.Printf("SNI 分流形态对账：改 %s 的 proxy_protocol 失败（nginx 回滚，下一轮重试）: %v", routed.File, err)
+		rollbackNginx()
+		return
+	}
+	reloadSB := func() error {
+		if !fieldChanged {
+			return nil
+		}
+		return singboxReloadNowFn()
+	}
+	reloadNginx := func() error {
+		if tx == nil {
+			return nil
+		}
+		return nginxReloadTested()
+	}
+	first, second := reloadSB, reloadNginx
+	firstName, secondName := "sing-box", "nginx"
+	if !desired {
+		first, second = reloadNginx, reloadSB
+		firstName, secondName = "nginx", "sing-box"
+	}
+	if err := first(); err != nil {
+		log.Printf("SNI 分流形态对账：重载 %s 失败（回滚 nginx 与入站字段，下一轮重试）: %v", firstName, err)
+		restoreField(fieldChanged)
+		rollbackNginx()
+		return
+	}
+	if err := second(); err != nil {
+		log.Printf("SNI 分流形态对账：重载 %s 失败（回滚 nginx 与入站字段，下一轮重试）: %v", secondName, err)
+		restoreField(fieldChanged)
+		rollbackNginx()
+		return
 	}
 	st.StreamInstalled = true
 	st.Mode = selfStealModeSNI
 	st.SNIBackups = plan.Backups
 	if err := saveSelfStealState(st); err != nil {
 		log.Printf("SNI 分流形态对账：存状态失败（回滚 nginx 与入站字段）: %v", err)
-		if tx != nil {
-			_ = tx.rollback()
-		}
-		if rerr := setField(inbound); rerr != nil {
-			log.Printf("SNI 分流形态对账：入站字段改回也失败，下一轮对账继续修: %v", rerr)
-		}
+		restoreField(fieldChanged)
+		rollbackNginx()
 		return
 	}
 	if desired {

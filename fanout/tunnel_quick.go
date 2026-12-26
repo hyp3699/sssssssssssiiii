@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -185,6 +186,63 @@ func quickUnitURLPort(unit string) int {
 	return p
 }
 
+// quickUnitUsesLocalhost 单元 --url 还是旧写法 localhost（v1.8.8 及以前）。
+// 入站只听 127.0.0.1，localhost 在部分系统先解析到 ::1，cloudflared 回源
+// 会先失败再回退；v1.8.9 起写 127.0.0.1。
+func quickUnitUsesLocalhost(unit string) bool {
+	blob, err := os.ReadFile(filepath.Join(panelPaths().QuickUnitDir, unit+".service"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(blob), "://localhost:")
+}
+
+// quickRewriteLocalhostUnit 把旧 localhost 单元按当前入站重写成 127.0.0.1：
+// 只重写单元文件 + daemon-reload，不重启隧道（重启会换域名），新写法在
+// 隧道下次重启时生效。单元端口与入站端口对不上时不碰（那是另一类问题，
+// 由改端口同步 / 诊断处理），只做 localhost → 127.0.0.1 这一项。
+func quickRewriteLocalhostUnit(n *node) {
+	if n == nil {
+		return
+	}
+	unit := quickUnitForNode(n)
+	if !quickUnitUsesLocalhost(unit) || quickUnitURLPort(unit) != n.Port {
+		return
+	}
+	if err := quickWriteUnit(n); err != nil {
+		log.Printf("cf隧道单元 %s 改写 --url 为 127.0.0.1 失败（下次再试）: %v", unit, err)
+	}
+}
+
+// quickRewriteLocalhostUnits 扫一遍全部隧道单元做上面的改写（watchdog 同步时调）。
+func quickRewriteLocalhostUnits() {
+	lp := panelPaths()
+	entries, err := os.ReadDir(lp.QuickUnitDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "cf-quick-") || !strings.HasSuffix(name, ".service") ||
+			strings.Contains(name, "watchdog") {
+			continue
+		}
+		unit := strings.TrimSuffix(name, ".service")
+		if !quickUnitUsesLocalhost(unit) {
+			continue
+		}
+		file := quickInboundForUnit(unit)
+		if file == "" {
+			continue
+		}
+		n, _, err := loadNode(file)
+		if err != nil || quickUnitForNode(n) != unit {
+			continue
+		}
+		quickRewriteLocalhostUnit(n)
+	}
+}
+
 // quickTunnelState 返回 (域名, 是否在跑, 单元是否存在)。
 func quickTunnelState(unit string) (string, bool, bool) {
 	if unit == "" {
@@ -293,7 +351,7 @@ StartLimitIntervalSec=0
 Type=simple
 Environment=HOME=%s
 ExecStartPre=/bin/sh -c ': > %s/%s.log'
-ExecStart=%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile %s/%s.log --url %s://localhost:%d%s
+ExecStart=%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile %s/%s.log --url %s://127.0.0.1:%d%s
 ExecStartPost=-%s -refresh-quick %s
 StandardOutput=append:%s/%s.log
 StandardError=append:%s/%s.log
@@ -320,6 +378,7 @@ WantedBy=multi-user.target
 // 这里顺带把没在跑的 .want 隧道拉起来（enable + restart，不等域名）；
 // 手动停掉的没有 .want 标记，不会被复活。
 func quickSyncWatchdog() {
+	quickRewriteLocalhostUnits()
 	lp := panelPaths()
 	entries, err := os.ReadDir(lp.QuickUnitDir)
 	if err != nil {
@@ -575,7 +634,9 @@ func quickStart(file string) (*node, error) {
 	}
 	unit := quickUnitForNode(n)
 	if quickUnitExists(unit) && quickUnitActive(unit) && quickUnitURLPort(unit) == n.Port {
-		// 已经在跑：等域名并刷新链接，不碰进程。
+		// 已经在跑：等域名并刷新链接，不碰进程。旧 localhost 单元顺手改写成
+		// 127.0.0.1（只写文件，不重启，下次重启生效）。
+		quickRewriteLocalhostUnit(n)
 		lp := panelPaths()
 		domain := ""
 		deadline := time.Now().Add(quickStartWait)

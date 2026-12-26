@@ -577,6 +577,10 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 	if !portHasAcceptRule(port) {
 		return nil, fmt.Errorf("端口 %d 还没放行：请先在「已放行端口」里放行该端口，再设置连接地区限制", port)
 	}
+	// CDN 端口 / 挂着 CDN 节点的端口：地区限制会把 CDN 回源全丢，直接拒绝。
+	if err := portProvinceCDNBlock(port); err != nil {
+		return nil, err
+	}
 	// 先把离线库算出来（缺库/缺段在这里就报错，不写状态也不动 nft）。
 	db := provinceDBCurrent()
 	if _, _, err := provinceRangesToCIDRs(db, norm); err != nil {
@@ -779,6 +783,12 @@ func cleanupPortProvincesIfClosed(port int) error {
 // 限制会把回源一起丢弃；cloudflared 隧道进程的端口来源是回环（豁免），
 // 地区限制对隧道流量不起作用。
 func portProvinceRiskHint(port int, process string, tcpIP, udpIP ipRestrict) string {
+	return portProvinceRiskHintWith(port, process, tcpIP, udpIP, portCDNNodeTags(port))
+}
+
+// portProvinceRiskHintWith 同 portProvinceRiskHint，cdnTags 由调用方预先算好
+// （listAllowedPorts 一次列出全部节点按端口分组，免得每个端口都 listNodes 一遍）。
+func portProvinceRiskHintWith(port int, process string, tcpIP, udpIP ipRestrict, cdnTags []string) string {
 	var parts []string
 	low := strings.ToLower(process)
 	if (webSettingsCur.Port > 0 && port == webSettingsCur.Port) ||
@@ -786,12 +796,89 @@ func portProvinceRiskHint(port int, process string, tcpIP, udpIP ipRestrict) str
 		parts = append(parts, "这是面板/网页服务端口：设错省份可能导致管理页面或站点打不开，请先确认自己所在省份再保存")
 	}
 	if tcpIP.Mode == ipModeCDN || udpIP.Mode == ipModeCDN {
-		parts = append(parts, "该端口已设「仅 CDN IP」放行：回源来源是 CDN 边缘 IP（多为境外地址），连接地区限制会把 CDN 回源一起丢弃、站点打不开；走 CDN 的端口不要再叠加地区限制")
+		parts = append(parts, "该端口已设「仅 CDN IP」放行：回源来源是 CDN 边缘 IP（多为境外地址），连接地区限制会把 CDN 回源全部丢弃、站点/节点打不开，因此不能再开端口地区限制；节点请改用节点页的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
+	}
+	if len(cdnTags) > 0 {
+		parts = append(parts, "该端口上有开启 CDN 的节点（"+strings.Join(cdnTags, "、")+
+			"）：经 CDN 进来的连接来源是 CDN 边缘 IP（多为境外地址），端口地区限制会把 CDN 回源全部丢弃，因此不能开端口地区限制；请改用该节点的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
 	}
 	if strings.Contains(low, "cloudflared") {
 		parts = append(parts, "该端口由 cloudflared 隧道进程监听：隧道流量来源是本机回环（豁免不判定），连接地区限制对经隧道进来的连接不起作用")
 	}
 	return strings.Join(parts, "；")
+}
+
+// listNodesForPortProv 可在测试里替换（不必造完整入站配置文件）。
+var listNodesForPortProv = listNodes
+
+// nodeMatchesPort：节点的入站端口或对外端口（SNI 分流时的 443）就是 port。
+func nodeMatchesPort(n *node, port int) bool {
+	return n != nil && port > 0 && (n.Port == port || n.PublicPort == port)
+}
+
+// portCDNNodeTagsAll 按端口列出开了 CDN（CDNDomains 非空）的节点 tag。
+// 列节点失败时返回空表（风险提示宁缺，但 setPortProvinces 里另行拦截报错）。
+func portCDNNodeTagsAll() map[int][]string {
+	nodes, err := listNodesForPortProv()
+	if err != nil {
+		return nil
+	}
+	out := map[int][]string{}
+	for _, n := range nodes {
+		if n == nil || len(n.CDNDomains) == 0 {
+			continue
+		}
+		name := n.Tag
+		if name == "" {
+			name = n.File
+		}
+		seen := map[int]bool{}
+		for _, p := range []int{n.Port, n.PublicPort} {
+			if p > 0 && !seen[p] {
+				seen[p] = true
+				out[p] = append(out[p], name)
+			}
+		}
+	}
+	return out
+}
+
+func portCDNNodeTags(port int) []string {
+	return portCDNNodeTagsAll()[port]
+}
+
+// portProvinceCDNBlock 端口地区限制与 CDN 不兼容，开启（非空省份）前拦截：
+//   - 端口防火墙设了「仅 CDN IP」放行：能进来的只有 CDN 边缘 IP（基本都是
+//     境外），叠加地区限制 = 全部回源被丢弃；
+//   - 端口上挂着开启 CDN 的节点：经 CDN 进来的连接来源同样是边缘 IP，
+//     会被一并丢弃（直连流量能过、CDN 流量全断，最难排查）。
+//
+// 两种都直接拒绝，引导用节点级「连接限制」（sing-box 按 CF-Connecting-IP
+// 还原真实客户端 IP 判定）。关闭（空省份）不经过这里，永远可以关。
+func portProvinceCDNBlock(port int) error {
+	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
+		if ap.Port == port && (ap.TCPIP.Mode == ipModeCDN || ap.UDPIP.Mode == ipModeCDN) {
+			return fmt.Errorf("端口 %d 设了「仅 CDN IP」放行：回源来源是 CDN 边缘 IP（多为境外），端口地区限制会把回源全部丢弃，不能开启；节点请改用节点页的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）", port)
+		}
+	}
+	nodes, err := listNodesForPortProv()
+	if err != nil {
+		return fmt.Errorf("读取节点列表失败，无法确认端口 %d 上有没有开 CDN 的节点，未保存：%v", port, err)
+	}
+	var tags []string
+	for _, n := range nodes {
+		if nodeMatchesPort(n, port) && len(n.CDNDomains) > 0 {
+			name := n.Tag
+			if name == "" {
+				name = n.File
+			}
+			tags = append(tags, name)
+		}
+	}
+	if len(tags) > 0 {
+		return fmt.Errorf("端口 %d 上有开启 CDN 的节点（%s）：经 CDN 进来的连接来源是 CDN 边缘 IP（多为境外），端口地区限制会把 CDN 回源全部丢弃，不能开启；请改用该节点的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）", port, strings.Join(tags, "、"))
+	}
+	return nil
 }
 
 // ---- HTTP：GET/POST /api/firewall/provinces ----

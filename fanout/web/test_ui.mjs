@@ -1163,9 +1163,21 @@ assert(el('#cfbox').innerHTML.includes('Token abcd'), 'CF 凭证提示（脱敏�
   assert(certCss.includes('#pane-infra>.ngxbar{flex-wrap:nowrap;align-items:center}') &&
     !certCss.includes('#pane-infra>.ngxbar{display:grid'),
     'Nginx 栏取消两列网格，桌面与手机端均为单行 flex 布局（flex-wrap:nowrap）');
-  assert(certCss.includes('@media (max-width:640px){\n  #pane-infra>.ngxbar{gap:5px}\n  #pane-infra>.ngxbar>.spacer{display:none}\n  #pane-infra>.ngxbar>h2{flex:none;font-size:11px}\n  #pane-infra>.ngxbar>button{flex:0 0 auto;min-width:0;min-height:32px;justify-content:center;padding:5px 7px;font-size:11.5px;white-space:nowrap}') &&
+  assert(certCss.includes('@media (max-width:640px){\n  #pane-infra>.ngxbar{gap:5px}\n  #pane-infra>.ngxbar>.spacer{display:none}\n  #pane-infra>.ngxbar>h2{flex:none;font-size:11px}') &&
     !certCss.includes('#pane-infra>.ngxbar>#ngxcount'),
-    '手机窄屏 Nginx 栏紧凑单行：隐藏 spacer、缩小字号/padding/间距，4 个按钮不换行不溢出不裁切');
+    '手机窄屏 Nginx 栏紧凑单行：隐藏 spacer、缩小字号/间距');
+  // v1.8.9：证书 / 测试配置 / 重载 / 反代站点 固定一行、四个同尺寸（与反代站点一样）
+  const ngxBtnsStart = infraHTML.indexOf('<div class="ngxbtns">');
+  const ngxBtnsHTML = infraHTML.slice(ngxBtnsStart, infraHTML.indexOf('</div>', ngxBtnsStart));
+  assert(ngxBtnsStart !== -1 && ['certMgrOpen', 'ngxTest', 'ngxReload', 'ngxNew'].every(id => ngxBtnsHTML.includes('id="' + id + '"')) &&
+    (ngxBtnsHTML.match(/<button /g) || []).length === 4 && !/<button [^>]*class=/.test(ngxBtnsHTML),
+    'Nginx 栏 4 个按钮同在 .ngxbtns 一组里，都是普通按钮无单独样式类');
+  assert(certCss.includes('#pane-infra>.ngxbar>.ngxbtns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));') &&
+    certCss.includes('#pane-infra>.ngxbar>.ngxbtns>button{min-width:0;justify-content:center;text-align:center;white-space:nowrap'),
+    '4 个按钮四等分网格：固定一行、等宽、不换行');
+  assert(certCss.includes('  #pane-infra>.ngxbar>.ngxbtns>button{min-height:32px;padding:5px 4px;font-size:11.5px}') &&
+    !certCss.includes('#pane-infra>.ngxbar>button{') && !/#(certMgrOpen|ngxTest|ngxReload|ngxNew)\b[^{]*\{/.test(certCss),
+    '手机窄屏 4 个按钮同高同 padding 同字号，没有针对单个按钮的尺寸规则');
   const certFootSel = '.modal:not(#srvbox):not(#srvadd):not(#srvedit):not(#srvrev):not(#sshbox):not(#sshedit):not(#termpick):not(#fwmgr):not(#fwkeys):not(#fwf2b):not(#fmbox):not(#fmedit):not(#unlockbox)';
   assert(!certFootSel.includes(':not(#certmgr)'), '#certmgr 并入全站非 VPS 等宽大按钮底栏规则');
 
@@ -7508,13 +7520,19 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     cdn_domains: [], quick: false, links: [], allowed_provinces: [] };
   const order = [];
   const realFetchProv = ctx.fetch;
-  let refreshFails = false;
+  // refreshMode：ok | fail_nodb（失败且本地无库）| fail_local（失败但本地已有库）| busy_once（先忙后成功）| busy_always
+  let refreshMode = 'ok';
+  let busyLeft = 0;
   ctx.fetch = async (url, opts) => {
     if (url === 'api/nodes/provinces/refresh') {
       order.push('refresh');
-      return { ok: true, status: 200, json: async () => refreshFails
-        ? { error: '下载失败' }
-        : { ok: true, province_db: { loaded: true, count: 1 }, province_settings: { offline_only: false, official_sources_only: false } } };
+      let body;
+      if (refreshMode === 'fail_nodb') body = { error: '下载失败', province_db: { loaded: false } };
+      else if (refreshMode === 'fail_local') body = { error: '下载失败', province_db: { loaded: true, count: 1 } };
+      else if ((refreshMode === 'busy_once' && busyLeft-- > 0) || refreshMode === 'busy_always')
+        body = { error: '离线分省库正在更新中，请稍候', busy: true, province_db: { loaded: true, count: 1, refreshing: true } };
+      else body = { ok: true, province_db: { loaded: true, count: 1 }, province_settings: { offline_only: false, official_sources_only: false } };
+      return { ok: true, status: 200, json: async () => body };
     }
     if (url === 'api/nodes/provinces') {
       order.push('save');
@@ -7526,17 +7544,51 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
-  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '节点连接限制保存前先更新离线库、成功才保存');
-  // 更新失败：不发保存请求，弹窗保持打开
+  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '节点连接限制保存前先更新离线库、成功再保存');
+  // 更新失败且本地一点离线库都没有：不发保存请求，弹窗保持打开
   order.length = 0;
-  refreshFails = true;
+  refreshMode = 'fail_nodb';
+  ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: false } }));
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(JSON.stringify(order) === JSON.stringify(['refresh']), '离线库更新失败且本地无库时不保存连接限制');
+  assert(el('#nodeprov').classList.contains('open'), '更新失败后连接限制弹窗保持打开');
+  assert(el('#toast').textContent.includes('本地也没有离线库，未保存'), '本地无库时明确提示未保存');
+  // 更新失败但本地已有离线库：沿用旧库照常保存，并给警告 toast
+  order.length = 0;
+  refreshMode = 'fail_local';
+  ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: true, count: 1 } }));
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '更新失败但本地已有库时照常保存');
+  assert(el('#toast').textContent.includes('已用本地旧离线库保存') && el('#toast').textContent.includes('下载失败'), '沿用旧库保存给出警告');
+  // 后台正在更新（busy）：稍等重试，更新完再保存
+  order.length = 0;
+  refreshMode = 'busy_once'; busyLeft = 1;
   ctx.openNodeProvBox(wsNode3);
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
-  assert(JSON.stringify(order) === JSON.stringify(['refresh']), '离线库更新失败不保存连接限制');
-  assert(el('#nodeprov').classList.contains('open'), '更新失败后连接限制弹窗保持打开');
-  assert(el('#toast').textContent.includes('更新离线库失败，未保存'), '更新失败明确提示未保存');
+  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'refresh', 'save']), '离线库正在更新中时稍等重试再保存');
+  // 一直忙：重试几次后按本地库保存，不卡死
+  order.length = 0;
+  refreshMode = 'busy_always';
+  ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: true, count: 1 } }));
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(order.filter(x => x === 'refresh').length === 4 && order[order.length - 1] === 'save', '一直在更新时重试 4 次后沿用本地库保存');
+  assert(el('#toast').textContent.includes('已用本地旧离线库保存'), '一直忙时也提示用了本地旧库');
+  // 清空 / 关闭限制：不更新离线库，直接保存（GitHub 不通也能关）
+  order.length = 0;
+  refreshMode = 'fail_nodb';
+  ctx.openNodeProvBox(Object.assign({}, wsNode3, { allowed_provinces: ['广东'], province_db: { loaded: false } }));
+  el('#nProvClear').onclick();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(JSON.stringify(order) === JSON.stringify(['save']), '清空关闭连接限制跳过更新离线库直接保存');
+  assert(el('#toast').textContent.includes('连接限制已关闭'), '关闭限制提示已关闭');
   ctx.fetch = realFetchProv;
   ctx.closeModal('nodeprov');
 

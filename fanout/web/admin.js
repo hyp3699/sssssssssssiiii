@@ -1696,10 +1696,27 @@ function portProvBoxHTML(selected, db, settings, port, risk){
     + '</div></div>'
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>';
+    + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃，所以「仅 CDN IP」放行的端口和挂着开 CDN 节点的端口不允许开启，节点请改用节点页「连接限制」（按 CF-Connecting-IP 还原真实 IP）；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>';
 }
 
 var nodeProvSaving = false;
+// 保存连接限制前更新离线库。返回 {ok, error, localLoaded}：
+//   - 后台或别的请求正在更新（busy）：稍等重试几次，仍忙就按失败处理，
+//     由调用方决定是否沿用本地库；
+//   - localLoaded 以接口回的 province_db.loaded 或当前已知 nodeProvDB 为准。
+var nodeProvBusyRetryMs = 1500;
+async function nodeProvRefreshBeforeSave(){
+  let up = null;
+  for(let i = 0; i < 4; i++){
+    up = await postJSON('/api/nodes/provinces/refresh', {});
+    if(up && up.province_db) nodeProvDB = up.province_db;
+    if(up && up.province_settings) nodeProvSettings = up.province_settings;
+    if(!(up && up.error && up.busy)) break;
+    if(i < 3) await new Promise(r => setTimeout(r, nodeProvBusyRetryMs));
+  }
+  if(up && !up.error) return {ok: true};
+  return {ok: false, error: (up && up.error) || '未知错误', localLoaded: !!(nodeProvDB && nodeProvDB.loaded)};
+}
 function bindNodeProvFooter(){
   $('#nProvClear').onclick = () => { if(nodeProvSaving) return; nodeProvSel = new Set(); nodeProvTouched = true; renderNodeProvBox(); };
   $('#nProvSave').onclick = async e => {
@@ -1708,24 +1725,33 @@ function bindNodeProvFooter(){
     const btn = (e && e.currentTarget) || $('#nProvSave');
     const btnText = btn ? btn.textContent : '';
     nodeProvSaving = true;
-    if(btn){ btn.disabled = true; btn.textContent = '更新离线库中…'; }
+    let staleWarn = '';
     try{
-      // 保存前必须先更新离线库：更新成功才保存，失败不保存。
-      const up = await postJSON('/api/nodes/provinces/refresh', {});
-      if(up && up.province_db) nodeProvDB = up.province_db;
-      if(up && up.province_settings) nodeProvSettings = up.province_settings;
-      if(!up || up.error){
-        toast('更新离线库失败，未保存：' + ((up && up.error) || '未知错误'), true);
-        renderNodeProvBox();
-        return;
-      }
+      // 清空 / 关闭限制（未选任何省份）不依赖离线库：跳过更新直接保存，
+      // 免得 GitHub 不通或后台正在更新时连“关掉限制”都做不到。
+      if(list.length){
+        if(btn){ btn.disabled = true; btn.textContent = '更新离线库中…'; }
+        const up = await nodeProvRefreshBeforeSave();
+        if(!up.ok){
+          // 更新失败：本地已有离线库就沿用旧库继续保存（明确提示），
+          // 一点本地库都没有才不保存。
+          if(!up.localLoaded){
+            toast('更新离线库失败，本地也没有离线库，未保存：' + (up.error || '未知错误'), true);
+            renderNodeProvBox();
+            return;
+          }
+          staleWarn = '离线库更新失败（' + (up.error || '未知错误') + '），已用本地旧离线库保存';
+        }
+      } else if(btn){ btn.disabled = true; }
       if(btn && btn.isConnected !== false) btn.textContent = '保存中…';
       if(nodeProvMode === 'port'){
         const port = nodeProvPort;
         const r = await postJSON('/api/firewall/provinces', {port, provinces: list});
         if(r.error){ toast(r.error, true); return; }
+        const warns = (r.warnings || []).slice();
+        if(staleWarn) warns.unshift(staleWarn);
         toast((list.length ? ('端口 ' + port + ' 连接地区限制已保存：仅 ' + list.join('、') + '（回环/私网除外）') : ('端口 ' + port + ' 连接地区限制已关闭'))
-          + ((r.warnings && r.warnings.length) ? '；警告：' + r.warnings.join('；') : ''), !!(r.warnings && r.warnings.length));
+          + (warns.length ? '；警告：' + warns.join('；') : ''), !!warns.length);
         if(r.province_db) nodeProvDB = r.province_db;
         if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
         if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
@@ -1743,7 +1769,7 @@ function bindNodeProvFooter(){
       if(!cur) return;
       const r = await postJSON('/api/nodes/provinces', {file: cur.file, provinces: list});
       if(r.error){ toast(r.error, true); return; }
-      toast(list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭');
+      toast((list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭') + (staleWarn ? '；警告：' + staleWarn : ''), !!staleWarn);
       if(r.province_db) nodeProvDB = r.province_db;
       if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
       if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
@@ -5013,7 +5039,7 @@ function fwProvSectionHTML(port){
     + '<div class="drow"><span class="grow" id="fwmProvStatus">' + esc(fwProvStatusText(e.allowed_provinces || [])) + '</span>'
     + '<button id="fwmProvOpen">连接地区限制</button></div>'
     + (e.risk_hint ? '<div class="hintline bad">' + esc(e.risk_hint) + '</div>' : '')
-    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口不要叠加（边缘 IP 会被丢弃）；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
+    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口（仅 CDN IP 放行或挂着开 CDN 的节点）不允许开启（边缘 IP 会被丢弃），节点请用节点页「连接限制」；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
     + '</div>';
 }
 

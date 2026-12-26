@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -890,5 +891,106 @@ func TestCreateSelfStealNodeSNIProxyProtocol(t *testing.T) {
 		if loaded.IPLimitBlock != "" {
 			t.Fatalf("新内核 SNI 节点应解禁: %q", loaded.IPLimitBlock)
 		}
+	}
+}
+
+// v1.8.9：形态切换时 sing-box 重载与 nginx reload 背靠背执行（中间没有
+// 别的命令），且同步重载 sing-box、不走 5 秒兜底队列：
+//   - 打开 proxy_protocol（升级新内核）：先 sing-box、紧接着 nginx；
+//   - 关掉（降级）：先 nginx、紧接着 sing-box。
+//
+// sing-box 重载失败时 nginx 与入站字段都回滚。
+func TestSyncSelfStealProxyFormReloadOrder(t *testing.T) {
+	lp, fake := setupSelfStealSNIPanel(t)
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	n, err := createNode(nodeCreateSpec{
+		Kind: "vless-reality", SelfSteal: true,
+		Domain: "drive.example.com", SelfStealService: selfStealSpeedtest,
+	})
+	if err != nil {
+		t.Fatalf("建偷自己节点失败: %v", err)
+	}
+	old := singboxReloadNowFn
+	t.Cleanup(func() { singboxReloadNowFn = old })
+	var sbFail bool
+	singboxReloadNowFn = func() error {
+		fake.mu.Lock()
+		fake.calls = append(fake.calls, "SINGBOX-RELOAD")
+		fake.mu.Unlock()
+		if sbFail {
+			return fmt.Errorf("fake sing-box reload 失败")
+		}
+		return nil
+	}
+	isNginxReload := func(c string) bool {
+		return c == "nginx -s reload" || c == "systemctl reload nginx" || c == "systemctl start nginx" ||
+			c == "rc-service nginx reload" || c == "rc-service nginx start"
+	}
+	// 返回 sing-box 重载与 nginx reload 在本轮调用里的下标（之间只允许
+	// nginx 服务状态探测类命令）。
+	check := func(from int, sbFirst bool) {
+		t.Helper()
+		fake.mu.Lock()
+		calls := append([]string(nil), fake.calls[from:]...)
+		fake.mu.Unlock()
+		sb, ng := -1, -1
+		for i, c := range calls {
+			if c == "SINGBOX-RELOAD" && sb < 0 {
+				sb = i
+			}
+			if isNginxReload(c) {
+				ng = i
+			}
+		}
+		if sb < 0 || ng < 0 {
+			t.Fatalf("应同步重载 sing-box 并 reload nginx: %v", calls)
+		}
+		if sbFirst != (sb < ng) {
+			t.Fatalf("重载顺序不对（sbFirst=%v）: %v", sbFirst, calls)
+		}
+		lo, hi := sb, ng
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		for _, c := range calls[lo+1 : hi] {
+			if strings.HasPrefix(c, "nginx -t") || strings.Contains(c, "sing-box") || strings.HasPrefix(c, "nft") {
+				t.Fatalf("两次重载之间不应夹别的工作 %q: %v", c, calls)
+			}
+		}
+	}
+	// 升级：打开 proxy_protocol，先 sing-box 后 nginx。
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	syncTrustedSource()
+	from := len(fake.calls)
+	syncSelfStealProxyForm()
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("新内核入站应下发 proxy_protocol")
+	}
+	check(from, true)
+	// 降级：关掉，先 nginx 后 sing-box。（不先跑 syncTrustedSource：它在不支持
+	// 的内核上会先把字段摘掉，这里要验证本函数自己摘字段时的顺序。）
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	from = len(fake.calls)
+	syncSelfStealProxyForm()
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("降级后入站 proxy_protocol 应摘掉")
+	}
+	check(from, false)
+	// 再升级但 sing-box 重载失败：stream 与入站字段都回到剥头形态。
+	stream := readFileString(t, lp.NginxStreamConf)
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	syncTrustedSource()
+	sbFail = true
+	syncSelfStealProxyForm()
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("sing-box 重载失败入站字段应改回")
+	}
+	if got := readFileString(t, lp.NginxStreamConf); got != stream {
+		t.Fatalf("sing-box 重载失败 stream 应回滚原样:\n%s", got)
+	}
+	sbFail = false
+	syncSelfStealProxyForm()
+	if !selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("故障解除后应对账切直连")
 	}
 }

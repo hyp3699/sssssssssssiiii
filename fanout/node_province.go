@@ -49,6 +49,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -1516,6 +1517,11 @@ func checkProvinceDBRollback(old *provinceDBState, built time.Time, v6 bool) err
 	return nil
 }
 
+// errProvinceRefreshBusy：已有一次离线库更新在跑（后台定时或别的请求）。
+// 接口据此在错误响应里带 busy:true，前端保存连接限制时可稍等重试或
+// 直接沿用已加载的本地库，不把“正在更新中”当成更新失败拦住保存。
+var errProvinceRefreshBusy = errors.New("离线分省库正在更新中，请稍候")
+
 // refreshProvinceDB 拉取最新 IPv4 + IPv6 xdb、解析校验后原子替换离线库。
 //   - IPv4 拉取/校验失败：整体刷新失败（与旧版同口径），旧库文件原样保留。
 //   - IPv4 成功、IPv6 拉取/校验失败：成功写入，但日志与状态 warning 明确
@@ -1523,7 +1529,7 @@ func checkProvinceDBRollback(old *provinceDBState, built time.Time, v6 bool) err
 //     IPv6 段表为空（IPv6 暂走在线复核）。
 func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 	if !provinceRefreshBusy.CompareAndSwap(false, true) {
-		return provinceDBStatusNow(), fmt.Errorf("离线分省库正在更新中，请稍候")
+		return provinceDBStatusNow(), errProvinceRefreshBusy
 	}
 	defer provinceRefreshBusy.Store(false)
 	provinceRefreshMu.Lock()
@@ -2051,7 +2057,8 @@ func apiNodeProvincesRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	recordOp("更新离线省库", detail, err)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "province_db": st, "province_settings": loadProvinceSettings()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "busy": errors.Is(err, errProvinceRefreshBusy),
+			"province_db": st, "province_settings": loadProvinceSettings()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "province_db": st, "province_settings": loadProvinceSettings()})

@@ -175,7 +175,7 @@ func TestQuickWriteUnitContent(t *testing.T) {
 	text := string(blob)
 	for _, want := range []string{
 		"ExecStart=" + lp.QuickBin + " tunnel",
-		"--url http://localhost:23457",
+		"--url http://127.0.0.1:23457",
 		"--logfile " + lp.QuickDir + "/cf-quick-vless-ws-1.log",
 		"Restart=always",
 	} {
@@ -1586,5 +1586,49 @@ func TestQuickSwitchStoppedUsesLegacyPath(t *testing.T) {
 	}
 	if rows[0].Active || rows[0].Domain != "" {
 		t.Errorf("没拉隧道时卡片行应该显示已停止、无域名: %+v", rows[0])
+	}
+}
+
+// v1.8.9：单元 --url 写 127.0.0.1；旧 localhost 单元两种都能解析端口，
+// 并在同步时只改写单元文件（不重启隧道、不换域名）。
+func TestQuickUnitLoopbackRewrite(t *testing.T) {
+	lp, fake := setupPanel(t)
+	writeTestNode(t, lp, "vless-ws-1.json", vlessWSSample)
+	n, _, err := loadNode("vless-ws-1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := quickUnitForNode(n)
+	path := filepath.Join(lp.QuickUnitDir, unit+".service")
+	if err := os.WriteFile(path, []byte("[Service]\nExecStart=/bin/cloudflared tunnel --url http://localhost:23457\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := quickUnitURLPort(unit); got != 23457 {
+		t.Fatalf("旧 localhost 单元应能解析端口，得 %d", got)
+	}
+	if !quickUnitUsesLocalhost(unit) {
+		t.Fatal("应识别旧 localhost 单元")
+	}
+	quickRewriteLocalhostUnits()
+	blob, _ := os.ReadFile(path)
+	if !strings.Contains(string(blob), "--url http://127.0.0.1:23457") || strings.Contains(string(blob), "localhost") {
+		t.Fatalf("旧单元应改写为 127.0.0.1:\n%s", blob)
+	}
+	if quickUnitURLPort(unit) != 23457 {
+		t.Fatal("新写法也要能解析端口")
+	}
+	for _, c := range fake.calls {
+		if strings.Contains(c, "restart") && strings.Contains(c, unit) {
+			t.Fatalf("改写单元不应重启隧道: %v", fake.calls)
+		}
+	}
+	// 端口对不上的旧单元不碰（交给改端口同步 / 诊断）
+	if err := os.WriteFile(path, []byte("[Service]\nExecStart=/bin/cloudflared tunnel --url http://localhost:9999\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	quickRewriteLocalhostUnits()
+	blob, _ = os.ReadFile(path)
+	if !strings.Contains(string(blob), "localhost:9999") {
+		t.Fatalf("端口对不上的单元不应被改写:\n%s", blob)
 	}
 }

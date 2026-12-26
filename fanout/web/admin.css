@@ -784,11 +784,16 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 /* v1.7.74：Nginx 栏去掉数量、反代站点取消常亮；「Nginx」标题与 4 个按钮
    （证书 | 测试配置 | 重载 | 反代站点）在桌面和手机窄屏都排在同一行、不换行不溢出。 */
 #pane-infra>.ngxbar{flex-wrap:nowrap;align-items:center}
+/* v1.8.9：4 个按钮收进 .ngxbtns 四等分网格，固定一行永不换行，四个按钮
+   与「反代站点」同高同 padding 同字号、等宽（列宽 = 最宽按钮，窄屏一起等比收缩）。 */
+#pane-infra>.ngxbar>.ngxbtns{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;flex:0 1 auto;min-width:0}
+#pane-infra>.ngxbar>.ngxbtns>button{min-width:0;justify-content:center;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media (max-width:640px){
   #pane-infra>.ngxbar{gap:5px}
   #pane-infra>.ngxbar>.spacer{display:none}
   #pane-infra>.ngxbar>h2{flex:none;font-size:11px}
-  #pane-infra>.ngxbar>button{flex:0 0 auto;min-width:0;min-height:32px;justify-content:center;padding:5px 7px;font-size:11.5px;white-space:nowrap}
+  #pane-infra>.ngxbar>.ngxbtns{flex:1 1 auto;gap:5px}
+  #pane-infra>.ngxbar>.ngxbtns>button{min-height:32px;padding:5px 4px;font-size:11.5px}
 }
 
 /* 国家端点小窗（v1.7.80）：盖在管理弹窗上，逐条列完整 IP */

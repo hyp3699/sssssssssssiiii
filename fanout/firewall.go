@@ -515,13 +515,14 @@ func listAllowedPorts() []allowedPort {
 		ssh[p] = true
 	}
 	var kept []allowedPort
+	cdnTags := portCDNNodeTagsAll()
 	for _, ap := range out {
 		if ssh[ap.Port] {
 			continue
 		}
 		ap.Process = combineProcess(listeners["tcp:"+strconv.Itoa(ap.Port)], listeners["udp:"+strconv.Itoa(ap.Port)], ap.TCP, ap.UDP)
 		ap.AllowedProvinces = portAllowedProvincesOf(ap.Port)
-		ap.RiskHint = portProvinceRiskHint(ap.Port, ap.Process, ap.TCPIP, ap.UDPIP)
+		ap.RiskHint = portProvinceRiskHintWith(ap.Port, ap.Process, ap.TCPIP, ap.UDPIP, cdnTags[ap.Port])
 		kept = append(kept, ap)
 	}
 	return kept
