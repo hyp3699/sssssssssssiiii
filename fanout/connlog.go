@@ -15,8 +15,9 @@ package main
 //     在线接口外发客户端 IP。
 //   - 用户名只有 clash_api 命中规则里带 auth_user= 时才有（开了用户级 IP
 //     限制等会下发 auth_user 规则）；否则留空。
-//   - 内核侧门控拒绝（sing-box 在握手时就按省份拒掉、连接根本没进连接表）
-//     这里看不到：面板目前不增量读 sing-box 日志，不记。
+//   - 内核侧门控拒绝（sing-box 在握手时就按省份 / 设备名额拒掉、连接根本
+//     没进连接表）：v1.8.9（三）起跟随 sing-box 日志记「拒绝」，见
+//     connlog_kernel.go（同一入站 + 同一 IP 每 1 分钟只记一次）。
 //
 // 端口日志：
 //   - 只有至少一个端口开了日志才干活：每 5 秒直接读 /proc/net/tcp、tcp6
@@ -26,7 +27,11 @@ package main
 //   - 按 (协议, 来源 IP:端口) 对比上一轮：新出现记「连接」，消失记「断开」
 //     + 时长。5 秒一轮，5 秒内连上又断开的短连接看不到；UDP 是 conntrack
 //     条目，断开 = 条目超时（通常空闲 30~180 秒后）。
-//   - 防火墙层地区限制丢弃的包没有连接，这里不记（drop 规则没带计数器）。
+//   - v1.8.9（三）起：nft 新连接 log（fanout-pc-<port>）逐条记「新连接」
+//     （5 秒内的短连接也有），地区限制 drop 前的限速 log（fanout-pd-<port>）
+//     记「丢弃-地区」，drop 计数器每分钟记「丢弃统计」，见 connlog_nft.go /
+//     connlog_kernel.go。新连接 log 生效时 5 秒轮询不再重复记「连接」，
+//     只记刚开启时的「在线」与「断开」。
 //
 // 存储：<user_manager>/connlog/node-<入站文件名>.log、port-<端口>.log，
 // 开关存 <user_manager>/connlog.json（默认全关）。每份日志上限 1 MiB：
@@ -244,8 +249,21 @@ func connLogEmit(path string, lines []string) {
 
 // ---- 读取 ----
 
-// connLogTail 读最新 n 行（新的在前），ip 非空时只留包含它的行。
-func connLogTail(path string, n int, ip string) (lines []string, size int64, err error) {
+// connLogDenyTags 「只看拒绝/丢弃」筛选认的标签。
+var connLogDenyTags = []string{"[拒绝]", "[踢出]", "[丢弃-地区]", "[丢弃统计]"}
+
+func connLogIsDeny(l string) bool {
+	for _, t := range connLogDenyTags {
+		if strings.Contains(l, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// connLogTail 读最新 n 行（新的在前），ip 非空时只留包含它的行，
+// denyOnly 时只留拒绝/踢出/丢弃行。
+func connLogTail(path string, n int, ip string, denyOnly bool) (lines []string, size int64, err error) {
 	mu := connLogLock(path)
 	mu.Lock()
 	blob, err := os.ReadFile(path)
@@ -262,7 +280,7 @@ func connLogTail(path string, n int, ip string) (lines []string, size int64, err
 	out := make([]string, 0, n)
 	for i := len(all) - 1; i >= 0 && len(out) < n; i-- {
 		l := all[i]
-		if l == "" || (ip != "" && !strings.Contains(l, ip)) {
+		if l == "" || (ip != "" && !strings.Contains(l, ip)) || (denyOnly && !connLogIsDeny(l)) {
 			continue
 		}
 		out = append(out, l)
@@ -666,7 +684,9 @@ func connLogPortUDPSupported() bool {
 }
 
 // connLogPortLines 一轮端口对比，返回 端口 → 行。
-func connLogPortLines(conns []portConn, ports map[int]bool, udpOK bool, now time.Time) map[int][]string {
+// quietNew：nft 新连接日志在生效（内核逐条记「新连接」，连 5 秒内的短连接
+// 都有），这里不再重复记「连接」，只跟踪起来记「断开」与时长。
+func connLogPortLines(conns []portConn, ports map[int]bool, udpOK, quietNew bool, now time.Time) map[int][]string {
 	st := &connLogPortState
 	st.Lock()
 	defer st.Unlock()
@@ -703,6 +723,8 @@ func connLogPortLines(conns []portConn, ports map[int]bool, udpOK bool, now time
 		kind := "[连接]"
 		if !st.ports[c.port] {
 			kind = "[在线]" // 刚开启记录 / 面板重启后第一轮已经在的连接
+		} else if quietNew {
+			continue
 		}
 		out[c.port] = append(out[c.port], ts+" "+kind+" "+strings.ToUpper(c.proto)+" 来源 "+
 			connLogAddr(c.ip, c.sport)+"（"+connLogPlace(c.ip)+"）")
@@ -737,8 +759,9 @@ func connLogPortLines(conns []portConn, ports map[int]bool, udpOK bool, now time
 // pollPortConnLogs 端口日志一轮：没开任何端口日志时只读一次开关文件。
 func pollPortConnLogs(now time.Time) {
 	ports := connLogEnabledPorts()
+	connLogPortKernelSync(ports)
 	if len(ports) == 0 {
-		connLogPortLines(nil, nil, false, now)
+		connLogPortLines(nil, nil, false, false, now)
 		return
 	}
 	var conns []portConn
@@ -753,7 +776,7 @@ func pollPortConnLogs(now time.Time) {
 		udpOK = true
 		conns = append(conns, parseConntrackUDP(blob, ports)...)
 	}
-	byPort := connLogPortLines(conns, ports, udpOK, now)
+	byPort := connLogPortLines(conns, ports, udpOK, connLogPortNftActive(), now)
 	keys := make([]int, 0, len(byPort))
 	for p := range byPort {
 		keys = append(keys, p)
@@ -792,21 +815,31 @@ func setNodeConnLog(file string, on bool) error {
 	if err != nil {
 		return err
 	}
+	// 内核拒绝跟随按新开关立即启停（不等下一轮 3 秒轮询）。
+	connLogNodeKernelSync(connLogEnabledNodeTags())
 	msg := "关闭记录"
+	lines := []string{}
 	if on {
 		msg = "开启记录"
+		if w := singboxLogLevelWarn(readSingboxLogConf(panelPaths().ConfDir)); w != "" {
+			lines = append(lines, connLogTime(time.Now())+" [提示] "+w)
+		}
 	}
-	connLogNoteErr(connLogAppend(path, []string{connLogTime(time.Now()) + " [" + msg + "]"}))
+	lines = append([]string{connLogTime(time.Now()) + " [" + msg + "]"}, lines...)
+	connLogNoteErr(connLogAppend(path, lines))
 	return nil
 }
 
-// setPortConnLog 开/关端口连接日志（开启只允许已放行端口）。
-func setPortConnLog(port int, on bool) error {
+// setPortConnLog 开/关端口连接日志（开启只允许已放行端口）。开关存好后
+// 对账 nft：新连接 log 链加/删该端口；有地区限制时重建 drop 规则（加/去掉
+// 限速 log 与 counter）。nft 不可用或提交失败不算开关失败（5 秒轮询照样
+// 记 TCP/UDP 连接断开），作为 warning 返回给界面明说。
+func setPortConnLog(port int, on bool) (string, error) {
 	if !validPort(port) {
-		return fmt.Errorf("端口无效: %d", port)
+		return "", fmt.Errorf("端口无效: %d", port)
 	}
 	if on && !portHasAcceptRule(port) {
-		return fmt.Errorf("端口 %d 还没放行：只能给已放行端口开连接日志", port)
+		return "", fmt.Errorf("端口 %d 还没放行：只能给已放行端口开连接日志", port)
 	}
 	connLogSetMu.Lock()
 	st := loadConnLogSettings()
@@ -818,17 +851,35 @@ func setPortConnLog(port int, on bool) error {
 	err := saveConnLogSettings(st)
 	connLogSetMu.Unlock()
 	if err != nil {
-		return err
+		return "", err
 	}
+	var warns []string
+	if !haveCmd("nft") {
+		if on {
+			warns = append(warns, "本机没有 nft 命令：新连接与地区丢弃记不了，只靠 5 秒轮询记 TCP/UDP 连接与断开")
+		}
+	} else {
+		if err := reconcileConnLogNft(); err != nil {
+			warns = append(warns, "新连接日志规则："+err.Error())
+		}
+		if err := applyPortProvLogToggle(port); err != nil {
+			warns = append(warns, "地区丢弃日志规则："+err.Error())
+		}
+	}
+	connLogPortKernelSync(connLogEnabledPorts())
 	msg := "关闭记录"
 	if on {
 		msg = "开启记录"
 		if !connLogPortUDPSupported() {
-			msg += "（本机读不到 /proc/net/nf_conntrack，只记 TCP，UDP 不记）"
+			msg += "（本机读不到 /proc/net/nf_conntrack，断开只记 TCP）"
 		}
 	}
-	connLogNoteErr(connLogAppend(connLogPortPath(port), []string{connLogTime(time.Now()) + " [" + msg + "]"}))
-	return nil
+	lines := []string{connLogTime(time.Now()) + " [" + msg + "]"}
+	for _, w := range warns {
+		lines = append(lines, connLogTime(time.Now())+" [提示] "+w)
+	}
+	connLogNoteErr(connLogAppend(connLogPortPath(port), lines))
+	return strings.Join(warns, "；"), nil
 }
 
 func clearConnLog(path string) error {
@@ -895,7 +946,7 @@ func apiConnLog(w http.ResponseWriter, r *http.Request) {
 	if n <= 0 || n > 2000 {
 		n = 300
 	}
-	lines, size, err := connLogTail(path, n, q.Get("ip"))
+	lines, size, err := connLogTail(path, n, q.Get("ip"), q.Get("only") == "deny")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读日志失败：" + err.Error()})
 		return
@@ -903,6 +954,9 @@ func apiConnLog(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"ok": true, "enabled": enabled, "lines": lines, "size": size, "max": connLogMaxBytes}
 	if kind == "port" {
 		out["udp_supported"] = connLogPortUDPSupported()
+		out["kernel"] = connLogPortKernelStatus(port)
+	} else {
+		out["kernel"] = connLogNodeKernelStatus()
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -923,14 +977,17 @@ func apiConnLogToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	target := ""
+	target, warning := "", ""
 	switch in.Kind {
 	case "node":
 		target = "节点 " + in.File
 		err = setNodeConnLog(in.File, in.Enabled)
+		if err == nil && in.Enabled {
+			warning, _ = connLogNodeKernelStatus()["warn"].(string)
+		}
 	case "port":
 		target = fmt.Sprintf("端口 %d", in.Port)
-		err = setPortConnLog(in.Port, in.Enabled)
+		warning, err = setPortConnLog(in.Port, in.Enabled)
 	default:
 		err = fmt.Errorf("kind 只能是 node 或 port")
 	}
@@ -943,7 +1000,11 @@ func apiConnLogToggle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": in.Enabled})
+	resp := map[string]any{"ok": true, "enabled": in.Enabled}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // apiConnLogClear POST {kind, file|port}

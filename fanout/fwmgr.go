@@ -461,6 +461,10 @@ func handleFwMgr(w http.ResponseWriter, r *http.Request) {
 					out += "\n端口连接地区限制对账失败：" + rerr.Error()
 					err = rerr
 				}
+				// 端口连接日志的新连接 log 链同样可能被 flush，按开关补回（失败只提示）。
+				if rerr := reconcileConnLogNft(); rerr != nil && len(connLogEnabledPorts()) > 0 {
+					out += "\n端口连接日志规则对账失败：" + rerr.Error()
+				}
 			}
 		}
 		fwBusy.Store(false)

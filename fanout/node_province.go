@@ -366,7 +366,7 @@ func setNodeProvinces(file string, provinces []string) error {
 		return rollback(err)
 	}
 	// 首次启用且本地没有离线库：后台异步拉取，不阻塞保存。
-	if len(norm) > 0 && !provinceDBCurrent().loaded {
+	if len(norm) > 0 && provinceDBFetchOnEnable && !provinceDBCurrent().loaded {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -383,6 +383,10 @@ func setNodeProvinces(file string, provinces []string) error {
 	}
 	return nil
 }
+
+// provinceDBFetchOnEnable 首次启用省份限制时是否后台拉离线库。单测关掉：
+// 那个后台协程会和后面测试里的 refreshProvinceDB 撞「正在更新中」（偶发失败）。
+var provinceDBFetchOnEnable = true
 
 // nodeProvinceLimitWarn 存量连接限制（省份白名单）的诚实警告（空 = 无）：
 // 先设了省份限制、后来开了 CDN/隧道/SNI，或内核降级/离线库缺失时，

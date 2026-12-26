@@ -33,6 +33,8 @@ class El {
   appendChild(c) { this.children.push(c); }
   insertAdjacentHTML(pos, html) { this._html += String(html); }
   addEventListener() {}
+  setAttribute(k, v) { (this.attrs || (this.attrs = {}))[k] = String(v); }
+  getAttribute(k) { return this.attrs && k in this.attrs ? this.attrs[k] : null; }
 }
 
 const els = new Map();
@@ -7807,6 +7809,26 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(body.includes('id="clogOn"') && body.includes('id="clogIP"') && body.includes('按 IP 过滤') && body.includes('class="clogpre"'),
     '弹窗有开关、IP 过滤与日志区');
   assert(el('#clogNote').textContent.includes('离线分省库') && el('#clogNote').textContent.includes('clash_api'), '节点日志说明口径');
+  // v1.8.9（三）：内核拒绝、真实客户端 IP、字节近似、节流间隔都写在提示里；标签含义一行
+  assert(el('#clogNote').textContent.includes('「拒绝」') && el('#clogNote').textContent.includes('真实客户端 IP') &&
+    el('#clogNote').textContent.includes('近似值') && el('#clogNote').textContent.includes('每 1 分钟只记一次'), '节点提示说明内核拒绝/真实 IP/字节近似/节流');
+  assert(body.includes('id="clogLegend"') && ['[连接]', '[在线]', '[断开]', '[踢出]', '[拒绝]'].every(x => body.includes(x)), '节点标签含义一行');
+  assert(body.includes('id="clogDeny"') && body.includes('只看拒绝/丢弃') && body.indexOf('id="clogIP"') < body.indexOf('id="clogDeny"'),
+    '「只看拒绝/丢弃」筛选芯片与 IP 过滤同一行');
+  assert(el('#clogWarn').style.display === 'none', '没有警告时不显示警告行');
+  // 只看拒绝/丢弃：带 only=deny 重读，再点取消
+  calls.length = 0;
+  logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576, kernel: { mode: 'journal', note: '跟随 journalctl -u sing-box', warn: 'sing-box 日志级别是 panic：ERROR 级的拒绝行会被吞掉' } };
+  await el('#clogDeny').onclick();
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&only=deny'), '芯片打开后带 only=deny');
+  assert(el('#clogDeny').classList.contains('on') && el('#clogDeny').getAttribute('aria-pressed') === 'true', '芯片高亮且 aria-pressed');
+  assert(el('#clogLines').textContent === '没有拒绝/丢弃记录', '筛选无结果明确提示');
+  assert(el('#clogWarn').style.display === '' && el('#clogWarn').textContent.includes('panic'), 'sing-box 日志级别会吞拒绝行时弹窗警告');
+  calls.length = 0;
+  logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576 };
+  await el('#clogDeny').onclick();
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500') && !el('#clogDeny').classList.contains('on') &&
+    el('#clogWarn').style.display === 'none', '再点取消筛选、警告消失');
   // 打开开关
   calls.length = 0;
   logReply = { ok: true, enabled: true, size: 2048, max: 1048576,
@@ -7861,12 +7883,28 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#connlogbox').classList.contains('open') && el('#fwmanage').classList.contains('open'), '端口日志弹窗叠在管理端口上');
   assert(el('#connlogtitle').textContent === '连接日志 · 端口 60001', '端口日志标题');
   assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500'), '按端口读日志');
-  assert(el('#clogNote').textContent.includes('UDP 不记'), '读不到 conntrack 时明说 UDP 不记');
+  assert(el('#clogNote').textContent.includes('断开只记 TCP'), '读不到 conntrack 时明说断开只记 TCP');
+  assert(el('#clogNote').textContent.includes('nft') && el('#clogNote').textContent.includes('每分钟另记一次丢弃总数'), '端口提示说明 nft 逐条记录与丢弃统计');
+  const pbody = el('#connlogbody').innerHTML;
+  assert(['[新连接]', '[丢弃-地区]', '[丢弃统计]', '[断开]'].every(x => pbody.includes(x)) && pbody.includes('只看拒绝/丢弃'), '端口标签含义一行与筛选芯片');
+  assert(!el('#clogDeny').classList.contains('on'), '换目标打开时筛选复位');
+  calls.length = 0;
+  logReply = { ok: true, enabled: true, lines: ['2026-12-26 20:00:00 [丢弃-地区] TCP 来源 8.8.8.8:5（境外）'], size: 10, max: 1048576,
+    kernel: { nft: false, note: '本机没有 nft 命令：新连接与地区丢弃记不了' } };
+  await el('#clogDeny').onclick();
+  assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500&only=deny'), '端口筛选带 only=deny');
+  assert(el('#clogLines').textContent.includes('[丢弃-地区]') && el('#clogWarn').textContent.includes('没有 nft'), '没有 nft 时弹窗明说');
+  await el('#clogDeny').onclick();
   calls.length = 0;
   el('#clogOn').checked = true;
   await el('#clogOn').onchange();
   const tgp = calls.find(([u]) => u === 'api/connlog/toggle');
   assert(tgp && tgp[1].kind === 'port' && tgp[1].port === 60001 && tgp[1].enabled === true, '端口日志开关带 port');
+  toggleReply = { ok: true, enabled: true, warning: '本机没有 nft 命令' };
+  el('#clogOn').checked = true;
+  await el('#clogOn').onchange();
+  assert(el('#toast').textContent.includes('已开启连接日志') && el('#toast').textContent.includes('没有 nft'), '开启成功但 nft 不可用时提示 warning');
+  toggleReply = { ok: true };
   ctx.fetch = realFetchLog;
   ctx.closeModal('connlogbox');
   ctx.closeModal('fwmanage');

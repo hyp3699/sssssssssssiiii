@@ -375,7 +375,22 @@ type portProvNFTEnablePlan struct {
 	chainExists   bool
 	deleteHandles []string // 独立链里该端口的旧 drop handle
 	legacyHandles []string // 旧版留在 script_input 里的 drop handle（迁移清理）
+	// logOn：该端口开了连接日志（v1.8.9 三）。每条 drop 前加一条限速 log
+	// （前缀 fanout-pd-<port>，内核日志里读），drop 本身带 counter，日志被
+	// 限速漏记时也能从计数器知道总共丢了多少包。
+	logOn bool
+	// rulesOnly：两个集合都已存在、内容不变（只是开关日志），只重建规则，
+	// 不再 flush/重填几万个 CIDR。
+	rulesOnly bool
 }
+
+// portProvLogLimit 地区丢弃日志 / 新连接日志的限速（每条规则各自一份）。
+const portProvLogLimit = "limit rate 20/second burst 40 packets"
+
+// portProvDropLogPrefix / portConnNewLogPrefix 内核日志前缀（末尾留空格，
+// 与 IN= 等字段隔开）；connlog_kernel.go 按它认行。
+func portProvDropLogPrefix(port int) string { return "fanout-pd-" + strconv.Itoa(port) + " " }
+func portConnNewLogPrefix(port int) string  { return "fanout-pc-" + strconv.Itoa(port) + " " }
 
 // buildPortProvElemLines 生成 flush set + 分块 add element 的行。
 func buildPortProvElemLines(b *strings.Builder, set string, cidrs []string) {
@@ -391,7 +406,8 @@ func buildPortProvElemLines(b *strings.Builder, set string, cidrs []string) {
 
 // buildPortProvNFTEnableScript 生成启用/更新某端口地区限制的完整 nft 事务脚本：
 // 建独立 base chain（priority -10）→ 建/填集合 → 删该端口旧 drop 规则
-// （独立链 + 旧版 script_input 残留）→ 在独立链里加 4 条 drop 规则。
+// （独立链 + 旧版 script_input 残留）→ 在独立链里加 4 条 drop 规则
+// （该端口开了连接日志时每条 drop 前多一条限速 log、drop 带 counter，共 8 条）。
 func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 	var b strings.Builder
 	if !p.chainExists {
@@ -405,16 +421,25 @@ func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 		{provSetName(false, p.port), "ipv4_addr", p.v4, p.set4Exists},
 		{provSetName(true, p.port), "ipv6_addr", p.v6, p.set6Exists},
 	} {
+		if p.rulesOnly && fam.exists {
+			continue
+		}
 		if !fam.exists {
 			fmt.Fprintf(&b, "add set inet filter %s { type %s; flags interval; auto-merge; }\n", fam.set, fam.typ)
 		}
 		buildPortProvElemLines(&b, fam.set, fam.cidrs)
 	}
+	buildPortProvRuleLines(&b, p)
+	return b.String()
+}
+
+// buildPortProvRuleLines 删该端口旧规则并按 logOn 加 4 条（或 8 条）新规则。
+func buildPortProvRuleLines(b *strings.Builder, p portProvNFTEnablePlan) {
 	for _, h := range p.deleteHandles {
-		fmt.Fprintf(&b, "delete rule inet filter %s handle %s\n", portProvChain, h)
+		fmt.Fprintf(b, "delete rule inet filter %s handle %s\n", portProvChain, h)
 	}
 	for _, h := range p.legacyHandles {
-		fmt.Fprintf(&b, "delete rule inet filter script_input handle %s\n", h)
+		fmt.Fprintf(b, "delete rule inet filter script_input handle %s\n", h)
 	}
 	comment := provRuleComment(p.port)
 	for _, fam := range []struct {
@@ -424,11 +449,17 @@ func buildPortProvNFTEnableScript(p portProvNFTEnablePlan) string {
 		{provSetName(true, p.port), "ip6"},
 	} {
 		for _, proto := range []string{"tcp", "udp"} {
-			fmt.Fprintf(&b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
+			if p.logOn {
+				fmt.Fprintf(b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d %s log prefix \"%s\" level info comment \"%s\"\n",
+					portProvChain, fam.kw, fam.set, proto, p.port, portProvLogLimit, portProvDropLogPrefix(p.port), comment)
+				fmt.Fprintf(b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d counter drop comment \"%s\"\n",
+					portProvChain, fam.kw, fam.set, proto, p.port, comment)
+				continue
+			}
+			fmt.Fprintf(b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d drop comment \"%s\"\n",
 				portProvChain, fam.kw, fam.set, proto, p.port, comment)
 		}
 	}
-	return b.String()
 }
 
 // buildPortProvRuleDeleteScript 只删该端口地区限制的 drop 规则
@@ -487,11 +518,85 @@ func applyPortProvincesNft(port int, norm []string) ([]string, error) {
 		chainExists:   nftPortProvChainExists(),
 		deleteHandles: nftPortProvRuleHandles(port),
 		legacyHandles: nftPortProvLegacyHandles(port),
+		logOn:         connLogEnabledPorts()[port],
 	}
 	if err := applyNftScript(buildPortProvNFTEnableScript(plan)); err != nil {
 		return nil, err
 	}
 	return warnings, nil
+}
+
+// applyPortProvLogToggle 端口连接日志开/关后，按新开关重建该端口地区限制
+// 规则（加/去掉限速 log 与 counter）。没有地区限制什么都不做；两个集合
+// 都在时只重建规则（不重填几万个 CIDR），否则走完整重建。成功后持久化。
+func applyPortProvLogToggle(port int) error {
+	if !haveCmd("nft") {
+		return nil
+	}
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
+	norm := portAllowedProvincesOf(port)
+	if len(norm) == 0 {
+		return nil
+	}
+	ex4, ex6 := nftSetExists(provSetName(false, port)), nftSetExists(provSetName(true, port))
+	if ex4 && ex6 && nftPortProvChainExists() {
+		plan := portProvNFTEnablePlan{
+			port: port, set4Exists: true, set6Exists: true, chainExists: true, rulesOnly: true,
+			deleteHandles: nftPortProvRuleHandles(port),
+			legacyHandles: nftPortProvLegacyHandles(port),
+			logOn:         connLogEnabledPorts()[port],
+		}
+		if err := applyNftScript(buildPortProvNFTEnableScript(plan)); err != nil {
+			return err
+		}
+	} else if _, err := applyPortProvincesNft(port, norm); err != nil {
+		return err
+	}
+	return saveNftRules()
+}
+
+// portProvRulesMatch 核对独立链里某端口规则（nft -a list 的行，已按
+// comment 筛过）与日志开关是否一致：关 = 4 条 drop、无 log 无 counter；
+// 开 = 4 条限速 log + 4 条带 counter 的 drop。
+func portProvRulesMatch(lines []string, logOn bool) bool {
+	logs, counters := 0, 0
+	for _, l := range lines {
+		if strings.Contains(l, `log prefix "fanout-pd-`) {
+			logs++
+		}
+		if strings.Contains(l, " counter ") {
+			counters++
+		}
+	}
+	if logOn {
+		return len(lines) == 8 && logs == 4 && counters == 4
+	}
+	return len(lines) == 4 && logs == 0 && counters == 0
+}
+
+// nftPortProvRuleLines 独立链里带该端口 comment 的规则原文行。
+func nftPortProvRuleLines(port int) []string {
+	if !haveCmd("nft") || port <= 0 {
+		return nil
+	}
+	out, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", portProvChain)
+	if err != nil {
+		return nil
+	}
+	return portProvLinesOf(out, port)
+}
+
+// portProvLinesOf 从 nft list 输出里挑出某端口（comment 精确匹配）的规则行。
+func portProvLinesOf(listing string, port int) []string {
+	marker := `comment "` + provRuleComment(port) + `"`
+	var lines []string
+	for _, line := range strings.Split(listing, "\n") {
+		if strings.Contains(line, marker) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 // removePortProvincesNft 清掉某端口的地区限制 drop 规则与集合（只动内核，
@@ -723,7 +828,7 @@ func portProvinceKernelInSync() bool {
 		if err != nil || !validPort(port) {
 			continue
 		}
-		if len(nftPortProvRuleHandles(port)) != 4 ||
+		if !portProvRulesMatch(nftPortProvRuleLines(port), connLogEnabledPorts()[port]) ||
 			!nftSetExists(provSetName(false, port)) || !nftSetExists(provSetName(true, port)) {
 			return false
 		}

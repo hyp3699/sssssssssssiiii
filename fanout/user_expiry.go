@@ -1744,6 +1744,9 @@ func pollIPLimits() bool {
 	// 连接日志（connlog.go）复用这一轮拉到的连接表：只有开了日志的节点
 	// 才有 tag，没开任何节点日志时为空，不多做一点事。
 	logTags := connLogEnabledNodeTags()
+	// 内核拒绝（sing-box 握手阶段按省份/名额拒掉）只能从 sing-box 日志里看：
+	// 有节点开日志才跟随，没有就停（connlog_kernel.go）。
+	connLogNodeKernelSync(logTags)
 	if !limitsOn && len(logTags) == 0 {
 		connLogNodeReset()
 		return false
@@ -1927,6 +1930,10 @@ func startUserLimitLoop() {
 			if err := reconcilePortProvinceNft(); err != nil {
 				log.Printf("端口连接地区限制启动对账失败: %v", err)
 			}
+			// 端口连接日志的新连接 log 链：按开关重建/删除。
+			if err := reconcileConnLogNft(); err != nil {
+				log.Printf("端口连接日志 nft 规则启动对账失败: %v", err)
+			}
 			minute := time.NewTicker(time.Minute)
 			poll := time.NewTicker(ipPollInterval)
 			portLog := time.NewTicker(connLogPortInterval)
@@ -1943,6 +1950,12 @@ func startUserLimitLoop() {
 					syncSelfStealProxyForm()
 					maybeAutoRefreshProvinceDB()
 					maybeReconcilePortProvinceNft()
+					if len(connLogEnabledPorts()) > 0 && haveCmd("nft") {
+						if err := reconcileConnLogNft(); err != nil {
+							log.Printf("端口连接日志 nft 规则对账失败: %v", err)
+						}
+						connLogPortDropStats(now)
+					}
 				case <-poll.C:
 					pollIPLimits()
 				case now := <-portLog.C:

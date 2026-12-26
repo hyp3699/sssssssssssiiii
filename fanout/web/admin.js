@@ -698,7 +698,7 @@ document.addEventListener('click', async e => {
 
 // ================= 连接日志（v1.8.9，/api/connlog） =================
 // 节点卡片「日志」与已放行端口「管理端口」标题栏右侧「日志」共用一个弹窗 #connlogbox：
-// 开关、刷新、清空、按 IP 过滤，日志新的在前、等宽可滚动。每个节点 / 端口
+// 开关、刷新、清空、按 IP 过滤、「只看拒绝/丢弃」，日志新的在前、等宽可滚动。每个节点 / 端口
 // 日志最多 1 MiB，超了自动丢最旧的一半。
 var connLogCur = null;
 var connLogSeq = 0;
@@ -716,39 +716,70 @@ function connLogSizeText(size, max){
 }
 function connLogNoteText(t, d){
   if(t.kind === 'port'){
-    return '每 5 秒查一次本机连接表：记录 TCP 连接/断开' + (d && d.udp_supported === false
-      ? '；本机读不到 conntrack，UDP 不记'
-      : '与 UDP 会话（UDP 断开 = conntrack 条目超时）')
-      + '。5 秒内连上又断开的短连接看不到，被防火墙地区限制丢弃的包不在这里。';
+    return '新连接与地区限制丢弃由 nft 规则写内核日志逐条记录（每秒最多 20 条，同一来源端口的重复丢弃 30 秒只记一条），每分钟另记一次丢弃总数；断开与时长靠每 5 秒查一次连接表'
+      + (d && d.udp_supported === false
+        ? '（本机读不到 conntrack，断开只记 TCP）'
+        : '（UDP 断开 = conntrack 条目超时）')
+      + '。只管直达本机的连接，Docker 端口映射不经过这里。';
   }
-  return '每 3 秒随连接限制轮询记录：连接、断开（时长与最后一次轮询的上下行字节）、被面板踢出及原因。来源地只查离线分省库；内核握手阶段直接拒绝的连接不在这里。开启需要 sing-box clash_api（没开会自动补开）。';
+  return '每 3 秒随连接限制轮询记录连接、断开（时长；上下行字节是最后一次轮询值，为近似值）与被面板踢出及原因。sing-box 握手时按省份 / 设备名额直接拒绝的连接从 sing-box 日志读成「拒绝」（同一 IP 每 1 分钟只记一次）；CDN / 隧道 / SNI 节点这里的来源已是还原后的真实客户端 IP，能直接看出地区限制是否生效。来源地只查离线分省库。开启需要 sing-box clash_api（没开会自动补开）。';
 }
+// 各标签含义（一行）
+function connLogLegendText(t){
+  return t.kind === 'port'
+    ? '[新连接] 放进来的新连接 · [丢弃-地区] 被地区限制丢弃 · [丢弃统计] 每分钟丢弃总数 · [在线] 开启时已在线 · [断开] 连接消失及时长'
+    : '[连接] 新连上 · [在线] 开启时已在线 · [断开] 断开及时长 · [踢出] 面板断开及原因 · [拒绝] sing-box 握手时拒绝（省份/境外/设备名额）';
+}
+// 内核侧读取的警告：节点 = sing-box 日志级别 / 读不到日志；端口 = 没有 nft / 规则提交失败。
+function connLogWarnText(t, d){
+  const k = (d && d.kernel) || {};
+  if(t.kind === 'port') return k.note ? '⚠ ' + k.note : '';
+  const parts = [];
+  if(k.warn) parts.push(k.warn);
+  if(k.mode === 'none' && k.note) parts.push(k.note);
+  return parts.length ? '⚠ ' + parts.join('；') : '';
+}
+var connLogDenyOnly = false;
 function connLogBodyHTML(t){
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0">'
     + '<label class="chk clogon"><input type="checkbox" id="clogOn"> 记录连接日志</label>'
     + '<div class="hintline" id="clogStat"></div>'
     + '<div class="hintline" id="clogNote">' + esc(connLogNoteText(t, null)) + '</div>'
-    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）"></div>'
+    + '<div class="hintline cloglegend" id="clogLegend">' + esc(connLogLegendText(t)) + '</div>'
+    + '<div class="hintline clogwarn" id="clogWarn" style="display:none"></div>'
+    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）">'
+    + '<button type="button" class="clogchip" id="clogDeny" aria-pressed="false">只看拒绝/丢弃</button></div>'
     + '</div>'
     + '<pre class="clogpre" id="clogLines">读取中…</pre>';
 }
 function renderConnLogLines(d){
   const lines = (d && d.lines) || [];
   const ip = ($('#clogIP').value || '').trim();
-  $('#clogLines').textContent = lines.length ? lines.join('\n') : (ip ? '没有匹配 ' + ip + ' 的记录' : '还没有记录');
+  let empty = '还没有记录';
+  if(ip) empty = '没有匹配 ' + ip + ' 的' + (connLogDenyOnly ? '拒绝/丢弃' : '') + '记录';
+  else if(connLogDenyOnly) empty = '没有拒绝/丢弃记录';
+  $('#clogLines').textContent = lines.length ? lines.join('\n') : empty;
+}
+function setConnLogDeny(on){
+  connLogDenyOnly = !!on;
+  const b = $('#clogDeny');
+  if(b){ b.classList.toggle('on', connLogDenyOnly); b.setAttribute('aria-pressed', connLogDenyOnly ? 'true' : 'false'); }
 }
 async function loadConnLog(){
   const t = connLogCur; if(!t) return;
   const seq = ++connLogSeq;
   const ip = ($('#clogIP').value || '').trim();
   let d;
-  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (ip ? '&ip=' + encodeURIComponent(ip) : '')); }
+  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (ip ? '&ip=' + encodeURIComponent(ip) : '') + (connLogDenyOnly ? '&only=deny' : '')); }
   catch(e){ d = {error: String((e && e.message) || e)}; }
   if(seq !== connLogSeq || connLogCur !== t) return; // 已切到别的目标 / 有更新的请求
   if(d.error){ $('#clogLines').textContent = '读取失败：' + d.error; return; }
   $('#clogOn').checked = !!d.enabled;
   $('#clogStat').textContent = (d.enabled ? '正在记录 · ' : '未开启记录 · ') + connLogSizeText(d.size, d.max);
   $('#clogNote').textContent = connLogNoteText(t, d);
+  const warn = connLogWarnText(t, d);
+  $('#clogWarn').textContent = warn;
+  $('#clogWarn').style.display = warn ? '' : 'none';
   renderConnLogLines(d);
 }
 function openConnLog(t){
@@ -756,11 +787,13 @@ function openConnLog(t){
   $('#connlogtitle').textContent = '连接日志 · ' + (t.kind === 'port' ? '端口 ' + t.port : (t.title || t.file));
   $('#connlogbody').innerHTML = connLogBodyHTML(t);
   $('#clogIP').value = '';
+  setConnLogDeny(false);
+  $('#clogDeny').onclick = () => { setConnLogDeny(!connLogDenyOnly); return loadConnLog(); };
   $('#clogOn').onchange = async () => {
     const on = !!$('#clogOn').checked;
     const r = await postJSON('/api/connlog/toggle', Object.assign(connLogTargetBody(t), {enabled: on}));
     if(r && r.error){ $('#clogOn').checked = !on; toast(r.error, true); return; }
-    toast(on ? '已开启连接日志' : '已关闭连接日志（已有记录保留，可清空）');
+    toast((on ? '已开启连接日志' : '已关闭连接日志（已有记录保留，可清空）') + (r && r.warning ? '；注意：' + r.warning : ''), !!(r && r.warning));
     loadConnLog();
   };
   $('#clogIP').onkeydown = e => { if(e && e.key === 'Enter') loadConnLog(); };

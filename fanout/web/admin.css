@@ -893,8 +893,12 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 #connlogbox .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column}
 #connlogbox .sheet .foot{border-radius:0 0 10px 10px}
 #connlogbox .clogon{min-height:36px;font-size:13px;font-weight:600}
-#connlogbox .clogfilter{margin-top:8px}
-#connlogbox .clogfilter input{width:100%;min-height:36px;font-size:14px}
+#connlogbox .clogfilter{margin-top:8px;display:flex;gap:8px;align-items:center;min-width:0}
+#connlogbox .clogfilter input{width:100%;flex:1 1 auto;min-width:0;min-height:36px;font-size:14px}
+#connlogbox .cloglegend{font-size:11.5px;opacity:.85}
+#connlogbox .clogwarn{color:var(--warn,#e0a030)}
+#connlogbox .clogchip{flex:none;min-height:36px;padding:4px 12px;border-radius:18px;border:1px solid var(--line);background:transparent;color:var(--text);font-size:12.5px;white-space:nowrap;cursor:pointer}
+#connlogbox .clogchip.on{background:var(--accent,#3b82f6);border-color:var(--accent,#3b82f6);color:#fff}
 #connlogbox .clogpre{flex:1 1 auto;min-height:180px;margin:10px 0 0;padding:8px 10px;background:#0e1116;border:1px solid var(--line);border-radius:8px;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;white-space:pre;overflow:auto;-webkit-overflow-scrolling:touch;color:var(--text)}
 /* 管理端口标题栏右侧「日志」按钮：和标题同一行、靠右，紧挨关闭图标 */
@@ -907,6 +911,7 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
   #connlogbox .sheet .foot{border-radius:0 0 12px 12px}
   #connlogbox .clogpre{font-size:11px;min-height:50vh}
   #connlogbox .clogfilter input{font-size:16px}
+  #connlogbox .clogchip{min-height:38px;padding:4px 10px;font-size:12px}
   .card .nacts{gap:5px}
   .card .nacts button{padding:4px 8px}
 }
