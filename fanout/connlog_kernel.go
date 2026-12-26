@@ -422,6 +422,8 @@ func handleSingboxLogLine(line string, now time.Time) {
 	if !ok {
 		return
 	}
+	// 边缘来源证据（设限制时判「流量明显经 CDN」用），不看日志开关。
+	noteProxyEdgeSource(r.inbound, r.ip, now)
 	tags := connLogNodeTags()
 	if len(tags) == 0 || (r.inbound != "" && tags[r.inbound] == "") {
 		return
@@ -438,7 +440,8 @@ func handleSingboxLogLine(line string, now time.Time) {
 	text := connLogTime(now) + " " + kernelRejectLine(r)
 	for _, f := range files {
 		if path, err := connLogNodePath(f); err == nil {
-			connLogEmit(path, []string{text})
+			// 来源是 CF 边缘 / 非隧道节点回环：真实 IP 没还原，行尾明说。
+			connLogEmit(path, []string{text + connLogSourceHint(r.ip, f, now)})
 		}
 	}
 }

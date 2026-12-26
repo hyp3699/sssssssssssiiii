@@ -347,9 +347,9 @@ func trustedXFFReady() bool { return kernelHas("trusted_x_forwarded_for") }
 
 // trustedSourceReady 看内核支不支持 trusted_source_header /
 // trusted_source_peers：只有 TCP 对端落在 peers 网段内才采信
-// CF-Connecting-IP 头还原真实 IP。支持时 CDN / 隧道节点改下发
-// 这两个字段（摘掉旧 trusted_x_forwarded_for 布尔）并解禁 IP
-// 限制；不支持（旧内核）保持旧布尔还原日志 IP，IP 限制仍禁用
+// CF-Connecting-IP 头还原真实 IP。支持时所有传输带得了字段的
+// 节点都下发这两个字段（peers=CF 官方段，隧道再加回环；摘掉旧
+// trusted_x_forwarded_for 布尔），CDN / 隧道节点解禁 IP 限制；不支持（旧内核）保持旧布尔还原日志 IP，IP 限制仍禁用
 // ——旧布尔无对端校验，直连流量也能伪造头绕过限制。
 func trustedSourceReady() bool { return kernelHas("trusted_source_header") }
 

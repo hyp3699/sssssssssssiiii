@@ -398,7 +398,7 @@ func rebuildNodeLinkFile(oldNode *node, file string) (*node, error) {
 }
 
 // isPreservedLinkLine 判断一行链接是不是 CDN / 隧道链接：
-// CDN 行备注含 _cdn；固定隧道行备注含 Tunnel-；临时隧道行按
+// CDN 行备注含 _cdn（或 isCDNRemark 认的 -cdn / CDN 写法）；固定隧道行备注含 Tunnel-；临时隧道行按
 // quickTunnelKey 认（备注含“临时隧道”或 QuickTunnel-）。这些行的 sni
 // 是 CDN / 隧道域名，与源站证书无关，换证书时原样保留。
 func isPreservedLinkLine(line string) bool {
@@ -410,7 +410,7 @@ func isPreservedLinkLine(line string) bool {
 	if sl.Scheme == "vmess" {
 		frag = str(sl.Vmess["ps"])
 	}
-	if strings.Contains(frag, "_cdn") || strings.Contains(frag, "Tunnel-") {
+	if strings.Contains(frag, "_cdn") || strings.Contains(frag, "Tunnel-") || isCDNRemark(frag) {
 		return true
 	}
 	if _, ok := quickTunnelKey(sl); ok {

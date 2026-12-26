@@ -154,9 +154,10 @@ func TestPythonSyncConnIPLimitFields(t *testing.T) {
 	}
 }
 
-// 真实 IP 还原下发判定：新内核 CDN 给 CF 官方段、隧道给回环、
-// 两样都有取并集；中间版退旧布尔；再旧什么都不下发；直连
-// 永远不下发。非专用 Quick 靠链接备注「临时隧道-」认。
+// 真实 IP 还原下发判定：新内核所有节点都给 CF 官方段（不看 CDN
+// 识别），隧道再并上回环；非隧道节点绝不带回环；中间版只有识别
+// 出的 CDN/隧道退旧布尔、直连不下；再旧什么都不下发。非专用
+// Quick 靠链接备注「临时隧道-」认。
 func TestNodeTrustedSourcePlan(t *testing.T) {
 	lp, _ := setupPanel(t)
 	cdn := &node{Kind: "vless-ws", Transport: "ws", CDNDomains: []string{"cdn.example.com"}}
@@ -187,10 +188,11 @@ func TestNodeTrustedSourcePlan(t *testing.T) {
 			t.Errorf("CDN peers 缺官方段 %s", want)
 		}
 	}
+	cfJoined := strings.Join(cloudflareTrustedPeers(), ",")
 	for name, n := range map[string]*node{"固定隧道": tunnel, "专用Quick": quick, "非专用Quick": quickLink} {
 		plan = nodeTrustedSourcePlan(n)
-		if strings.Join(plan.peers, ",") != "127.0.0.1/32,::1/128" || plan.legacy {
-			t.Errorf("%s peers 应只有回环: %+v", name, plan)
+		if strings.Join(plan.peers, ",") != cfJoined+",127.0.0.1/32,::1/128" || plan.legacy {
+			t.Errorf("%s peers 应是 CF 段 + 回环: %+v", name, plan)
 		}
 	}
 	plan = nodeTrustedSourcePlan(both)
@@ -198,8 +200,13 @@ func TestNodeTrustedSourcePlan(t *testing.T) {
 	if !strings.Contains(joined, "173.245.48.0/20") || !strings.Contains(joined, "127.0.0.1/32") {
 		t.Errorf("CDN+隧道 peers 应取并集: %v", plan.peers)
 	}
-	if plan = nodeTrustedSourcePlan(direct); len(plan.peers) != 0 || plan.legacy {
-		t.Errorf("直连节点不应下发还原字段: %+v", plan)
+	// 直连（没识别成 CDN）节点也给 CF 段、但不带回环：用户手动套
+	// CF 或链接备注对不上时照样能还原，非隧道不采信回环转来的头。
+	if plan = nodeTrustedSourcePlan(direct); strings.Join(plan.peers, ",") != cfJoined || plan.legacy {
+		t.Errorf("直连节点新内核应只下发 CF 段: %+v", plan)
+	}
+	if plan = nodeTrustedSourcePlan(cdn); strings.Contains(strings.Join(plan.peers, ","), "127.0.0.1") {
+		t.Errorf("CDN（非隧道）节点不应带回环: %v", plan.peers)
 	}
 	// 中间版（只有旧布尔）：退旧布尔，不下发新字段。
 	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
@@ -207,6 +214,9 @@ func TestNodeTrustedSourcePlan(t *testing.T) {
 		if plan = nodeTrustedSourcePlan(n); !plan.legacy || len(plan.peers) != 0 {
 			t.Errorf("中间版应退旧布尔: %+v", plan)
 		}
+	}
+	if plan = nodeTrustedSourcePlan(direct); plan.legacy || len(plan.peers) != 0 {
+		t.Errorf("中间版直连节点不应下旧布尔（无对端校验）: %+v", plan)
 	}
 	// 再旧（连布尔都没有）：什么都不下发。
 	writeFakeKernel(t, lp, "bandwidth-limiter")
@@ -336,12 +346,13 @@ func TestSyncTrustedSourceReconcile(t *testing.T) {
 		t.Errorf("CDN 节点应补新字段（CF 段 peers、无旧布尔）: %s", got)
 	}
 	if got = read("vless-ws-3.json"); !strings.Contains(got, `"127.0.0.1/32"`) ||
-		strings.Contains(got, "173.245.48.0/20") {
-		t.Errorf("非专用 Quick 应补回环 peers: %s", got)
+		!strings.Contains(got, "173.245.48.0/20") {
+		t.Errorf("非专用 Quick 应补 CF 段 + 回环 peers: %s", got)
 	}
-	if got = read("vless-ws-2.json"); strings.Contains(got, "trusted_") ||
-		strings.Contains(got, "proxy_protocol") {
-		t.Errorf("直连节点手改字段应摘干净: %s", got)
+	if got = read("vless-ws-2.json"); strings.Contains(got, "0.0.0.0/0") ||
+		strings.Contains(got, "proxy_protocol") || strings.Contains(got, "127.0.0.1") ||
+		!strings.Contains(got, `"173.245.48.0/20"`) {
+		t.Errorf("直连 ws 节点手改 peers/proxy_protocol 应改回面板口径（CF 段、无回环）: %s", got)
 	}
 	if nodeIPLimitOf("vless-ws-1.json") != 2 {
 		t.Error("对账不应动存量 IP 限制记录")
@@ -360,14 +371,22 @@ func TestSyncTrustedSourceReconcile(t *testing.T) {
 		strings.Contains(got, "trusted_x_forwarded_for") {
 		t.Errorf("升级后应回新字段: %s", got)
 	}
-	// 关 CDN 后对账摘掉。
+	// 中间版内核下直连节点不该有旧布尔（降级时摘干净）。
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	syncTrustedSource()
+	if got = read("vless-ws-2.json"); strings.Contains(got, "trusted_") {
+		t.Errorf("中间版直连节点应摘干净: %s", got)
+	}
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	// 关 CDN 后新内核仍保留 CF 段（直连同口径），旧布尔不出现。
 	if err := os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"),
 		[]byte("vless://11111111-2222-3333-4444-555555555555@example.com:23456#vless-ws-1\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	syncTrustedSource()
-	if got = read("vless-ws-1.json"); strings.Contains(got, "trusted_") {
-		t.Errorf("关 CDN 后应摘掉还原字段: %s", got)
+	if got = read("vless-ws-1.json"); !strings.Contains(got, "trusted_source_header") ||
+		strings.Contains(got, "trusted_x_forwarded_for") || strings.Contains(got, "127.0.0.1") {
+		t.Errorf("关 CDN 后新内核应保留 CF 段（无回环）: %s", got)
 	}
 }
 

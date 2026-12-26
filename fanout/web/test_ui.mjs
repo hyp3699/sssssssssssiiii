@@ -158,6 +158,11 @@ assert(qSheet.indexOf('设备连接数量') < qSheet.indexOf('nact3') &&
   qSheet.includes('id="nPortOpen"') && qSheet.includes('id="nFwOpen"') && qSheet.includes('id="nProvOpen"') &&
   (qSheet.match(/id="nProvOpen"/g) || []).length === 1,
   '临时隧道设备连接数量下面有修改端口/端口管理/连接限制三按钮，连接限制只有一个');
+{
+  const mq = qSheet.match(/<div class="nact3">([\s\S]*?)<\/div>/);
+  const ql = mq ? [...mq[1].matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(x => x[1]) : [];
+  assert(ql.join('|') === '修改端口|端口管理|连接限制', '临时隧道三按钮同一行顺序：修改端口 / 端口管理 / 连接限制');
+}
 const rSheet = ctx.nodeSheetHTML(ctx.nodesState.nodes[0], '{}');
 assert(!rSheet.includes('nQuickStart'), '普通节点面板里没有 cf隧道');
 assert(el('#qcount').textContent.includes('1'), 'cf隧道单独一栏');
@@ -7408,19 +7413,25 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     port: 24443, users: [{ name: 'u1', uuid: 'x' }], tls: true, port_ok: { tcp: true, udp: false },
     cdn_domains: [], quick: false, links: [], allowed_provinces: ['广东', '浙江'] };
   const sh = ctx.nodeSheetHTML(wsNode2, '{}');
-  const m = sh.match(/<div class="nact2">([\s\S]*?)<\/div>/);
-  assert(!!m, '普通节点弹窗有 nact2 两按钮容器');
+  const m = sh.match(/<div class="nact3">([\s\S]*?)<\/div>/);
+  assert(!!m && !sh.includes('nact2'), '普通节点弹窗也是 nact3 三按钮容器（不再有 nact2）');
   const btnLabels = m ? [...m[1].matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(x => x[1]) : [];
-  assert(btnLabels.length === 2 && btnLabels[0] === '修改端口' && btnLabels[1] === '端口管理',
-    '普通节点下面一行：修改端口 / 端口管理');
+  assert(btnLabels.length === 3 && btnLabels.join('|') === '修改端口|端口管理|连接限制',
+    '普通节点下面一行固定三按钮：修改端口 / 端口管理 / 连接限制');
   assert(m && !m[1].includes('端口放行'), '中间按钮不叫「端口放行」，已改叫「端口管理」');
   assert(sh.includes('id="nPortOpen"') && sh.includes('id="nFwOpen"') && sh.includes('id="nProvOpen"'), '三个按钮 id 齐全');
   {
     const mRow = sh.match(/<div class="rowbtn iplimitrow"[^>]*>([\s\S]*?)<\/div>/);
     assert(!!mRow && mRow[1].indexOf('id="nIPLimit"') < mRow[1].indexOf('id="nIPLimitSave"') &&
-      mRow[1].indexOf('id="nIPLimitSave"') < mRow[1].indexOf('id="nProvOpen"') &&
-      (sh.match(/id="nProvOpen"/g) || []).length === 1,
-      '普通节点连接限制在设备连接数量同行右边且只有一个');
+      !mRow[1].includes('nProvOpen') && (sh.match(/id="nProvOpen"/g) || []).length === 1,
+      '普通节点连接限制不在设备连接数量行，全卡只有一个');
+    // 被禁用（存量/无存量）两种设备行同样不带连接限制
+    for (const extra of [{ ip_limit_block: 'x', ip_limit: 2 }, { ip_limit_block: 'x' }]) {
+      const s2 = ctx.nodeSheetHTML(Object.assign({}, wsNode2, extra), '{}');
+      const m2 = s2.match(/<div class="nact3">([\s\S]*?)<\/div>/);
+      assert((s2.match(/id="nProvOpen"/g) || []).length === 1 && !!m2 && m2[1].includes('id="nProvOpen"'),
+        '设备行禁用时连接限制仍只在三按钮行、只有一个');
+    }
   }
   assert(sh.includes('连接限制：仅允许 ' + '广东、浙江'), '启用连接限制时弹窗显示省份摘要');
   const shNoProv = ctx.nodeSheetHTML(Object.assign({}, wsNode2, { allowed_provinces: [] }), '{}');
@@ -7435,13 +7446,12 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
 
   // CSS：三按钮严格一行三等分不换行（grid 3 列 + nowrap + 窄屏适配）
   const cssProv = fs.readFileSync('web/admin.css', 'utf8');
-  assert(cssProv.includes('.nact2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}') &&
-    cssProv.includes('.nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}'),
-    '两/三按钮 grid 等分一行');
-  assert(/\.nact2>button,\.nact3>button\{[\s\S]*?min-width:0;[\s\S]*?white-space:nowrap/.test(cssProv), '按钮 min-width:0 + nowrap 不换行不溢出');
+  assert(cssProv.includes('.nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}') &&
+    !cssProv.includes('.nact2'), '三按钮 grid 三等分一行，不再有 nact2');
+  assert(/\.nact3>button\{[\s\S]*?min-width:0;[\s\S]*?white-space:nowrap/.test(cssProv), '按钮 min-width:0 + nowrap 不换行不溢出');
   assert(cssProv.includes('.iplimitrow{flex-wrap:nowrap}') && cssProv.includes('.iplimitrow>input{flex:1;min-width:0}'),
     '设备连接数量行 nowrap，输入框可收缩');
-  assert(/@media \(max-width:380px\)\{[\s\S]*?\.nact2,\.nact3,\.nextrow,\.iplimitrow\{gap:6px\}/.test(cssProv),
+  assert(/@media \(max-width:380px\)\{[\s\S]*?\.nact3,\.nextrow,\.iplimitrow\{gap:6px\}/.test(cssProv),
     '窄屏（≤380px）收紧间距防溢出');
 
   // 卡片短角标：单省 / 多省
@@ -7808,11 +7818,9 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   const body = el('#connlogbody').innerHTML;
   assert(body.includes('id="clogOn"') && body.includes('id="clogIP"') && body.includes('按 IP 过滤') && body.includes('class="clogpre"'),
     '弹窗有开关、IP 过滤与日志区');
-  assert(el('#clogNote').textContent.includes('离线分省库') && el('#clogNote').textContent.includes('clash_api'), '节点日志说明口径');
-  // v1.8.9（三）：内核拒绝、真实客户端 IP、字节近似、节流间隔都写在提示里；标签含义一行
-  assert(el('#clogNote').textContent.includes('「拒绝」') && el('#clogNote').textContent.includes('真实客户端 IP') &&
-    el('#clogNote').textContent.includes('近似值') && el('#clogNote').textContent.includes('每 1 分钟只记一次'), '节点提示说明内核拒绝/真实 IP/字节近似/节流');
-  assert(body.includes('id="clogLegend"') && ['[连接]', '[在线]', '[断开]', '[踢出]', '[拒绝]'].every(x => body.includes(x)), '节点标签含义一行');
+  // 用户要求：去掉长说明段与标签图例，只留有问题时的短警告
+  assert(!body.includes('clogNote') && !body.includes('clogLegend') && !body.includes('每 3 秒随连接限制轮询') &&
+    !body.includes('[连接] 新连上'), '节点日志弹窗没有长说明与标签图例');
   assert(body.includes('id="clogDeny"') && body.includes('只看拒绝/丢弃') && body.indexOf('id="clogIP"') < body.indexOf('id="clogDeny"'),
     '「只看拒绝/丢弃」筛选芯片与 IP 过滤同一行');
   assert(el('#clogWarn').style.display === 'none', '没有警告时不显示警告行');
@@ -7883,10 +7891,10 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#connlogbox').classList.contains('open') && el('#fwmanage').classList.contains('open'), '端口日志弹窗叠在管理端口上');
   assert(el('#connlogtitle').textContent === '连接日志 · 端口 60001', '端口日志标题');
   assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500'), '按端口读日志');
-  assert(el('#clogNote').textContent.includes('断开只记 TCP'), '读不到 conntrack 时明说断开只记 TCP');
-  assert(el('#clogNote').textContent.includes('nft') && el('#clogNote').textContent.includes('每分钟另记一次丢弃总数'), '端口提示说明 nft 逐条记录与丢弃统计');
+  assert(el('#clogWarn').textContent.includes('断开只记 TCP') && el('#clogWarn').style.display !== 'none', '读不到 conntrack 时短警告明说断开只记 TCP');
   const pbody = el('#connlogbody').innerHTML;
-  assert(['[新连接]', '[丢弃-地区]', '[丢弃统计]', '[断开]'].every(x => pbody.includes(x)) && pbody.includes('只看拒绝/丢弃'), '端口标签含义一行与筛选芯片');
+  assert(!pbody.includes('clogNote') && !pbody.includes('clogLegend') && !pbody.includes('[丢弃统计] 每分钟') &&
+    pbody.includes('只看拒绝/丢弃'), '端口日志弹窗也没有长说明与图例，只留筛选芯片');
   assert(!el('#clogDeny').classList.contains('on'), '换目标打开时筛选复位');
   calls.length = 0;
   logReply = { ok: true, enabled: true, lines: ['2026-12-26 20:00:00 [丢弃-地区] TCP 来源 8.8.8.8:5（境外）'], size: 10, max: 1048576,

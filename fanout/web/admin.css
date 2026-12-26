@@ -847,14 +847,13 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 .certlogout>summary{cursor:pointer;font-size:11px;color:var(--dim)}
 .certlogout>pre{margin:5px 0 0;padding:7px 8px;border-radius:5px;background:#0a0d11;border:1px solid var(--line);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;max-height:180px;overflow-y:auto}
 
-/* 节点管理「修改端口 / 端口管理」两按钮一行等分不换行（连接限制已挪到
-   设备连接数量同行右边，临时隧道节点也有入口） */
+/* 节点管理「修改端口 / 端口管理 / 连接限制」三按钮固定一行三等分不换行
+   （普通节点与临时隧道一样，连接限制入口全卡只此一个） */
 .nactsec{margin-top:14px}
-.nact2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}
 .nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}
-.nact2>button,.nact3>button{display:flex;align-items:center;justify-content:center;min-width:0;min-height:38px;padding:8px 4px;
+.nact3>button{display:flex;align-items:center;justify-content:center;min-width:0;min-height:38px;padding:8px 4px;
   font-size:13px;font-weight:500;white-space:nowrap;line-height:1.2;overflow:hidden;text-overflow:clip;letter-spacing:0}
-/* 设备连接数量行：输入框 + 保存 + 连接限制严格一行不换行 */
+/* 设备连接数量行：输入框 + 保存严格一行不换行 */
 .iplimitrow{flex-wrap:nowrap}
 .iplimitrow>input{flex:1;min-width:0}
 .iplimitrow>button{flex:none;white-space:nowrap}
@@ -863,8 +862,8 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 .nextrow>button{flex:1 1 0;display:flex;align-items:center;justify-content:center;min-width:0;min-height:38px;padding:8px 4px;
   font-size:13px;font-weight:500;white-space:nowrap;line-height:1.2;overflow:hidden;text-overflow:clip;letter-spacing:0}
 @media (max-width:380px){
-  .nact2,.nact3,.nextrow,.iplimitrow{gap:6px}
-  .nact2>button,.nact3>button,.nextrow>button{padding:8px 2px;font-size:12px}
+  .nact3,.nextrow,.iplimitrow{gap:6px}
+  .nact3>button,.nextrow>button{padding:8px 2px;font-size:12px}
   .iplimitrow>button{padding-left:8px;padding-right:8px;font-size:12.5px}
 }
 /* 连接限制弹窗：34 省紧凑可换行多选按钮 + 离线库状态 */
@@ -895,7 +894,6 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 #connlogbox .clogon{min-height:36px;font-size:13px;font-weight:600}
 #connlogbox .clogfilter{margin-top:8px;display:flex;gap:8px;align-items:center;min-width:0}
 #connlogbox .clogfilter input{width:100%;flex:1 1 auto;min-width:0;min-height:36px;font-size:14px}
-#connlogbox .cloglegend{font-size:11.5px;opacity:.85}
 #connlogbox .clogwarn{color:var(--warn,#e0a030)}
 #connlogbox .clogchip{flex:none;min-height:36px;padding:4px 12px;border-radius:18px;border:1px solid var(--line);background:transparent;color:var(--text);font-size:12.5px;white-space:nowrap;cursor:pointer}
 #connlogbox .clogchip.on{background:var(--accent,#3b82f6);border-color:var(--accent,#3b82f6);color:#fff}

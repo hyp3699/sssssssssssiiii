@@ -465,11 +465,14 @@ func connLogNodeLines(conns []clashConn, tagFile map[string]string, reasons map[
 				e.start = now
 			}
 			st.seen[c.ID] = e
+			// 来源是 CF 边缘 / 非隧道节点回环：真实 IP 没还原，行尾明说
+			// （只加在 [在线] / [连接] 行，断开行沿用描述不重复）。
+			hint := connLogSourceHint(c.SourceIP, file, now)
 			if !st.tags[c.Node] {
 				// 刚开启记录 / 面板重启后第一轮：已经在线的连接，不冒充新连接。
-				out[file] = append(out[file], ts+" [在线] "+desc+" 开始于 "+connLogTime(e.start))
+				out[file] = append(out[file], ts+" [在线] "+desc+" 开始于 "+connLogTime(e.start)+hint)
 			} else {
-				out[file] = append(out[file], ts+" [连接] "+desc)
+				out[file] = append(out[file], ts+" [连接] "+desc+hint)
 			}
 		} else {
 			e.up, e.down = c.Upload, c.Download

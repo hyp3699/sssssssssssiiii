@@ -1,29 +1,44 @@
 package main
 
-// 真实 IP 还原字段下发（CDN / 隧道节点）。
+// 真实 IP 还原字段下发（所有带得了字段的节点 / 隧道节点）。
 //
 // 经 CDN / 固定隧道 / 临时隧道进来的连接 TCP 对端是 Cloudflare
 // 边缘或本机 cloudflared，真实 IP 只在 CF-Connecting-IP 头里。
 // 新内核（探到 trusted_source_header）下发
 // trusted_source_header="CF-Connecting-IP" +
 // trusted_source_peers=[对端网段]：只有对端落在 peers 内才采信
-// 头值——CDN 节点 peers=Cloudflare 官方段（cloudflareTrustedPeers），
-// 隧道节点 peers=回环（cloudflared 在本机回源）；同一节点既开
-// CDN 又开隧道就并集。直连流量对端不在段内，伪造头没用，所以
-// 这类节点 IP 限制解禁（nodeIPLimitBlockReason）。
-// 旧内核（只有 trusted_x_forwarded_for 布尔）保持下发旧布尔
-// 还原日志/路由的来源 IP，但布尔无对端校验、直连可伪造，IP
-// 限制保持禁用并说明需更新内核；再旧的内核连布尔都没有，
-// 什么都不下发（unknown field 会 FATAL）。
+// 头值。
+//
+// v1.8.9 起新内核下 peers=Cloudflare 官方段（cloudflareTrustedPeers）
+// 发给「每一个」传输带得了字段的节点（http/ws/grpc/httpupgrade/
+// xhttp transport 与 naive，nodeTrustedSourceCapable），不再只认
+// 面板识别出的 CDN 节点——用户手动套 CF、脚本/别处生成的链接备注
+// 对不上时，CDN 识别（nodeCDNDomains）会漏，漏了以前就不下发，
+// 省份/设备限制按 CF 边缘 IP 判，全被拒。无条件下发是安全的：
+// 头只在 TCP 对端落在 Cloudflare 官方段内才采信，直连客户端对端
+// 是它自己的地址、伪造头没用；Cloudflare 回源时总是用真实客户端
+// 地址覆盖 CF-Connecting-IP，别人经自己的 CF 区域转进来也只会报
+// 出他自己的真实 IP，冒充不了别人。
+// 回环 peers（127.0.0.1/32、::1/128）只给识别为隧道（固定隧道 /
+// cf 临时隧道，cloudflared 在本机回源）的节点；非隧道节点绝不加
+// 回环——前面可能挂着 nginx 之类本机反代，会把客户端伪造的头原样
+// 转进来。
+// 直连流量对端不在段内，伪造头没用，所以这类节点 IP 限制解禁
+// （nodeIPLimitBlockReason）。
+// 旧内核（只有 trusted_x_forwarded_for 布尔）保持原样：只在识别
+// 出的 CDN / 隧道节点上下发旧布尔还原日志/路由的来源 IP，但布尔
+// 无对端校验、直连可伪造，IP 限制保持禁用并说明需更新内核；再旧
+// 的内核连布尔都没有，什么都不下发（unknown field 会 FATAL）。
 //
 // 字段位置：transport 类（http/ws/grpc/httpupgrade/xhttp）在
-// transport 层，naive 在入站顶层。CDN/隧道开关只改链接文件、
-// 不碰入站，所以靠对账收敛：开/关 CDN、隧道后立刻对账一次，
-// 后台每分钟再对账（存量节点内核升级后自动换新字段、降级后
-// 自动退回旧布尔/摘干净，不留旧内核会 FATAL 的字段）。直连
-// 节点上的同名字段一律摘掉（含手改的）：默认不信任是既定口径，
-// 要采信就得走面板的 CDN / 隧道标记。同理手改的入站顶层
-// proxy_protocol 也摘掉——直连客户端能自带 PROXY 头伪造来源
+// transport 层，naive 在入站顶层，其余传输（tcp/reality/quic 等）
+// 带不了，一律不下发。CDN/隧道开关只改链接文件、不碰入站，所以
+// 靠对账收敛：开/关 CDN、隧道后立刻对账一次，面板启动与后台每
+// 分钟再对账（升级面板后存量节点自动补上新字段；内核升级后自动
+// 换新字段、降级后自动退回旧布尔/摘干净，不留旧内核会 FATAL 的
+// 字段）。不该有字段的入站上的同名字段一律摘掉（含手改的），
+// 手改的 peers（如 0.0.0.0/0）也被改回面板口径。同理手改的入站
+// 顶层 proxy_protocol 也摘掉——直连客户端能自带 PROXY 头伪造来源
 // IP；唯一例外是 SNI 分流偷自己节点，它与 nginx stream 形态
 // 绑定，由 syncSelfStealProxyForm 协调切换，这里不碰（内核
 // 降级到不支持时例外失效：字段留着旧内核直接 FATAL，必须摘，
@@ -79,10 +94,24 @@ func nodeProxyKinds(n *node) []string {
 	return kinds
 }
 
-// nodeTrustedPeers 该节点新字段要下发的 peers；空 = 不是 CDN /
-// 隧道节点，不下发。CDN 给 Cloudflare 官方段，隧道（专用
-// Quick、非专用 Quick、固定隧道，cloudflared 都在本机回源）
-// 给回环，两样都有取并集。
+// nodeBehindTunnel 节点是否经隧道回源（固定隧道 / cf 临时隧道，
+// cloudflared 在本机回源，TCP 对端是回环）。
+func nodeBehindTunnel(n *node) bool {
+	for _, k := range nodeProxyKinds(n) {
+		if k == "固定隧道" || k == "cf 临时隧道" {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedLoopbackPeers 隧道节点额外采信的回环对端。
+var trustedLoopbackPeers = []string{"127.0.0.1/32", "::1/128"}
+
+// nodeTrustedPeers 新内核下该节点新字段要下发的 peers：一律
+// Cloudflare 官方段（不看 CDN 识别，见文件头），识别为隧道的
+// 再并上回环。传输带不带得了由 applyTrustedSource 按入站文档逐个
+// 判（tcp/reality 等入站上什么都不写）。
 func nodeTrustedPeers(n *node) []string {
 	var peers []string
 	seen := map[string]bool{}
@@ -94,15 +123,9 @@ func nodeTrustedPeers(n *node) []string {
 			}
 		}
 	}
-	if len(n.CDNDomains) > 0 {
-		add(cloudflareTrustedPeers())
-	}
-	kinds := nodeProxyKinds(n)
-	for _, k := range kinds {
-		if k == "固定隧道" || k == "cf 临时隧道" {
-			add([]string{"127.0.0.1/32", "::1/128"})
-			break
-		}
+	add(cloudflareTrustedPeers())
+	if nodeBehindTunnel(n) {
+		add(trustedLoopbackPeers)
 	}
 	return peers
 }
@@ -114,17 +137,15 @@ type trustedSourcePlan struct {
 	legacy bool
 }
 
-// nodeTrustedSourcePlan 按内核能力定形态：新内核新字段、旧内核
-// 旧布尔、再旧什么都不下发；直连节点什么都不下发。
+// nodeTrustedSourcePlan 按内核能力定形态：新内核所有节点新字段
+// （CF 段，隧道再加回环；带不带得了由入站传输决定）；旧内核只有
+// 识别出的 CDN / 隧道节点下旧布尔（无对端校验，不能扩到直连
+// 节点）；再旧什么都不下发。
 func nodeTrustedSourcePlan(n *node) trustedSourcePlan {
-	peers := nodeTrustedPeers(n)
-	if len(peers) == 0 {
-		return trustedSourcePlan{}
-	}
 	if trustedSourceReady() {
-		return trustedSourcePlan{peers: peers}
+		return trustedSourcePlan{peers: nodeTrustedPeers(n)}
 	}
-	if trustedXFFReady() {
+	if trustedXFFReady() && nodeBehindProxy(n) {
 		return trustedSourcePlan{legacy: true}
 	}
 	return trustedSourcePlan{}
@@ -239,28 +260,28 @@ func selfStealProxyProtectedFile() string {
 }
 
 // syncTrustedSource 对账全部节点的真实 IP 还原字段：该开的补上、
-// 不该开的摘掉、新旧内核形态互换，改了的走 saveNodeDoc（check
+// 不该开的摘掉、新旧内核形态互换（面板启动与每分钟对账都跑，
+// 升级面板后存量节点不用任何操作就按新口径补上 CF 段），改了的走 saveNodeDoc（check
 // 不过回滚），有改动 reload 一次。单个节点失败只记日志，不挡
 // 别的节点。存量已设 IP 限制后开 CDN/隧道的节点也在这里纳入：
 // 限制记录不动，新字段补上后限制按还原的真实 IP 继续生效；
 // 旧内核补不上时界面给警告（nodeIPLimitWarn）。
 func syncTrustedSource() {
-	// 有 CDN 节点且 CF 段缓存过期：后台刷新，不挡对账。
-	if trustedSourceReady() {
-		if nodes, err := listNodes(); err == nil {
-			for _, n := range nodes {
-				if len(n.CDNDomains) > 0 {
-					maybeRefreshCloudflareRanges()
-					break
-				}
-			}
-		}
-	}
 	confMu.Lock()
 	defer confMu.Unlock()
 	nodes, err := listNodes()
 	if err != nil {
 		return
+	}
+	// 新内核下所有带得了字段的节点都发 CF 段：有这样的节点且 CF
+	// 段缓存过期就后台刷新，不挡对账（不再只看 CDN 识别）。
+	if trustedSourceReady() {
+		for _, n := range nodes {
+			if nodeTrustedSourceCapable(n) || nodeBehindProxy(n) {
+				maybeRefreshCloudflareRanges()
+				break
+			}
+		}
 	}
 	protected := selfStealProxyProtectedFile()
 	changed := false

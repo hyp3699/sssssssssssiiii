@@ -269,7 +269,7 @@ type node struct {
 	QuickOn       bool     `json:"quick_on"`                 // 隧道进程是否在跑
 	QuickDomain   string   `json:"quick_domain"`             // 当前 trycloudflare 域名
 	QuickLastFail string   `json:"quick_last_fail"`          // 最后一次启动失败的原因（.lastfail）；没有为空
-	CDNDomains    []string `json:"cdn_domains"`              // 链接里带 _cdn 的域名
+	CDNDomains    []string `json:"cdn_domains"`              // CDN 链接行（备注见 isCDNRemark）的域名
 	IPLimit       int      `json:"ip_limit,omitempty"`       // 节点总 IP 上限（全节点合计），0 = 不限
 	IPLimitBlock  string   `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
 	IPLimitWarn   string   `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
@@ -2887,29 +2887,70 @@ func readNodeLinks(n *node) []string {
 	return out
 }
 
-// nodeCDNDomains 找链接里带 _cdn 备注的域名（与脚本 get_inbound_cdn_domain 一致）。
+// isCDNRemark 链接备注是不是 CDN 变体行。脚本 enable_ws_cdn 与面板
+// enableCDN 都写「…_cdn」结尾（脚本 get_inbound_cdn_domain 同款判断），
+// 但用户改过备注、别的脚本/手工生成的链接常写成「xx-cdn」「CDN-xx」
+// 「xx CDN」：备注先按 %xx 解码，含大写 CDN，或按非字母数字切开后
+// 有一段（不分大小写）就是 cdn，都算。隧道行（Tunnel- / 临时隧道 /
+// QuickTunnel-）不算，免得把隧道域名当 CDN 域名去删回源规则。
+func isCDNRemark(remark string) bool {
+	if u, err := unescapePath(remark); err == nil {
+		remark = u
+	}
+	if remark == "" || strings.Contains(remark, "Tunnel-") || strings.Contains(remark, "临时隧道") {
+		return false
+	}
+	if strings.Contains(remark, "CDN") {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(strings.ToLower(remark), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if tok == "cdn" {
+			return true
+		}
+	}
+	return false
+}
+
+// nodeCDNDomains 找 CDN 链接行里的域名（与脚本 get_inbound_cdn_domain 一致，
+// 但备注认得更宽，见 isCDNRemark）。域名取 sni；sni 为空（Cloudflare 非 TLS
+// 端口 80/8080/2052… 的 security=none 链接只带 host=）退回 host 参数，vmess
+// 同理 sni 空取 "host"。
 func nodeCDNDomains(n *node) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, line := range n.Links {
-		if !strings.Contains(line, "_cdn") {
+		if !strings.Contains(strings.ToLower(line), "cdn") && !strings.HasPrefix(line, "vmess://") {
 			continue
 		}
-		var sni string
+		var dom string
 		if strings.HasPrefix(line, "vmess://") {
 			if vm, ok := decodeVmess(line); ok {
-				if ps, _ := vm["ps"].(string); strings.HasSuffix(ps, "_cdn") {
-					sni, _ = vm["sni"].(string)
+				if ps, _ := vm["ps"].(string); isCDNRemark(ps) {
+					dom, _ = vm["sni"].(string)
+					if strings.TrimSpace(dom) == "" {
+						dom, _ = vm["host"].(string)
+					}
 				}
 			}
-		} else {
-			if frag := fragmentOf(line); strings.HasSuffix(frag, "_cdn") {
-				sni = queryValue(line, "sni")
+		} else if isCDNRemark(fragmentOf(line)) {
+			dom = queryValue(line, "sni")
+			if strings.TrimSpace(dom) == "" {
+				dom = queryValue(line, "host")
 			}
 		}
-		if sni != "" && !seen[sni] {
-			seen[sni] = true
-			out = append(out, sni)
+		if u, err := unescapePath(dom); err == nil {
+			dom = u
+		}
+		// host 可能写成逗号分隔多个（ws 多 Host），取第一个。
+		if i := strings.IndexByte(dom, ','); i >= 0 {
+			dom = dom[:i]
+		}
+		dom = strings.TrimSpace(dom)
+		if dom != "" && !seen[dom] {
+			seen[dom] = true
+			out = append(out, dom)
 		}
 	}
 	return out

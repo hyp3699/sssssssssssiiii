@@ -408,6 +408,15 @@ func nodeProvinceLimitWarn(n *node) string {
 		return "警告：该节点已设连接限制（仅允许 " + strings.Join(n.AllowedProvinces, "、") +
 			"），但离线分省库未下载，连接时门控未下发，只靠面板轮询 + 在线复核；请在「连接限制」弹窗里点「更新离线库」"
 	}
+	// 新内核、传输带得了还原字段，但盘上入站文档没有 CF-Connecting-IP
+	// 还原字段：对账保存失败（check 不过等），套了 CDN 的话来源仍是
+	// 边缘 IP、会被省份门控全拒。面板每分钟重试，这里明说。
+	if trustedSourceReady() && nodeTrustedSourceCapable(n) && n.File != "" {
+		if doc, err := readNodeDoc(n.File); err == nil && !docHasTrustedSource(doc) {
+			return "警告：该节点已设连接限制（仅允许 " + strings.Join(n.AllowedProvinces, "、") +
+				"），但入站配置里还没有真实 IP 还原字段（CF-Connecting-IP，同步可能失败，面板每分钟重试，详见面板日志），经 Cloudflare 进来的连接会按边缘 IP 判省份而被拒"
+		}
+	}
 	return ""
 }
 

@@ -295,6 +295,18 @@ func nodeLimitBlockReasonFor(n *node, label string) string {
 			reasons = append(reasons, "该节点已开 "+kinds+"，当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，"+label+"暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
 		}
 	}
+	if !nodeBehindProxy(n) && proxyEdgeSeenRecently(n.Tag, time.Now()) &&
+		(!nodeTrustedSourceCapable(n) || !trustedSourceReady()) {
+		// 没识别成 CDN 节点，但最近一小时来源 IP 明明是 Cloudflare
+		// 边缘（trusted_diag.go 的证据）：流量经 CDN 进来，而传输带
+		// 不了还原字段 / 内核不支持新字段，限制只会按边缘 IP 判、
+		// 把所有人拒掉，不让设。
+		if !nodeTrustedSourceCapable(n) {
+			reasons = append(reasons, "该节点最近的来源 IP 是 Cloudflare 边缘地址（流量经 CDN 进来），但这类传输带不了真实 IP 还原字段，认不出真实 IP，"+label+"不支持")
+		} else {
+			reasons = append(reasons, "该节点最近的来源 IP 是 Cloudflare 边缘地址（流量经 CDN 进来），当前内核不支持真实 IP 还原（trusted_source_header），认不出真实 IP，"+label+"暂不支持；在系统页更新 sing-box 内核后可设（同版本号也要重装最新包）")
+		}
+	}
 	if n.SelfStealMode == selfStealModeSNI && !proxyProtocolReady() {
 		// SNI 分流偷自己：新内核入站收 PROXY 头还原真实 IP 后
 		// 解禁（stream 改直指 Reality 入站，见
@@ -1786,6 +1798,8 @@ func pollIPLimits() bool {
 		return true
 	}
 	conns := parseClashConns(blob)
+	// 边缘来源证据：设连接限制 / 设备连接数量时判「流量明显经 CDN」。
+	noteProxyEdgeConns(conns, time.Now())
 	var kick []string
 	var reasons map[string]string
 	if judge {

@@ -714,26 +714,17 @@ function connLogSizeText(size, max){
   const kb = n => (Number(n || 0) / 1024).toFixed(Number(n || 0) >= 102400 ? 0 : 1) + ' KB';
   return '已用 ' + kb(size) + ' / ' + kb(max || 1048576) + '（满了自动丢掉最旧的一半）';
 }
-function connLogNoteText(t, d){
-  if(t.kind === 'port'){
-    return '新连接与地区限制丢弃由 nft 规则写内核日志逐条记录（每秒最多 20 条，同一来源端口的重复丢弃 30 秒只记一条），每分钟另记一次丢弃总数；断开与时长靠每 5 秒查一次连接表'
-      + (d && d.udp_supported === false
-        ? '（本机读不到 conntrack，断开只记 TCP）'
-        : '（UDP 断开 = conntrack 条目超时）')
-      + '。只管直达本机的连接，Docker 端口映射不经过这里。';
-  }
-  return '每 3 秒随连接限制轮询记录连接、断开（时长；上下行字节是最后一次轮询值，为近似值）与被面板踢出及原因。sing-box 握手时按省份 / 设备名额直接拒绝的连接从 sing-box 日志读成「拒绝」（同一 IP 每 1 分钟只记一次）；CDN / 隧道 / SNI 节点这里的来源已是还原后的真实客户端 IP，能直接看出地区限制是否生效。来源地只查离线分省库。开启需要 sing-box clash_api（没开会自动补开）。';
-}
-// 各标签含义（一行）
-function connLogLegendText(t){
-  return t.kind === 'port'
-    ? '[新连接] 放进来的新连接 · [丢弃-地区] 被地区限制丢弃 · [丢弃统计] 每分钟丢弃总数 · [在线] 开启时已在线 · [断开] 连接消失及时长'
-    : '[连接] 新连上 · [在线] 开启时已在线 · [断开] 断开及时长 · [踢出] 面板断开及原因 · [拒绝] sing-box 握手时拒绝（省份/境外/设备名额）';
-}
-// 内核侧读取的警告：节点 = sing-box 日志级别 / 读不到日志；端口 = 没有 nft / 规则提交失败。
+// 弹窗不放长说明与标签图例（用户要求去掉），只在有问题时给一行短警告：
+// 节点 = sing-box 日志级别 / 读不到日志；端口 = 没有 nft / 规则提交失败 / 读不到 conntrack。
+// 来源未还原（CF 边缘 / 回环）由后端在日志行尾追加 ⚠ 说明。
 function connLogWarnText(t, d){
   const k = (d && d.kernel) || {};
-  if(t.kind === 'port') return k.note ? '⚠ ' + k.note : '';
+  if(t.kind === 'port'){
+    const parts = [];
+    if(k.note) parts.push(k.note);
+    if(d && d.udp_supported === false) parts.push('本机读不到 conntrack，断开只记 TCP');
+    return parts.length ? '⚠ ' + parts.join('；') : '';
+  }
   const parts = [];
   if(k.warn) parts.push(k.warn);
   if(k.mode === 'none' && k.note) parts.push(k.note);
@@ -744,8 +735,6 @@ function connLogBodyHTML(t){
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0">'
     + '<label class="chk clogon"><input type="checkbox" id="clogOn"> 记录连接日志</label>'
     + '<div class="hintline" id="clogStat"></div>'
-    + '<div class="hintline" id="clogNote">' + esc(connLogNoteText(t, null)) + '</div>'
-    + '<div class="hintline cloglegend" id="clogLegend">' + esc(connLogLegendText(t)) + '</div>'
     + '<div class="hintline clogwarn" id="clogWarn" style="display:none"></div>'
     + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）">'
     + '<button type="button" class="clogchip" id="clogDeny" aria-pressed="false">只看拒绝/丢弃</button></div>'
@@ -776,7 +765,6 @@ async function loadConnLog(){
   if(d.error){ $('#clogLines').textContent = '读取失败：' + d.error; return; }
   $('#clogOn').checked = !!d.enabled;
   $('#clogStat').textContent = (d.enabled ? '正在记录 · ' : '未开启记录 · ') + connLogSizeText(d.size, d.max);
-  $('#clogNote').textContent = connLogNoteText(t, d);
   const warn = connLogWarnText(t, d);
   $('#clogWarn').textContent = warn;
   $('#clogWarn').style.display = warn ? '' : 'none';
@@ -1206,8 +1194,6 @@ function nodeSheetHTML(n, config){
   const canTunnel = canCDN;
   const canEnc = !n.quick && n.protocol === 'vless';
   const canQuick = !!n.quick;
-  // 连接限制入口：普通节点在设备连接数量同行右边；临时隧道在下面三按钮行里，不重复。
-  const provBtn = n.quick ? '' : '<button id="nProvOpen">连接限制</button>';
 
   return ''
     + '<div class="top" style="gap:5px;margin-bottom:9px">' + nodeBadges(n) + '</div>'
@@ -1251,22 +1237,24 @@ function nodeSheetHTML(n, config){
         + (n.ip_limit
           ? '<div class="hintline">存量上限 ' + esc(n.ip_limit) + ' 当前不生效；可填 0 关闭，更新内核后会自动恢复生效。</div>'
             + '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit) + '" placeholder="不限">'
-            + '<button class="primary" id="nIPLimitSave">保存</button>' + provBtn + '</div>'
+            + '<button class="primary" id="nIPLimitSave">保存</button></div>'
           : '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled>'
-            + '<button class="primary" id="nIPLimitSave" disabled>保存</button>' + provBtn + '</div>')
+            + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>')
       : (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
         + '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限">'
-        + '<button class="primary" id="nIPLimitSave">保存</button>' + provBtn + '</div>')
+        + '<button class="primary" id="nIPLimitSave">保存</button></div>')
     + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接（回环/私网来源豁免不判定）</div>' : '')
     + (n.province_limit_warn ? '<div class="hintline bad">' + esc(n.province_limit_warn) + '</div>' : '')
     + '</div></div>'
 
-    + ('<div class="sec nactsec"><div class="' + (n.quick ? 'nact3' : 'nact2') + '">'
+    // 「修改端口」「端口管理」「连接限制」固定一行三等分（普通节点与临时隧道一样，
+    // 手机窄屏也不换行），连接限制入口全卡只此一个。
+    + ('<div class="sec nactsec"><div class="nact3">'
       + (n.self_steal_mode === 'sni'
         ? '<button id="nPortOpen" disabled title="SNI 分流的偷自己节点对外端口固定 443，不能在这里改">修改端口</button>'
         : '<button id="nPortOpen">修改端口</button>')
       + '<button id="nFwOpen">端口管理</button>'
-      + (n.quick ? '<button id="nProvOpen">连接限制</button>' : '')
+      + '<button id="nProvOpen">连接限制</button>'
       + '</div></div>')
 
     + (n.self_steal ? ('<div class="sec"><h3>偷自己伪装站</h3>'
