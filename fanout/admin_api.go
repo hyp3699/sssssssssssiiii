@@ -154,6 +154,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/connlog", apiConnLog)
 	mux.HandleFunc("/api/connlog/toggle", apiConnLogToggle)
 	mux.HandleFunc("/api/connlog/clear", apiConnLogClear)
+	mux.HandleFunc("/api/connlog/summary", apiConnLogSummary)
 	mux.HandleFunc("/api/nodes/cdn", handleNodeCDN)
 	mux.HandleFunc("/api/nodes/tunnel", handleNodeTunnel)
 	mux.HandleFunc("/api/nodes/enc", handleNodeEnc)

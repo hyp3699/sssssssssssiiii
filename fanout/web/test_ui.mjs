@@ -7801,8 +7801,13 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   const realFetchLog = ctx.fetch;
   let logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576 };
   let toggleReply = { ok: true, enabled: true };
+  let sumReply = { ok: true, enabled: true, summary: { since: '2026-12-25 22:00:00', until: '2026-12-26 22:00:00',
+    counts: { '连接': 12, '拒绝': 3, '丢弃': 0, '认证失败': 5, '握手失败': 40, '到期': 1, '超流量': 0 }, drop_packets: 0,
+    top_ips: [{ ip: '2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff', place: '境外', count: 30 }, { ip: '114.114.114.114', place: '江苏', count: 4 }],
+    places: [{ place: '境外', count: 45 }, { place: '江苏', count: 4 }] } };
   ctx.fetch = async (url, opts) => {
     calls.push([url, opts && opts.body ? JSON.parse(opts.body) : null]);
+    if (url.startsWith('api/connlog/summary?')) return { ok: true, status: 200, json: async () => sumReply };
     if (url.startsWith('api/connlog?')) return { ok: true, status: 200, json: async () => logReply };
     if (url === 'api/connlog/toggle') return { ok: true, status: 200, json: async () => toggleReply };
     if (url === 'api/connlog/clear') return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -7896,6 +7901,41 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   const cl = calls.find(([u]) => u === 'api/connlog/clear');
   assert(cl && cl[1].kind === 'node' && cl[1].file === 'vless-ws-7.json' && cl[1].view === 'conn' &&
     el('#toast').textContent.includes('连接记录已清空'), '连接页清空走 /api/connlog/clear 且只清连接');
+  // 拒绝/丢弃页：内核记不到的失败给条件短提示（只在拒绝页）
+  logReply = { ok: true, enabled: true, size: 0, max: 1048576, lines: ['2026-12-26 21:00:00 [认证失败] 来源 1.2.3.4:5（境外） 原因：UUID 不存在'],
+    kernel: { mode: 'journal', auth_note: 'Hysteria2 密码错误时内核直接转给伪装站、不打日志' } };
+  await el('#clogDeny').onclick();
+  assert(el('#clogWarn').style.display === '' && el('#clogWarn').textContent.includes('Hysteria2') && el('#clogLines').textContent.includes('[认证失败]'),
+    '拒绝页显示认证失败行与「内核不打日志」条件提示');
+  await el('#clogConn').onclick();
+  assert(el('#clogWarn').style.display === 'none', '连接页不显示认证提示');
+  // 汇总页
+  assert(body.includes('id="clogSum"') && body.includes('>汇总</button>') && body.indexOf('id="clogDeny"') < body.indexOf('id="clogSum"') &&
+    body.includes('id="clogSumBox"'), '第三页「汇总」芯片与汇总区');
+  calls.length = 0;
+  await el('#clogSum').onclick();
+  assert(calls.some(([u]) => u === 'api/connlog/summary?kind=node&file=vless-ws-7.json'), '汇总页读 /api/connlog/summary');
+  assert(el('#clogSum').classList.contains('on') && el('#clogSum').getAttribute('aria-selected') === 'true' && !el('#clogConn').classList.contains('on'),
+    '汇总芯片高亮');
+  assert(el('#clogSumBox').style.display === '' && el('#clogLines').style.display === 'none' && el('#clogFilter').style.display === 'none' &&
+    el('#clogClear').style.display === 'none', '汇总页隐藏日志区、IP 过滤与清空');
+  const sh = el('#clogSumBox').innerHTML;
+  assert(sh.includes('最近 24 小时') && sh.includes('<b>12</b>连接') && sh.includes('<b>5</b>认证失败') && sh.includes('<b>40</b>握手失败') &&
+    sh.includes('<b>1</b>到期') && !sh.includes('丢弃</span>'), '节点汇总：各类计数（节点不显示丢弃）');
+  assert(sh.includes('来源 IP 前 10') && sh.includes('1.</span><span class="clogip">2001:db8:aaaa') && sh.includes('<span class="clogpl">江苏</span><b>4</b>') &&
+    sh.includes('按来源地') && sh.includes('<span class="clogpl">境外</span><b>45</b>'), '来源 IP 排行带来源地与次数、按来源地计数');
+  assert(cssLog.includes('#connlogbox .clogsum{') && /#connlogbox \.clogsum\{[^}]*overflow-wrap:anywhere;word-break:break-all/.test(cssLog) &&
+    cssLog.includes('#connlogbox .clogcounts{margin-top:8px;display:flex;flex-wrap:wrap'), '汇总区自动换行、计数块手机上自动折行');
+  sumReply = { ok: true, enabled: false, summary: { since: 'a', until: 'b', counts: {}, top_ips: [], places: [] } };
+  await ctx.loadConnLog();
+  assert(el('#clogSumBox').innerHTML.includes('最近 24 小时没有记录') && el('#clogStat').textContent.includes('未开启记录'), '汇总无记录提示');
+  sumReply = { error: 'boom' };
+  await ctx.loadConnLog();
+  assert(el('#clogSumBox').innerHTML.includes('读取失败：boom'), '汇总读取失败提示');
+  calls.length = 0;
+  await el('#clogConn').onclick();
+  assert(el('#clogLines').style.display === '' && el('#clogFilter').style.display === '' && el('#clogClear').style.display === '' &&
+    el('#clogSumBox').style.display === 'none' && calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&ip=8.8.8.8'), '回到连接页恢复日志区（IP 过滤保留）');
   ctx.confirmBox = realConfirmLog;
   ctx.closeModal('connlogbox');
 
@@ -7929,6 +7969,14 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   await el('#clogDeny').onclick();
   assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500&view=deny'), '端口「拒绝/丢弃」页带 view=deny');
   assert(el('#clogLines').textContent.includes('[丢弃-地区]') && el('#clogWarn').textContent.includes('没有 nft'), '没有 nft 时弹窗明说');
+  // 端口汇总：只显示 连接 / 丢弃，带计数器包数
+  sumReply = { ok: true, enabled: true, summary: { since: 'a', until: 'b', counts: { '连接': 7, '丢弃': 2 }, drop_packets: 15,
+    top_ips: [{ ip: '8.8.8.8', place: '境外', count: 2 }], places: [{ place: '境外', count: 9 }] } };
+  calls.length = 0;
+  await el('#clogSum').onclick();
+  const psh = el('#clogSumBox').innerHTML;
+  assert(calls.some(([u]) => u === 'api/connlog/summary?kind=port&port=60001') && psh.includes('<b>7</b>连接') && psh.includes('<b>2</b>丢弃') &&
+    !psh.includes('认证失败') && psh.includes('共 15 个包'), '端口汇总：连接/丢弃与丢弃计数器包数');
   await el('#clogConn').onclick();
   calls.length = 0;
   el('#clogOn').checked = true;

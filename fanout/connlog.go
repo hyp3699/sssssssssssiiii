@@ -34,7 +34,8 @@ package main
 //     只记刚开启时的「在线」与「断开」。
 //
 // 存储：<user_manager>/connlog/node-<入站文件名>.log、port-<端口>.log，
-// 拒绝类事件（节点 [拒绝]/[踢出]，端口 [丢弃-地区]/[丢弃统计]）v1.9.1 起单独
+// 拒绝类事件（节点 [拒绝]/[踢出]/[认证失败]/[握手失败]/[到期]/[超流量]，端口
+// [丢弃-地区]/[丢弃统计]，后四种见 connlog_events.go）v1.9.1 起单独
 // 存 node-<入站文件名>.deny.log / port-<端口>.deny.log，各自 1 MiB 上限，
 // 不和正常连接记录混在一起、也不会被大量连接行挤掉；旧版单文件里的拒绝类
 // 行在启动时一次性搬到 .deny.log（connLogSplitLegacy）。
@@ -272,7 +273,8 @@ func connLogEmitRaw(path string, lines []string) {
 // ---- 读取 ----
 
 // connLogDenyTags 写进 .deny.log（「拒绝/丢弃」页）的行标签。
-var connLogDenyTags = map[string]bool{"[拒绝]": true, "[踢出]": true, "[丢弃-地区]": true, "[丢弃统计]": true}
+var connLogDenyTags = map[string]bool{"[拒绝]": true, "[踢出]": true, "[丢弃-地区]": true, "[丢弃统计]": true,
+	"[认证失败]": true, "[握手失败]": true, "[到期]": true, "[超流量]": true}
 
 // connLogLineTag 行里第一个 [..] 标签（时间戳之后那个），没有返回 ""。
 // 只看第一个标签：描述里碰巧出现的 "[拒绝]" 之类不会误判。
@@ -390,7 +392,7 @@ func connLogTail(path string, n int, ip string) (lines []string, size int64, err
 // ---- 公共格式 ----
 
 func connLogTime(t time.Time) string {
-	return t.Local().Format("2006-01-02 15:04:05")
+	return t.In(connLogLoc).Format("2006-01-02 15:04:05") // 北京时间，不随服务器时区
 }
 
 // connLogPlace 来源地：只查离线库，不发在线请求。
@@ -549,6 +551,7 @@ func connLogNodeLines(conns []clashConn, tagFile map[string]string, reasons map[
 			continue
 		}
 		cur[c.ID] = true
+		connLogNoteUserIP(c.User, c.Node, c.SourceIP, now) // 到期/超流量行补来源 IP 用
 		e := st.seen[c.ID]
 		if e == nil {
 			if len(st.seen) >= connLogMaxTracked {
@@ -1089,7 +1092,11 @@ func apiConnLog(w http.ResponseWriter, r *http.Request) {
 		out["udp_supported"] = connLogPortUDPSupported()
 		out["kernel"] = connLogPortKernelStatus(port)
 	} else {
-		out["kernel"] = connLogNodeKernelStatus()
+		ks := connLogNodeKernelStatus()
+		if note := connLogNodeAuthNote(strings.TrimSpace(q.Get("file"))); note != "" {
+			ks["auth_note"] = note
+		}
+		out["kernel"] = ks
 	}
 	writeJSON(w, http.StatusOK, out)
 }

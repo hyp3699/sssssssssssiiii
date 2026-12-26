@@ -699,8 +699,10 @@ document.addEventListener('click', async e => {
 // ================= 连接日志（v1.8.9，/api/connlog） =================
 // 节点卡片「日志」与已放行端口「管理端口」标题栏右侧「日志」共用一个弹窗 #connlogbox：
 // 开关、刷新、清空、按 IP 过滤；「连接」/「拒绝/丢弃」两页各读各的文件（后端
-// view=conn|deny，拒绝类事件单独存 .deny.log，不会被大量连接行挤掉），日志新的在前、
-// 等宽、自动换行不横向滚动。每份日志最多 1 MiB，超了自动丢最旧的一半。
+// view=conn|deny，拒绝类事件——拒绝/踢出/丢弃/认证失败/握手失败/到期/超流量——单独存
+// .deny.log，不会被大量连接行挤掉），日志新的在前、等宽、自动换行不横向滚动、北京时间。
+// 「汇总」页读 /api/connlog/summary：最近 24 小时各类事件数、来源 IP 前 10、按来源地计数。
+// 每份日志最多 1 MiB，超了自动丢最旧的一半。
 var connLogCur = null;
 var connLogSeq = 0;
 function connLogQS(t){
@@ -731,7 +733,7 @@ function connLogWarnText(t, d){
   if(k.mode === 'none' && k.note) parts.push(k.note);
   return parts.length ? '⚠ ' + parts.join('；') : '';
 }
-var connLogView = 'conn'; // conn = 连接记录；deny = 拒绝/丢弃
+var connLogView = 'conn'; // conn = 连接记录；deny = 拒绝/丢弃；sum = 24 小时汇总
 function connLogBodyHTML(t){
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0">'
     + '<label class="chk clogon"><input type="checkbox" id="clogOn"> 记录连接日志</label>'
@@ -739,10 +741,12 @@ function connLogBodyHTML(t){
     + '<div class="hintline clogwarn" id="clogWarn" style="display:none"></div>'
     + '<div class="clogtabs" role="tablist">'
     + '<button type="button" class="clogchip on" id="clogConn" role="tab" aria-selected="true">连接</button>'
-    + '<button type="button" class="clogchip" id="clogDeny" role="tab" aria-selected="false">拒绝/丢弃</button></div>'
-    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）"></div>'
+    + '<button type="button" class="clogchip" id="clogDeny" role="tab" aria-selected="false">拒绝/丢弃</button>'
+    + '<button type="button" class="clogchip" id="clogSum" role="tab" aria-selected="false">汇总</button></div>'
+    + '<div class="clogfilter" id="clogFilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）"></div>'
     + '</div>'
-    + '<pre class="clogpre" id="clogLines">读取中…</pre>';
+    + '<pre class="clogpre" id="clogLines">读取中…</pre>'
+    + '<div class="clogsum" id="clogSumBox" style="display:none"></div>';
 }
 function renderConnLogLines(d){
   const lines = (d && d.lines) || [];
@@ -754,14 +758,37 @@ function renderConnLogLines(d){
   $('#clogLines').textContent = lines.length ? lines.join('\n') : empty;
 }
 function setConnLogView(v){
-  connLogView = v === 'deny' ? 'deny' : 'conn';
-  for(const [id, key] of [['#clogConn', 'conn'], ['#clogDeny', 'deny']]){
+  connLogView = (v === 'deny' || v === 'sum') ? v : 'conn';
+  for(const [id, key] of [['#clogConn', 'conn'], ['#clogDeny', 'deny'], ['#clogSum', 'sum']]){
     const b = $(id);
     if(b){ b.classList.toggle('on', connLogView === key); b.setAttribute('aria-selected', connLogView === key ? 'true' : 'false'); }
   }
+  const sum = connLogView === 'sum';
+  // 汇总页：没有 IP 过滤、不能清空，日志区换成汇总
+  if($('#clogFilter')) $('#clogFilter').style.display = sum ? 'none' : '';
+  if($('#clogLines')) $('#clogLines').style.display = sum ? 'none' : '';
+  if($('#clogSumBox')) $('#clogSumBox').style.display = sum ? '' : 'none';
   // 清空只清当前这一页，按钮文字跟着页走
   const c = $('#clogClear');
-  if(c) c.textContent = connLogView === 'deny' ? '清空拒绝' : '清空连接';
+  if(c){ c.textContent = connLogView === 'deny' ? '清空拒绝' : '清空连接'; c.style.display = sum ? 'none' : ''; }
+}
+// 汇总页 HTML（最近 24 小时，北京时间）。节点看 连接/拒绝/认证失败/握手失败/到期/超流量，端口看 连接/丢弃。
+function connLogSummaryHTML(t, s){
+  s = s || {};
+  const c = s.counts || {};
+  const cats = t.kind === 'port' ? ['连接', '丢弃'] : ['连接', '拒绝', '认证失败', '握手失败', '到期', '超流量'];
+  let h = '<div class="clogsumhd">最近 24 小时（北京时间 ' + esc(s.since || '') + ' ～ ' + esc(s.until || '') + '）</div>'
+    + '<div class="clogcounts">' + cats.map(k => '<span class="clogcnt"><b>' + Number(c[k] || 0) + '</b>' + esc(k) + '</span>').join('') + '</div>';
+  if(t.kind === 'port' && Number(s.drop_packets || 0) > 0)
+    h += '<div class="hintline">地区限制丢弃计数器：共 ' + Number(s.drop_packets) + ' 个包（逐条日志有限速，以计数器为准）</div>';
+  const top = s.top_ips || [], places = s.places || [];
+  h += '<div class="clogsumsec">来源 IP 前 10</div>';
+  h += top.length ? '<ol class="clogtop">' + top.map((x, i) => '<li><span class="clogrank">' + (i + 1) + '.</span><span class="clogip">' + esc(x.ip) + '</span><span class="clogpl">' + esc(x.place || '') + '</span><b>' + Number(x.count || 0) + '</b></li>').join('') + '</ol>'
+    : '<div class="hintline">最近 24 小时没有记录</div>';
+  h += '<div class="clogsumsec">按来源地</div>';
+  h += places.length ? '<ul class="clogplaces">' + places.map(x => '<li><span class="clogpl">' + esc(x.place || '') + '</span><b>' + Number(x.count || 0) + '</b></li>').join('') + '</ul>'
+    : '<div class="hintline">最近 24 小时没有记录</div>';
+  return h;
 }
 async function loadConnLog(){
   const t = connLogCur; if(!t) return;
@@ -769,13 +796,27 @@ async function loadConnLog(){
   const ip = ($('#clogIP').value || '').trim();
   const view = connLogView;
   let d;
-  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (connLogView === 'deny' ? '&view=deny' : '') + (ip ? '&ip=' + encodeURIComponent(ip) : '')); }
+  try{
+    d = await api(view === 'sum' ? '/api/connlog/summary?' + connLogQS(t)
+      : '/api/connlog?' + connLogQS(t) + '&n=500' + (view === 'deny' ? '&view=deny' : '') + (ip ? '&ip=' + encodeURIComponent(ip) : ''));
+  }
   catch(e){ d = {error: String((e && e.message) || e)}; }
   if(seq !== connLogSeq || connLogCur !== t || view !== connLogView) return; // 已切到别的目标 / 别的页 / 有更新的请求
+  if(view === 'sum'){
+    if(d.error){ $('#clogSumBox').innerHTML = '<div class="hintline">读取失败：' + esc(d.error) + '</div>'; return; }
+    $('#clogOn').checked = !!d.enabled;
+    $('#clogStat').textContent = (d.enabled ? '正在记录' : '未开启记录') + ' · 汇总现场按两份日志计算';
+    $('#clogWarn').textContent = ''; $('#clogWarn').style.display = 'none';
+    $('#clogSumBox').innerHTML = connLogSummaryHTML(t, d.summary);
+    return;
+  }
   if(d.error){ $('#clogLines').textContent = '读取失败：' + d.error; return; }
   $('#clogOn').checked = !!d.enabled;
   $('#clogStat').textContent = (d.enabled ? '正在记录 · ' : '未开启记录 · ') + connLogSizeText(d.size, d.max);
-  const warn = connLogWarnText(t, d);
+  let warn = connLogWarnText(t, d);
+  // 「拒绝/丢弃」页：这个节点有哪些失败内核不打日志（Hysteria2 密码错、配了 fallback 等），短提示
+  const an = view === 'deny' && d.kernel && d.kernel.auth_note;
+  if(an) warn = warn ? warn + '；' + an : 'ⓘ ' + an;
   $('#clogWarn').textContent = warn;
   $('#clogWarn').style.display = warn ? '' : 'none';
   renderConnLogLines(d);
@@ -788,6 +829,7 @@ function openConnLog(t){
   setConnLogView('conn');
   $('#clogConn').onclick = () => { setConnLogView('conn'); return loadConnLog(); };
   $('#clogDeny').onclick = () => { setConnLogView('deny'); return loadConnLog(); };
+  $('#clogSum').onclick = () => { setConnLogView('sum'); return loadConnLog(); };
   $('#clogOn').onchange = async () => {
     const on = !!$('#clogOn').checked;
     const r = await postJSON('/api/connlog/toggle', Object.assign(connLogTargetBody(t), {enabled: on}));

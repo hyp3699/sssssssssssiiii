@@ -998,44 +998,51 @@ func reconcileUserLimits(now time.Time) error {
 	// 到期即断：reload 后（连接可能仍留着）调 Clash API 断开该用户 / 对应入站
 	// 的现有活跃连接。放在 reload 之后、对账锁内完成，下一次对账不会重复踢。
 	for _, name := range kickOrder {
-		kickExpiredConnections(name, kicks[name])
+		kicked := kickExpiredConnections(name, kicks[name])
+		// 连接日志：受影响、开了日志的节点「拒绝/丢弃」页记 [到期]。
+		reason := "到期停用"
+		if e := st.Users[name]; e != nil && e.ExpireAt != "" {
+			reason = "到期停用（到期日 " + e.ExpireAt + "）"
+		}
+		connLogUserEvent("[到期]", name, kicks[name], kicked, reason, now)
 	}
 	return firstErr
 }
 
 // kickExpiredConnections 通过 Clash API 断开到期用户 / 对应入站（含单用户协议
 // 的整入站）的现有活跃连接。clash_api 没开时会补开（ensureClashAPI）。
-func kickExpiredConnections(name string, tags []string) {
+// 返回 入站 tag → 被断开连接的来源 IP（连接日志 [到期] 行用）。
+func kickExpiredConnections(name string, tags []string) map[string][]string {
 	if name == "" && len(tags) == 0 {
-		return
+		return nil
 	}
 	addr, secret, ok := clashAPIConf()
 	if !ok {
 		if err := ensureClashAPI(); err != nil {
 			log.Printf("到期断开连接：开启 clash_api 失败: %v", err)
-			return
+			return nil
 		}
 		addr, secret, ok = clashAPIConf()
 		if !ok {
-			return
+			return nil
 		}
 	}
 	base := "http://" + addr
 	req, err := http.NewRequest(http.MethodGet, base+"/connections", nil)
 	if err != nil {
-		return
+		return nil
 	}
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
 	resp, err := clashHTTPClient.Do(req)
 	if err != nil {
-		return
+		return nil
 	}
 	blob, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return
+		return nil
 	}
 	tagSet := map[string]bool{}
 	for _, t := range tags {
@@ -1044,22 +1051,27 @@ func kickExpiredConnections(name string, tags []string) {
 		}
 	}
 	var ids []string
+	src := map[string]clashConn{}
 	for _, c := range parseClashConns(blob) {
 		if c.User != "" && name != "" {
 			// 规则已能认出是哪个用户：只踢到期用户，不连带同入站的其它用户
 			if c.User == name {
 				ids = append(ids, c.ID)
+				src[c.ID] = c
 			}
 			continue
 		}
 		if name != "" && c.User == name {
 			ids = append(ids, c.ID)
+			src[c.ID] = c
 			continue
 		}
 		if c.Node != "" && tagSet[c.Node] {
 			ids = append(ids, c.ID)
+			src[c.ID] = c
 		}
 	}
+	kicked := map[string][]string{}
 	closed := 0
 	for _, id := range ids {
 		dr, err := http.NewRequest(http.MethodDelete, base+"/connections/"+url.PathEscape(id), nil)
@@ -1072,11 +1084,15 @@ func kickExpiredConnections(name string, tags []string) {
 		if r2, err := clashHTTPClient.Do(dr); err == nil {
 			r2.Body.Close()
 			closed++
+			if c := src[id]; c.Node != "" && c.SourceIP != "" {
+				kicked[c.Node] = append(kicked[c.Node], c.SourceIP)
+			}
 		}
 	}
 	if closed > 0 {
 		log.Printf("用户到期：断开 %s 的 %d 条活跃连接", name, closed)
 	}
+	return kicked
 }
 
 // purgeUserLimit 删用户时清掉其到期/IP 记录（重建保留数据时不调）。
@@ -1944,8 +1960,10 @@ func startUserLimitLoop() {
 			if err := reconcilePortProvinceNft(); err != nil {
 				log.Printf("端口连接地区限制启动对账失败: %v", err)
 			}
-			// 连接日志：旧版单文件里的拒绝/丢弃行一次性搬进 .deny.log。
+			// 连接日志：旧版单文件里的拒绝/丢弃行一次性搬进 .deny.log；
+			// 流量到量停用目录建基线（之后每分钟比对，新停用的记 [超流量]）。
 			connLogSplitLegacy()
+			connLogQuotaCheck(time.Now())
 			// 端口连接日志的新连接 log 链：按开关重建/删除。
 			if err := reconcileConnLogNft(); err != nil {
 				log.Printf("端口连接日志 nft 规则启动对账失败: %v", err)
@@ -1966,6 +1984,7 @@ func startUserLimitLoop() {
 					syncSelfStealProxyForm()
 					maybeAutoRefreshProvinceDB()
 					maybeReconcilePortProvinceNft()
+					connLogQuotaCheck(now)
 					if len(connLogEnabledPorts()) > 0 && haveCmd("nft") {
 						if err := reconcileConnLogNft(); err != nil {
 							log.Printf("端口连接日志 nft 规则对账失败: %v", err)

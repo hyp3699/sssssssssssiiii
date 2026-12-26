@@ -420,6 +420,8 @@ func connLogDedupe(st *connLogDedupeMap, key string, window time.Duration, now t
 func handleSingboxLogLine(line string, now time.Time) {
 	r, ok := parseKernelReject(line)
 	if !ok {
+		// 认证失败 / 握手失败（connlog_events.go）
+		handleInboundFailureLine(line, now)
 		return
 	}
 	// 边缘来源证据（设限制时判「流量明显经 CDN」用），不看日志开关。
@@ -491,11 +493,11 @@ func readSingboxLogConf(dir string) singboxLogConf {
 // singboxLogLevelWarn 日志配置会不会把拒绝行（ERROR）吞掉。
 func singboxLogLevelWarn(c singboxLogConf) string {
 	if c.Disabled {
-		return "sing-box 配置里 log.disabled = true：内核拒绝行不会打出来，这里记不到「拒绝」（面板不改你的日志设置）"
+		return "sing-box 配置里 log.disabled = true：内核拒绝行不会打出来，这里记不到「拒绝」「认证失败」「握手失败」（面板不改你的日志设置）"
 	}
 	switch c.Level {
 	case "fatal", "panic":
-		return "sing-box 日志级别是 " + c.Level + "：ERROR 级的拒绝行会被吞掉，这里记不到「拒绝」；改成 error / warn / info 才能看到（面板不改你的日志设置）"
+		return "sing-box 日志级别是 " + c.Level + "：ERROR 级的拒绝行会被吞掉，这里记不到「拒绝」「认证失败」「握手失败」；改成 error / warn / info 才能看到（面板不改你的日志设置）"
 	}
 	return ""
 }

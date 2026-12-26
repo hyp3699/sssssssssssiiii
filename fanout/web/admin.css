@@ -901,6 +901,19 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 #connlogbox .clogchip.on{background:var(--accent,#3b82f6);border-color:var(--accent,#3b82f6);color:#fff}
 #connlogbox .clogpre{flex:1 1 auto;min-height:180px;margin:10px 0 0;padding:8px 10px;background:#0e1116;border:1px solid var(--line);border-radius:8px;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;overflow-x:hidden;overflow-y:auto;-webkit-overflow-scrolling:touch;color:var(--text);min-width:0;max-width:100%}
+/* 「汇总」页：计数块、来源 IP 前 10、按来源地，长 IP / 地名自动换行 */
+#connlogbox .clogsum{margin-top:10px;font-size:13px;line-height:1.55;overflow-wrap:anywhere;word-break:break-all;min-width:0}
+#connlogbox .clogsumhd{color:var(--muted,#9aa4b2);font-size:12px}
+#connlogbox .clogcounts{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+#connlogbox .clogcnt{flex:1 1 84px;min-width:0;padding:6px 8px;border:1px solid var(--line);border-radius:8px;display:flex;flex-direction:column;font-size:12px}
+#connlogbox .clogcnt b{font-size:16px}
+#connlogbox .clogsumsec{margin-top:12px;font-weight:600;font-size:13px}
+#connlogbox .clogtop,#connlogbox .clogplaces{margin:6px 0 0;padding-left:0;list-style:none}
+#connlogbox .clogrank{flex:none;min-width:22px;color:var(--muted,#9aa4b2)}
+#connlogbox .clogtop li,#connlogbox .clogplaces li{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px dashed var(--line);min-width:0}
+#connlogbox .clogip{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;flex:1 1 auto;min-width:0}
+#connlogbox .clogpl{flex:1 1 auto;min-width:0;color:var(--muted,#9aa4b2)}
+#connlogbox .clogtop li b,#connlogbox .clogplaces li b{flex:none}
 /* 管理端口标题栏右侧「日志」按钮：和标题同一行、靠右，紧挨关闭图标 */
 #fwmanage .sheet .head .headbtn{flex:none;min-height:30px;padding:4px 12px;font-size:12.5px;white-space:nowrap}
 @media (max-width:640px){
