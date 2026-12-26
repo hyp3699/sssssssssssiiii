@@ -30,7 +30,77 @@ async function postJSON(path, body, server){
     if(typeof unlockReset === 'function') unlockReset();
     if(await requireUnlock()) d = await send();
   }
+  // v1.8.7 面板先刷新、服务器再重载：可能触发 sing-box 重载的操作成功后
+  // 武装 ack，等调用方刷新完列表（loadNodes 完成会立刻 ack）或 1.2 秒
+  // 兜底到点，再通知服务器重载。变更请求本身绝不重发。
+  if(d && !d.error && sbReloadPath(path)) sbReloadArm(server);
   return d;
+}
+
+// ---- v1.8.7 延迟重载 ack ----
+// 服务器把重载排队后先回响应；面板刷新完发 ack，服务器立即重载；
+// ack 没发到服务器有超时兜底。重载会掐断经本机节点访问面板的连接，
+// 所以状态轮询遇到网络错误自动重试，HTTP 错误（401/403 等）不重试。
+var sbReloadTimers = {};
+var sbReloadWatching = {};
+function sbReloadPath(path){
+  return /^\/(api\/(nodes|quick|certs|selfsteal|subs)\/|api\/firewall)/.test(path || '')
+    && !/\/reality-keypair$/.test(path || '');
+}
+function sbReloadKey(server){
+  return server || ((typeof srvCur !== 'undefined' && srvCur) || 'local');
+}
+function sbReloadArm(server){
+  const key = sbReloadKey(server);
+  clearTimeout(sbReloadTimers[key]);
+  sbReloadTimers[key] = setTimeout(() => { delete sbReloadTimers[key]; sbReloadAck(server); }, 1200);
+}
+// 列表刷新完成时调用：不等兜底计时，立刻 ack。
+function sbReloadAckNow(){
+  const key = sbReloadKey();
+  if(!sbReloadTimers[key]) return;
+  clearTimeout(sbReloadTimers[key]);
+  delete sbReloadTimers[key];
+  sbReloadAck();
+}
+async function sbReloadFetch(path, opts, server){
+  let r;
+  try{ r = await fetch(path.replace(/^\//, ''), srvOpts(opts, server)); }
+  catch(e){ return {netError: true}; }
+  const d = await r.json().catch(() => ({}));
+  if(!r.ok) return {httpError: r.status, error: d.error || ('HTTP ' + r.status)};
+  return d;
+}
+async function sbReloadAck(server){
+  const key = sbReloadKey(server);
+  const d = await sbReloadFetch('/api/singbox/reload-ack', {method: 'POST'}, server);
+  if(d.httpError) return; // 登录过期/无权限：不重试、不误判断线
+  if(d.netError){ sbReloadWatch(server, 0); return; } // ack 可能没送到，服务器超时兜底，照样盯结果
+  if(!d.pending && !d.running) return; // 这次操作没排重载
+  toast('sing-box 重载中…');
+  sbReloadWatch(server, d.generation || 0);
+}
+function sbReloadWatch(server, generation){
+  const key = sbReloadKey(server);
+  if(sbReloadWatching[key]) return;
+  sbReloadWatching[key] = true;
+  const deadline = Date.now() + 30000;
+  const poll = async () => {
+    const d = await sbReloadFetch('/api/singbox/reload-status', {}, server);
+    if(d.httpError){ delete sbReloadWatching[key]; return; }
+    if(!d.netError && !d.pending && !d.running && (d.done || 0) >= generation){
+      delete sbReloadWatching[key];
+      if(d.error) toast('sing-box 重载失败：' + d.error, true);
+      return;
+    }
+    if(Date.now() > deadline){
+      delete sbReloadWatching[key];
+      toast('sing-box 重载状态确认超时，请手动刷新确认', true);
+      return;
+    }
+    setTimeout(poll, 1000);
+  };
+  setTimeout(poll, 800);
 }
 
 // 一次性 Cloudflare 凭证：从 prefix 开头的几个输入框读出来，随请求发出去，后端用完即删、不保存。
@@ -430,6 +500,8 @@ async function loadNodes(quiet){
     nodesState = d;
     srvData.nodes = srvCur;
     renderNodes();
+    // v1.8.7：列表已刷新成新状态，立刻 ack 让服务器重载 sing-box
+    if(typeof sbReloadAckNow === 'function') sbReloadAckNow();
     if(nodeCur && $('#nodesheet').classList.contains('open')){
       // 面板开着时只更新标题上的状态，别重建表单
       const n = (d.nodes || []).find(x => x.file === nodeCur.file);

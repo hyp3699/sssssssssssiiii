@@ -1007,13 +1007,22 @@ func singboxCheck() error {
 	return nil
 }
 
-// applySingboxReload 让 sing-box 用上新配置。
+// applySingboxReload 把重载排队后立刻返回（v1.8.7 面板先刷新、
+// 服务器再重载，见 reload_defer.go）。调用方此时配置已写盘并通过
+// sing-box check；真正的重载等面板刷新完 ack 后立即执行，ack 没到
+// 则超时兜底。重载失败不再同步返回，记在重载状态里由面板轮询提示。
+func applySingboxReload() error {
+	scheduleSingboxReload()
+	return nil
+}
+
+// applySingboxReloadNow 立即让 sing-box 用上新配置（排队机制的执行端）。
 // 服务模式走 reloadSingboxService（systemctl reload 不行就直接 SIGHUP，
 // 进程没在跑时才 start），绝不重启正在跑的进程。
 // 托管模式（没有服务）时用面板后端那个 runner 重拉一次：子进程归它管，
 // 另起一个 runner 不认识旧进程；入站还在就 restart，没入站了就停掉，
 // 口径与 Native.apply 的 needsRunning 一致。
-func applySingboxReload() error {
+func applySingboxReloadNow() error {
 	if initSys := detectService(singbox.Service); initSys != "" {
 		return reloadSingboxService(singbox.Service, initSys)
 	}

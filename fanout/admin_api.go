@@ -132,6 +132,9 @@ func opsSince(since string) []opEntry {
 // 路径统一用 /api/ 前缀，跟原有接口一样走登录中间件。
 func registerAdminAPI(mux *http.ServeMux) {
 	// 入站
+	// 面板先刷新、服务器再重载 sing-box（v1.8.7，见 reload_defer.go）
+	mux.HandleFunc("/api/singbox/reload-ack", handleSingboxReloadAck)
+	mux.HandleFunc("/api/singbox/reload-status", handleSingboxReloadStatus)
 	mux.HandleFunc("/api/nodes", handleNodes)
 	mux.HandleFunc("/api/nodes/create", handleNodeCreate)
 	mux.HandleFunc("/api/nodes/detail", handleNodeDetail)

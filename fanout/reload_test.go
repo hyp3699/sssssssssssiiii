@@ -100,6 +100,9 @@ func TestApplySingboxReloadManagedRestartsHosted(t *testing.T) {
 	if err := applySingboxReload(); err != nil {
 		t.Fatalf("applySingboxReload: %v", err)
 	}
+	// v1.8.7 延迟重载：面板刷新后 ack 才真正重载
+	ackSingboxReload()
+	waitReloadDone(t)
 	if !singboxHostedByFanout() {
 		t.Fatal("托管模式下改配置后，fanout 托管的 sing-box 应当已启动")
 	}
@@ -107,6 +110,8 @@ func TestApplySingboxReloadManagedRestartsHosted(t *testing.T) {
 	if err := applySingboxReload(); err != nil {
 		t.Fatalf("第二次 applySingboxReload: %v", err)
 	}
+	ackSingboxReload()
+	waitReloadDone(t)
 	pid2 := hostedSingboxPID(t)
 	if pid1 == pid2 {
 		t.Fatalf("第二次重载应当重启托管进程，pid 不该相同（都是 %d）", pid1)

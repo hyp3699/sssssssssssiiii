@@ -897,9 +897,9 @@ func reloadCertServices() error {
 		errs = append(errs, "nginx: "+err.Error())
 	}
 	if initSys := detectService(singbox.Service); initSys != "" {
-		if err := reloadSingboxService(singbox.Service, initSys); err != nil {
-			errs = append(errs, "sing-box: "+err.Error())
-		}
+		// 与节点操作同一套延迟重载（v1.8.7）：面板先刷新再重载，
+		// 失败记在重载状态里由面板提示，这里不再同步报错。
+		scheduleSingboxReload()
 	} else {
 		log.Printf("本机没有 sing-box 服务；证书已更新，重启 fanout 后生效")
 	}

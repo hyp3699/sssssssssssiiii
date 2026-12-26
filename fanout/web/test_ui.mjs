@@ -2922,7 +2922,7 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   };
   const res = await ctx.createOnServers({protocol: 'vless', port: 443}, ['local', 'ab12', 'cd34']);
   ctx.fetch = realFetch;
-  assert(seen.length === 3 && seen.every(x => x.endsWith('api/nodes/create')), '每台各发一次创建');
+  assert(seen.filter(x => x.endsWith('api/nodes/create')).length === 3, '每台各发一次创建'); // v1.8.7 成功那台还会发 reload-ack，不计入创建
   assert(res[0].ok && res[0].tag === 'vless-reality-2', '本机成功');
   assert(!res[1].ok && res[1].error.includes('占用'), '东京失败：端口占用');
   assert(!res[2].ok && res[2].error.includes('离线'), '大阪失败：离线');
@@ -7548,4 +7548,51 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(adminJs.includes("postJSON('/api/firewall/provinces', {port, provinces: list})"), '前端保存端口地区限制接口路径正确');
   ctx.closeModal('nodeprov');
   ctx.closeModal('fwmanage');
+}
+
+// ---- v1.8.7 面板先刷新、服务器再重载 sing-box ----
+{
+  const savedFetch = ctx.fetch;
+  const savedSetTimeout = ctx.setTimeout;
+  const savedClearTimeout = ctx.clearTimeout;
+  let timers = [];
+  ctx.setTimeout = (fn, ms) => { timers.push({fn, ms}); return timers.length; };
+  ctx.clearTimeout = () => {};
+  const calls = [];
+  let statusReply = {pending: false, running: false, generation: 1, done: 1};
+  ctx.fetch = async (url, opts) => {
+    calls.push(url);
+    if (url === 'api/nodes/delete') return {ok: true, status: 200, json: async () => ({ok: true})};
+    if (url === 'api/singbox/reload-ack') return {ok: true, status: 200, json: async () => ({pending: true, running: true, generation: 1, done: 0})};
+    if (url === 'api/singbox/reload-status') return {ok: true, status: 200, json: async () => statusReply};
+    return {ok: true, status: 200, json: async () => ({})};
+  };
+  ctx.srvCur = 'local';
+  const d = await ctx.postJSON('/api/nodes/delete', {file: 'x.json'});
+  assert(!d.error && calls.filter(u => u === 'api/nodes/delete').length === 1, '删除请求只发一次');
+  assert(!calls.includes('api/singbox/reload-ack'), '刷新前不 ack（服务器不提前重载）');
+  ctx.sbReloadAckNow(); // 模拟 loadNodes 刷新完成
+  await new Promise(r => setImmediate(r));
+  assert(calls.filter(u => u === 'api/singbox/reload-ack').length === 1, '列表刷新完成后立刻 ack');
+  assert(el('#toast').textContent.includes('重载中'), 'ack 后显示 sing-box 重载中');
+  // 跑掉轮询计时器：状态已完成，无失败提示
+  for (const t of timers.splice(0)) { t.fn(); await new Promise(r => setImmediate(r)); }
+  assert(calls.includes('api/singbox/reload-status'), '后台轮询重载状态确认恢复');
+
+  // 重载失败要明确提示
+  statusReply = {pending: false, running: false, generation: 2, done: 2, error: 'boom'};
+  ctx.sbReloadWatching = {};
+  ctx.sbReloadWatch(null, 2);
+  for (const t of timers.splice(0)) { t.fn(); await new Promise(r => setImmediate(r)); }
+  assert(el('#toast').textContent.includes('重载失败'), '重载失败明确提示不假装成功');
+
+  // HTTP 错误（403）不重试、不误判断线
+  calls.length = 0;
+  ctx.fetch = async (url) => { calls.push(url); return {ok: false, status: 403, json: async () => ({error: 'forbidden'})}; };
+  await ctx.sbReloadAck();
+  assert(calls.length === 1 && !calls.includes('api/singbox/reload-status'), 'ack 遇 HTTP 错误不重试');
+
+  ctx.fetch = savedFetch;
+  ctx.setTimeout = savedSetTimeout;
+  ctx.clearTimeout = savedClearTimeout;
 }
