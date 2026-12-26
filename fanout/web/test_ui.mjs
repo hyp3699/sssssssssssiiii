@@ -5340,14 +5340,14 @@ async function run(name, want, fn){
   const subEpPayload = (o) => subUrlPayload(Object.assign({
     kind: 'endpoints', enabled: true,
     url: 'https://fanout.example.com/sub-warp/epToken1234567890abcdef',
-    endpoints: 25, endpoint_groups: {warp_ipv6: 24, warp_ipv4: 1, zt_ipv6: 0, zt_ipv4: 0},
+    endpoints: 67, official_endpoints: 42, pool_endpoints: 25, endpoint_groups: {official: 42, warp_ipv6: 24, warp_ipv4: 1, zt_ipv6: 0, zt_ipv4: 0},
     endpoint_pool: 'warp', endpoint_pool_label: '普通 WARP 端点', endpoint_zt: false,
     builtin: false, fetched_at: '2026-12-22T08:00:00+08:00', sub_bytes: 8192,
   }, o || {}));
   const subEpZtPayload = (o) => subEpPayload(Object.assign({
     warp_id: 'w3', warp_name: 'WARP-ZT', warp_zerotrust: true,
     endpoint_pool: 'zerotrust', endpoint_pool_label: 'ZeroTrust 端点', endpoint_zt: true,
-    endpoints: 16, endpoint_groups: {warp_ipv6: 0, warp_ipv4: 0, zt_ipv6: 12, zt_ipv4: 4},
+    endpoints: 16, official_endpoints: 0, pool_endpoints: 16, endpoint_groups: {official: 0, warp_ipv6: 0, warp_ipv4: 0, zt_ipv6: 12, zt_ipv4: 4},
   }, o || {}));
   ctx.renderWarp(mkNodes().concat([baseW3]));
   responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w1'] = subUrlPayload();
@@ -5520,7 +5520,7 @@ async function run(name, want, fn){
     el('#warpSubNote').textContent.includes('两种端点不混用') &&
     el('#warpSubNote').textContent.includes('一般无需设置「前置代理」'),
     'WARP端点 用法说明写明按身份只取对应两组端点、两种端点不混用、一般无需前置代理');
-  assert(el('#warpSubStatus').textContent.includes('普通 WARP 端点 25 条（IPv6 + IPv4，已去重）') &&
+  assert(el('#warpSubStatus').textContent.includes('普通 WARP 端点 67 条（官方入口 42 + 端点池 25，IPv6 + IPv4，已去重）') &&
     el('#warpSubStatus').textContent.includes('上次更新'),
     'WARP端点 状态显示普通 WARP 端点池与去重后条数、上次更新');
   assert(el('#warpSubEnabled').checked === true &&
@@ -5600,7 +5600,7 @@ async function run(name, want, fn){
   ctx.fetch = realFetchSub;
   assert(fetchedSubUrls.includes('api/warp/vpngate-sub?kind=endpoints&warp_id=w3') &&
     el('#warpSubWarpName').textContent === '当前节点：WARP-ZT（ZeroTrust）' &&
-    el('#warpSubStatus').textContent.includes('ZeroTrust 端点 16 条（IPv6 + IPv4，已去重）'),
+    el('#warpSubStatus').textContent.includes('ZeroTrust 端点 16 条（端点池 16，IPv6 + IPv4，已去重）'),
     '切到 WARP端点 继续用进入节点的 warp_id=w3，端点池统计切到 ZeroTrust 16 条');
   fetchedSubUrls.length = 0;
   ctx.fetch = async (url, opts) => {

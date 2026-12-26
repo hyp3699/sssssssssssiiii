@@ -5150,7 +5150,7 @@ function warpSubKind(){ return warpSubTab === 'endpoints' ? 'endpoints' : 'vpnga
 function warpSubTabLabel(kind){ return kind === 'endpoints' ? 'WARP端点' : 'VPN Gate'; }
 function warpSubNoteText(kind){
   if(kind === 'endpoints')
-    return '包含 WARP直连 节点和当前 WARP 身份对应的端点池：普通 WARP 身份只加入 WARP IPv6 / WARP IPv4 两组，ZeroTrust 身份只加入 ZeroTrust IPv6 / ZeroTrust IPv4 两组（IPv6 + IPv4，按地址去重，两种端点不混用）。一般无需设置「前置代理」，除非想让端点经 WARP直连 链式出去。';
+    return '包含 WARP直连 节点、官方端点展开和当前 WARP 身份对应的端点池：普通 WARP 身份只加入官方入口（WG 网段×端口 64 条 / MASQUE H2+H3 42 条，同一身份复制换接入点）和 WARP IPv6 / WARP IPv4 两组端点池，ZeroTrust 身份只加入 ZeroTrust IPv6 / ZeroTrust IPv4 两组端点池（不加官方入口）（IPv6 + IPv4，按地址去重，两种端点不混用）。一般无需设置「前置代理」，除非想让端点经 WARP直连 链式出去。';
   return '手机 → WARP直连 → VPN Gate 出口 → 网站（服务器不开启出口隧道）。Throne 中把该订阅分组的「前置代理」设为订阅里的 WARP直连 节点；不设前置代理，出口是直连的。';
 }
 function warpSubCurrentID(){
@@ -5271,7 +5271,9 @@ function renderWarpSub(d){
       let s;
       if(kind === 'endpoints'){
         const pool = d.endpoint_pool_label || ((d.endpoint_pool === 'zerotrust' || d.endpoint_zt) ? 'ZeroTrust 端点' : '普通 WARP 端点');
-        s = pool + ' ' + (d.endpoints || 0) + ' 条（IPv6 + IPv4，已去重）';
+        const official = d.official_endpoints || 0;
+        const poolCount = d.pool_endpoints !== undefined ? d.pool_endpoints : Math.max(0, (d.endpoints || 0) - official);
+        s = pool + ' ' + (d.endpoints || 0) + ' 条（' + (official ? '官方入口 ' + official + ' + ' : '') + '端点池 ' + poolCount + '，IPv6 + IPv4，已去重）';
       }else{
         s = '出口 ' + (d.exits || 0) + ' 条（' + (d.countries || 0) + ' 个国家/地区）';
         if(d.skipped) s += '，跳过坏配置 ' + d.skipped + ' 条';

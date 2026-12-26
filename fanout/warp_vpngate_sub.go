@@ -4,9 +4,11 @@ package main
 //
 // 同一路径前缀 /sub-warp/<token> 由两组独立令牌/状态区分：
 //   - vpngate：WARP 直连 + 全部 VPN Gate 出口（OpenVPN 配置档 JSON）；
-//   - endpoints：WARP 直连 + 当前 WARP 身份对应的第三方端点池（普通 WARP
-//     身份只取 WarpIPv6+WarpIPv4 两组，ZeroTrust 身份只取 ZTIPv6+ZTIPv4
-//     两组，各自按 endpoint 去重，两种端点不混用）。
+//   - endpoints：WARP 直连 + 官方端点批量展开（普通 WARP 身份：WG 网段
+//     ×端口 64 条 / MASQUE H2 14 + H3 28 条，同一身份复制换 endpoint；
+//     ZeroTrust 身份不加官方段）+ 当前 WARP 身份对应的第三方端点池
+//     （普通 WARP 身份只取 WarpIPv6+WarpIPv4 两组，ZeroTrust 身份只取
+//     ZTIPv6+ZTIPv4 两组，各自按 endpoint 去重，两种端点不混用）。
 // 两组都不包含任何面板节点，也不按国家/地区过滤（固定全部）。
 //
 // 形态（查 Throne 源码定的，不是猜的）：
@@ -32,6 +34,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -559,9 +562,119 @@ func warpEndpointSubItems(warp *warpIdentity, g *warpEndpointGroups) []warpEndpo
 	return out
 }
 
-// buildWarpEndpointsSubLines 生成 WARP端点 订阅全部行：WARP 直连 + 当前
-// WARP 身份对应端点池（普通 WARP 或 ZeroTrust 两组，按 endpoint 去重），
-// 不含面板节点、不混用两种端点。
+// 官方端点批量展开（v1.8.4 起）：同一份 WARP 身份复制到 Cloudflare 官方
+// 接入网段 × 常用端口，入口多、某个 IP/端口被封或限速时客户端里换一个
+// 就能用。网段/端口表参考公开的 WARP endpoint 清单（CMToolbox/WARP.yaml
+// 的 ips.json 同款）；/24 网段每次生成订阅时随机抽主机位，避免所有订阅
+// 都挤在同一个 IP 上。出口仍由 Cloudflare 按客户端源 IP 分配，展开的
+// 只是接入点，不增加出口。
+var (
+	// WG 官方网段（15 个 /24）+ engage 域名，× 4 个端口 = 64 条。
+	warpOfficialWGRanges = []string{
+		"8.6.112", "8.34.70", "8.34.146", "8.35.211",
+		"8.39.125", "8.39.204", "8.39.214", "8.47.69",
+		"162.159.192", "162.159.193", "162.159.195",
+		"188.114.96", "188.114.97", "188.114.98", "188.114.99",
+	}
+	warpOfficialWGPorts = []int{2408, 500, 1701, 4500}
+	// MASQUE H2 官方网段（198/199 两段随机抽主机位，避开 .1——.1 是普通
+	// CDN 边缘、H2 不可用）× 7 个端口 = 14 条。
+	warpOfficialMasqueH2Ranges = []string{"162.159.198", "162.159.199"}
+	// MASQUE H3 官方地址（固定 4 个）× 7 个端口 = 28 条。
+	warpOfficialMasqueH3Hosts = []string{
+		"162.159.198.1", "162.159.198.2", "162.159.199.1", "162.159.199.2",
+	}
+	warpOfficialMasquePorts = []int{443, 500, 1701, 4500, 4443, 8443, 8095}
+)
+
+// warpOfficialEndpointCount 当前身份官方展开的条数（payload 计数与 UI 用）：
+// ZeroTrust 身份不加普通 WARP 官方段（接入点是另一套），为 0。
+func warpOfficialEndpointCount(warp *warpIdentity) int {
+	if warp == nil || warp.ZeroTrust {
+		return 0
+	}
+	if warp.Type == "masque" {
+		return len(warpOfficialMasqueH2Ranges)*len(warpOfficialMasquePorts) +
+			len(warpOfficialMasqueH3Hosts)*len(warpOfficialMasquePorts)
+	}
+	return (len(warpOfficialWGRanges) + 1) * len(warpOfficialWGPorts)
+}
+
+// warpRandHostByte 在 [lo, hi] 内随机抽一个主机位（crypto/rand，拒绝采样
+// 避免取模偏差；随机源失败时退回 lo，不阻断订阅生成）。
+func warpRandHostByte(lo, hi int) int {
+	span := hi - lo + 1
+	if span <= 1 {
+		return lo
+	}
+	limit := 256 - 256%span
+	var b [1]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return lo
+		}
+		if int(b[0]) < limit {
+			return lo + int(b[0])%span
+		}
+	}
+}
+
+// buildWarpOfficialSubLines 生成官方展开行：复制身份、换 endpoint（MASQUE
+// 再锁定 transport），走现有 link() / throneMasqueLink()。条目外层、端口
+// 内层；网段条目先随机抽一个主机位再展开端口。
+func buildWarpOfficialSubLines(warp *warpIdentity, unique func(string) string) []string {
+	if warp == nil || warp.ZeroTrust {
+		return nil
+	}
+	var lines []string
+	if warp.Type == "masque" {
+		n := 0
+		for _, prefix := range warpOfficialMasqueH2Ranges {
+			host := fmt.Sprintf("%s.%d", prefix, warpRandHostByte(2, 254))
+			for _, port := range warpOfficialMasquePorts {
+				n++
+				ep := *warp
+				ep.Endpoint = net.JoinHostPort(host, strconv.Itoa(port))
+				ep.Transport = "h2"
+				ep.Name = unique(fmt.Sprintf("WARP官方-MASQUE-H2-%02d", n))
+				lines = append(lines, ep.throneMasqueLink())
+			}
+		}
+		n = 0
+		for _, host := range warpOfficialMasqueH3Hosts {
+			for _, port := range warpOfficialMasquePorts {
+				n++
+				ep := *warp
+				ep.Endpoint = net.JoinHostPort(host, strconv.Itoa(port))
+				ep.Transport = "h3"
+				ep.Name = unique(fmt.Sprintf("WARP官方-MASQUE-H3-%02d", n))
+				lines = append(lines, ep.throneMasqueLink())
+			}
+		}
+		return lines
+	}
+	hosts := make([]string, 0, len(warpOfficialWGRanges)+1)
+	for _, prefix := range warpOfficialWGRanges {
+		hosts = append(hosts, fmt.Sprintf("%s.%d", prefix, warpRandHostByte(1, 254)))
+	}
+	hosts = append(hosts, "engage.cloudflareclient.com")
+	n := 0
+	for _, host := range hosts {
+		for _, port := range warpOfficialWGPorts {
+			n++
+			ep := *warp
+			ep.Endpoint = net.JoinHostPort(host, strconv.Itoa(port))
+			ep.Name = unique(fmt.Sprintf("WARP官方-WG-%02d", n))
+			lines = append(lines, ep.link())
+		}
+	}
+	return lines
+}
+
+// buildWarpEndpointsSubLines 生成 WARP端点 订阅全部行：WARP 直连 + 官方
+// 端点展开（普通 WARP 身份 WG 64 / MASQUE H2+H3 42，ZeroTrust 不加）+
+// 当前 WARP 身份对应第三方端点池（普通 WARP 或 ZeroTrust 两组，按
+// endpoint 去重），不含面板节点、不混用两种端点。
 func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) []string {
 	var lines []string
 	unique := newSubUniqueNamer()
@@ -572,6 +685,7 @@ func buildWarpEndpointsSubLines(warp *warpIdentity, groups *warpEndpointGroups) 
 	} else {
 		lines = append(lines, direct.link())
 	}
+	lines = append(lines, buildWarpOfficialSubLines(warp, unique)...)
 	for _, item := range warpEndpointSubItems(warp, groups) {
 		ep := *warp
 		ep.Endpoint = item.Endpoint
@@ -783,7 +897,11 @@ func vpngateSubPayloadWithWarpID(r *http.Request, kind, warpID string) map[strin
 		if cache.UpdatedAt > 0 {
 			fetchedAt = time.Unix(cache.UpdatedAt, 0).Format(time.RFC3339)
 		}
-		payload["endpoints"] = len(items)
+		official := warpOfficialEndpointCount(warp)
+		counts["official"] = official
+		payload["endpoints"] = len(items) + official
+		payload["official_endpoints"] = official
+		payload["pool_endpoints"] = len(items)
 		payload["endpoint_groups"] = counts
 		payload["endpoint_pool"] = warpEndpointPoolKey(warpZT)
 		payload["endpoint_pool_label"] = warpEndpointPoolLabel(warpZT)
