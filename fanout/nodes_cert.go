@@ -410,7 +410,7 @@ func isPreservedLinkLine(line string) bool {
 	if sl.Scheme == "vmess" {
 		frag = str(sl.Vmess["ps"])
 	}
-	if strings.Contains(frag, "_cdn") || strings.Contains(frag, "Tunnel-") || isCDNRemark(frag) {
+	if (strings.Contains(frag, "_cdn") && !isCDNNegated(frag)) || strings.Contains(frag, "Tunnel-") || isCDNRemark(frag) {
 		return true
 	}
 	if _, ok := quickTunnelKey(sl); ok {

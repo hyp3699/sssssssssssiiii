@@ -186,6 +186,29 @@ func quickUnitURLPort(unit string) int {
 	return p
 }
 
+// bindV6OnlyPath 内核 net.ipv6.bindv6only；做成变量方便单测。
+var bindV6OnlyPath = "/proc/sys/net/ipv6/bindv6only"
+
+// quickOriginHost 单元 --url 回源写哪个本机地址：面板建的专用入站只听
+// 127.0.0.1，写 127.0.0.1；脚本建的入站常听 "::"，bindv6only=0（默认）时
+// 同样收 IPv4 回环，也写 127.0.0.1。只有入站只听 ::1，或听 "::" 且
+// bindv6only=1（"::" 不收 IPv4）时 127.0.0.1 连不上，这时写 localhost——
+// cloudflared 会把 ::1 / 127.0.0.1 都试一遍（与脚本 qt_write_unit 同一规则）。
+func quickOriginHost(n *node) string {
+	if n == nil {
+		return "127.0.0.1"
+	}
+	switch strings.Trim(n.Listen, "[]") {
+	case "::1":
+		return "localhost"
+	case "::":
+		if b, err := os.ReadFile(bindV6OnlyPath); err == nil && strings.TrimSpace(string(b)) == "1" {
+			return "localhost"
+		}
+	}
+	return "127.0.0.1"
+}
+
 // quickUnitUsesLocalhost 单元 --url 还是旧写法 localhost（v1.8.8 及以前）。
 // 入站只听 127.0.0.1，localhost 在部分系统先解析到 ::1，cloudflared 回源
 // 会先失败再回退；v1.8.9 起写 127.0.0.1。
@@ -206,7 +229,7 @@ func quickRewriteLocalhostUnit(n *node) {
 		return
 	}
 	unit := quickUnitForNode(n)
-	if !quickUnitUsesLocalhost(unit) || quickUnitURLPort(unit) != n.Port {
+	if !quickUnitUsesLocalhost(unit) || quickUnitURLPort(unit) != n.Port || quickOriginHost(n) != "127.0.0.1" {
 		return
 	}
 	if err := quickWriteUnit(n); err != nil {
@@ -351,7 +374,7 @@ StartLimitIntervalSec=0
 Type=simple
 Environment=HOME=%s
 ExecStartPre=/bin/sh -c ': > %s/%s.log'
-ExecStart=%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile %s/%s.log --url %s://127.0.0.1:%d%s
+ExecStart=%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile %s/%s.log --url %s://%s:%d%s
 ExecStartPost=-%s -refresh-quick %s
 StandardOutput=append:%s/%s.log
 StandardError=append:%s/%s.log
@@ -362,7 +385,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 `, n.Kind, n.Number, lp.QuickDir, lp.QuickDir, name,
-		lp.QuickBin, lp.QuickDir, name, scheme, n.Port, extra,
+		lp.QuickBin, lp.QuickDir, name, scheme, quickOriginHost(n), n.Port, extra,
 		fanoutSelfPath(), name, lp.QuickDir, name, lp.QuickDir, name)
 	path := filepath.Join(lp.QuickUnitDir, name+".service")
 	if err := writeFileAtomic(path, []byte(unit), 0644); err != nil {

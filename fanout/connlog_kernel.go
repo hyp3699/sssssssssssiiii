@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -169,6 +170,10 @@ func (f *connLogFollower) loop(ctx context.Context) {
 func connLogRunCmd(ctx context.Context, onLine func(string), name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = 3 * time.Second
+	// 子进程带上标记：面板崩了（kill -9 / panic）journalctl 会被过继给 1 号
+	// 进程继续跑。Pdeathsig 用不了（在 inMainNetns 锁住的临时线程上起，线程
+	// 一退就会误杀），下次启动由 connLogKillOrphans 按这个标记收尸。
+	cmd.Env = append(os.Environ(), connLogChildEnv)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -900,4 +905,109 @@ func connLogNodeKernelStatus() map[string]any {
 		out["warn"] = src.warn
 	}
 	return out
+}
+
+// connLogChildEnv 面板起的日志子进程（journalctl）环境里的标记。
+const connLogChildEnv = "FANOUT_CONNLOG=1"
+
+// connLogProcRoot /proc 位置；做成变量方便单测。
+var connLogProcRoot = "/proc"
+
+// connLogOrphanMatch 判断一个进程是不是上一个面板留下的日志子进程：父进程
+// 是 1 号（原面板已经没了），命令行就是 connLogRunCmd 起的两种 journalctl
+// 之一（逐参数完全相同，-u 后的服务名不限），环境里带 connLogChildEnv。
+// 三条都满足才算，用户自己开的 journalctl -f 不会被误杀。
+func connLogOrphanMatch(ppid int, argv []string, environ []string) bool {
+	if ppid != 1 || len(argv) == 0 || filepath.Base(argv[0]) != "journalctl" {
+		return false
+	}
+	marked := false
+	for _, e := range environ {
+		if e == connLogChildEnv {
+			marked = true
+			break
+		}
+	}
+	if !marked {
+		return false
+	}
+	a := argv[1:]
+	eq := func(want ...string) bool {
+		if len(a) != len(want) {
+			return false
+		}
+		for i := range want {
+			if want[i] != "*" && a[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return eq("-u", "*", "-f", "-n", "0", "-o", "short-iso", "--no-pager") && a[1] != "" ||
+		eq("-k", "-f", "-n", "0", "-o", "cat", "--no-pager")
+}
+
+// connLogProcPPID 从 /proc/<pid>/stat 取父进程号（comm 可能带空格和括号，
+// 从最后一个 ')' 之后数）。
+func connLogProcPPID(stat string) int {
+	i := strings.LastIndexByte(stat, ')')
+	if i < 0 {
+		return -1
+	}
+	f := strings.Fields(stat[i+1:])
+	if len(f) < 2 {
+		return -1
+	}
+	n, err := strconv.Atoi(f[1])
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// connLogKillOrphans 面板启动时杀掉上一个面板崩溃后留下的 journalctl 子进程，
+// 返回杀掉的 pid。只看 /proc，读不到的进程跳过。
+func connLogKillOrphans() []int {
+	ents, err := os.ReadDir(connLogProcRoot)
+	if err != nil {
+		return nil
+	}
+	split := func(b []byte) []string {
+		s := strings.TrimRight(string(b), "\x00")
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "\x00")
+	}
+	var killed []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == os.Getpid() {
+			continue
+		}
+		dir := filepath.Join(connLogProcRoot, e.Name())
+		stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+		if err != nil {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+		if err != nil {
+			continue
+		}
+		env, err := os.ReadFile(filepath.Join(dir, "environ"))
+		if err != nil {
+			continue
+		}
+		if !connLogOrphanMatch(connLogProcPPID(string(stat)), split(cmdline), split(env)) {
+			continue
+		}
+		if connLogProcRoot == "/proc" {
+			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+				continue
+			}
+			log.Printf("连接日志：杀掉上次面板遗留的 journalctl 子进程 pid=%d", pid)
+		}
+		killed = append(killed, pid)
+	}
+	return killed
 }

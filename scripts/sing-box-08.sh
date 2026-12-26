@@ -7891,9 +7891,17 @@ qt_sync_watchdog() {
 }
 qt_write_unit() {
     local config_file="$1" inbound_type="$2" inbound_number="$3"
-    local name port scheme extra=""
+    local name port scheme extra="" listen origin_host="127.0.0.1"
     port=$(jq -r '.inbounds[0].listen_port // empty' "$config_file" 2>/dev/null)
     [ -z "$port" ] && { red "未获取到入站端口！"; return 1; }
+    # 回源地址与面板一致写 127.0.0.1：专用隧道入站只听 127.0.0.1；普通入站听 "::"，
+    # bindv6only=0（默认）时也收 IPv4 回环。只有只听 ::1、或听 "::" 且 bindv6only=1
+    # （"::" 不收 IPv4）时 127.0.0.1 连不上，才写 localhost（cloudflared 会把 ::1 也试一遍）。
+    listen=$(jq -r '.inbounds[0].listen // empty' "$config_file" 2>/dev/null)
+    case "$listen" in
+        ::1|"[::1]") origin_host="localhost" ;;
+        ::|"[::]") [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null)" = "1" ] && origin_host="localhost" ;;
+    esac
     if [ "$(jq -r '.inbounds[0].tls.enabled // false' "$config_file" 2>/dev/null)" = "true" ]; then
         scheme="https"; extra="--no-tls-verify"
     else
@@ -7911,7 +7919,7 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=${QT_DIR}
 ExecStartPre=/bin/sh -c ': > ${QT_DIR}/${name}.log'
-ExecStart=${QT_BIN} tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile ${QT_DIR}/${name}.log --url ${scheme}://localhost:${port} ${extra}
+ExecStart=${QT_BIN} tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --logfile ${QT_DIR}/${name}.log --url ${scheme}://${origin_host}:${port} ${extra}
 ExecStartPost=-/bin/bash -c 'SB_LOAD_ONLY=1 . ${work_dir}/sb.sh >/dev/null 2>&1; qt_refresh_url "${config_file}" "${inbound_type}" "${inbound_number}" >/dev/null 2>&1'
 TimeoutStartSec=90
 Restart=always

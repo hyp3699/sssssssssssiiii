@@ -77,6 +77,9 @@ func main() {
 		log.Fatal(err)
 	}
 	defer unlock()
+	// 上一个面板崩溃时留下的连接日志 journalctl 子进程（已过继给 1 号）收掉，
+	// 不然每崩一次就多一个常驻进程。
+	connLogKillOrphans()
 
 	// 定下这台机器上属于本实例的 netns 名与网段。默认目录沿用老名字，
 	// 换了目录就自动隔离，免得两个实例互相拆隧道（见 instance.go）

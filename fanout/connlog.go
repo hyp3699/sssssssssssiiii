@@ -154,6 +154,12 @@ func connLogLock(path string) *sync.Mutex {
 // connLogAppend 追加若干行；追加后会超过上限时先把旧内容裁到最新的约一半
 // （整行切），保证文件始终 ≤ connLogMaxBytes。
 func connLogAppend(path string, lines []string) error {
+	return connLogAppendIf(path, lines, nil)
+}
+
+// connLogAppendIf 同 connLogAppend；ok 非空时拿到文件锁后再问一次，返回
+// false 就整批丢掉（后台队列用：入队后日志被清空 / 节点被删就不再写）。
+func connLogAppendIf(path string, lines []string, ok func() bool) error {
 	if len(lines) == 0 {
 		return nil
 	}
@@ -170,6 +176,9 @@ func connLogAppend(path string, lines []string) error {
 	mu := connLogLock(path)
 	mu.Lock()
 	defer mu.Unlock()
+	if ok != nil && !ok() {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -217,6 +226,65 @@ var connLogSync = false
 type connLogWrite struct {
 	path  string
 	lines []string
+	gen   uint64 // 入队时该文件的代数（connLogGen）
+}
+
+// 每个日志文件一个「代数」：清空、删节点、关开关时 +1。队列里在那之前
+// 入队的行代数对不上，写入协程直接丢掉——否则清空/删节点之后，排队的
+// 旧行会把文件重新建出来（删了的节点留下孤儿日志，清空的页又冒出旧行）。
+var (
+	connLogGenMu sync.Mutex
+	connLogGens  = map[string]uint64{}
+)
+
+func connLogGen(path string) uint64 {
+	connLogGenMu.Lock()
+	defer connLogGenMu.Unlock()
+	return connLogGens[path]
+}
+
+// connLogBumpGenLocked 代数 +1；调用方持有该文件的 connLogLock，保证和
+// 正在进行的追加互斥（要么写完再清，要么清完后那批被丢）。
+func connLogBumpGenLocked(path string) {
+	connLogGenMu.Lock()
+	connLogGens[path]++
+	connLogGenMu.Unlock()
+}
+
+// connLogBumpGen 拿文件锁后代数 +1（关开关时用，不删文件）。
+func connLogBumpGen(path string) {
+	mu := connLogLock(path)
+	mu.Lock()
+	connLogBumpGenLocked(path)
+	mu.Unlock()
+}
+
+// connLogTargetLive 日志文件对应的节点 / 端口现在还该不该写：开关还开着，
+// 节点的入站文件还在。认不出的路径（不是 node-*/port-*）照写。
+func connLogTargetLive(path string) bool {
+	base := strings.TrimSuffix(filepath.Base(path), ".log")
+	base = strings.TrimSuffix(base, ".deny")
+	st := loadConnLogSettings()
+	switch {
+	case strings.HasPrefix(base, "node-"):
+		file := strings.TrimPrefix(base, "node-") + ".json"
+		if !st.Nodes[file] {
+			return false
+		}
+		return pathExists(filepath.Join(panelPaths().ConfDir, file))
+	case strings.HasPrefix(base, "port-"):
+		return st.Ports[strings.TrimPrefix(base, "port-")]
+	}
+	return true
+}
+
+// connLogWriteQueued 写入协程处理一批：开关已关 / 节点已删 / 入队后被清空
+// 过（代数变了）的整批丢掉。
+func connLogWriteQueued(w connLogWrite) error {
+	if !connLogTargetLive(w.path) {
+		return nil
+	}
+	return connLogAppendIf(w.path, w.lines, func() bool { return connLogGen(w.path) == w.gen })
 }
 
 var (
@@ -259,12 +327,12 @@ func connLogEmitRaw(path string, lines []string) {
 		connLogWriteCh = make(chan connLogWrite, 256)
 		go func() {
 			for w := range connLogWriteCh {
-				connLogNoteErr(connLogAppend(w.path, w.lines))
+				connLogNoteErr(connLogWriteQueued(w))
 			}
 		}()
 	})
 	select {
-	case connLogWriteCh <- connLogWrite{path: path, lines: lines}:
+	case connLogWriteCh <- connLogWrite{path: path, lines: lines, gen: connLogGen(path)}:
 	default:
 		connLogNoteErr(fmt.Errorf("写入队列已满，丢弃 %d 行", len(lines)))
 	}
@@ -376,17 +444,87 @@ func connLogTail(path string, n int, ip string) (lines []string, size int64, err
 		return nil, 0, err
 	}
 	size = int64(len(blob))
-	ip = strings.TrimSpace(ip)
+	match := connLogIPMatcher(ip)
 	all := strings.Split(strings.TrimRight(string(blob), "\n"), "\n")
 	out := make([]string, 0, n)
 	for i := len(all) - 1; i >= 0 && len(out) < n; i-- {
 		l := all[i]
-		if l == "" || (ip != "" && !strings.Contains(l, ip)) {
+		if l == "" || (match != nil && !match(l)) {
 			continue
 		}
 		out = append(out, l)
 	}
 	return out, size, nil
+}
+
+// connLogSrcAddr 把一个来源写法（1.2.3.4 / 1.2.3.4:5 / [2001:db8::1]:5 /
+// 2001:db8::1）拆成 IP 字符串与端口（没有端口为 ""）。不是 IP 返回 ok=false。
+func connLogSrcAddr(s string) (ip netip.Addr, port string, ok bool) {
+	s = strings.TrimSpace(s)
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), strconv.Itoa(int(ap.Port())), true
+	}
+	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")); err == nil {
+		return a.Unmap(), "", true
+	}
+	return netip.Addr{}, "", false
+}
+
+// connLogLineSources 一行里的来源地址：每个「来源 」后面到「（」/空格/行尾
+// 为止的那段，「断开来源 a、b」这种按「、」拆开。只认这些位置，目标地址、
+// 出站、内核原文里的 IP 不算来源。
+func connLogLineSources(line string) []string {
+	var out []string
+	rest := line
+	for {
+		i := strings.Index(rest, "来源 ")
+		if i < 0 {
+			return out
+		}
+		rest = rest[i+len("来源 "):]
+		seg := rest
+		if j := strings.IndexAny(seg, " （(\t"); j >= 0 {
+			seg = seg[:j]
+		}
+		for _, p := range strings.Split(seg, "、") {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+}
+
+// connLogIPMatcher 按 IP 过滤：只看行里的来源 IP（connLogLineSources），
+// 整体比较，不再是子串（以前 1.2.3.4 会匹配到 11.2.3.45）。
+//   - 过滤词是完整 IP（IPv4 / IPv6，可带 [] ）：来源 IP 相等才算；
+//   - 带端口（1.2.3.4:5678 / [v6]:5678）：IP 与端口都相等；
+//   - 不完整（如 1.2.3. / 2001:db8:）：来源 IP 字符串以它开头才算。
+//
+// 过滤词为空返回 nil（不过滤）。
+func connLogIPMatcher(filter string) func(string) bool {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return nil
+	}
+	if want, wantPort, ok := connLogSrcAddr(filter); ok {
+		return func(line string) bool {
+			for _, src := range connLogLineSources(line) {
+				if a, p, ok := connLogSrcAddr(src); ok && a == want && (wantPort == "" || p == wantPort) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	prefix := strings.ToLower(strings.TrimPrefix(filter, "["))
+	return func(line string) bool {
+		for _, src := range connLogLineSources(line) {
+			if a, _, ok := connLogSrcAddr(src); ok && strings.HasPrefix(strings.ToLower(a.String()), prefix) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // ---- 公共格式 ----
@@ -920,6 +1058,11 @@ func setNodeConnLog(file string, on bool) error {
 	if err != nil {
 		return err
 	}
+	if !on {
+		// 关了：队列里还没写的旧行作废（写入协程也会再查开关）。
+		connLogBumpGen(path)
+		connLogBumpGen(connLogDenyPath(path))
+	}
 	// 内核拒绝跟随按新开关立即启停（不等下一轮 3 秒轮询）。
 	connLogNodeKernelSync(connLogEnabledNodeTags())
 	msg := "关闭记录"
@@ -958,6 +1101,10 @@ func setPortConnLog(port int, on bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !on {
+		connLogBumpGen(connLogPortPath(port))
+		connLogBumpGen(connLogDenyPath(connLogPortPath(port)))
+	}
 	var warns []string
 	if !haveCmd("nft") {
 		if on {
@@ -991,6 +1138,8 @@ func clearConnLog(path string) error {
 	mu := connLogLock(path)
 	mu.Lock()
 	defer mu.Unlock()
+	// 先 +1 代数：清空前入队、还没写的行作废，不会把文件重新建出来。
+	connLogBumpGenLocked(path)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

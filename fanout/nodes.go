@@ -2900,6 +2900,9 @@ func isCDNRemark(remark string) bool {
 	if remark == "" || strings.Contains(remark, "Tunnel-") || strings.Contains(remark, "临时隧道") {
 		return false
 	}
+	if isCDNNegated(remark) {
+		return false
+	}
 	if strings.Contains(remark, "CDN") {
 		return true
 	}
@@ -2911,6 +2914,26 @@ func isCDNRemark(remark string) bool {
 		}
 	}
 	return false
+}
+
+// cdnNegRe 备注里「不是 CDN」的写法：nocdn / no-cdn / no_cdn / non-cdn /
+// not cdn / without cdn / w/o cdn，以及 非CDN / 无CDN / 不走CDN / 不用CDN /
+// 不经CDN / 未走CDN / 没走CDN / 没有CDN / 免CDN（中间可夹空格、-、_、括号）。
+// 按小写匹配。
+var cdnNegRe = regexp.MustCompile(`(?:(?:^|[^a-z0-9])(?:no|non|not|without|w/o)|非|无|不走|不用|不经|不过|未走|未用|没走|没用|没有|免)[\s_\-()（）\[\]【】]*cdn`)
+
+// isCDNNegated 备注明说不走 CDN（「HK-noCDN」「NoCDN」「非CDN」「不走CDN」
+// 「直连(无CDN)」）：只看「CDN 子串」会误判成 CDN 行，删节点时把直连域名
+// 的 DNS 记录当 CDN 删掉。备注同时带「直连」与 CDN 字样也按直连算。
+func isCDNNegated(remark string) bool {
+	l := strings.ToLower(remark)
+	if !strings.Contains(l, "cdn") {
+		return false
+	}
+	if strings.Contains(l, "直连") {
+		return true
+	}
+	return cdnNegRe.MatchString(l)
 }
 
 // nodeCDNDomains 找 CDN 链接行里的域名（与脚本 get_inbound_cdn_domain 一致，
