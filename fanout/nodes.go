@@ -1301,12 +1301,12 @@ func buildInboundDoc(spec nodeCreateSpec, number, port int) (map[string]any, nod
 	tag := fmt.Sprintf("%s-%d", info.TagBase, number)
 
 	listen := "::"
-	if spec.Quick {
-		// 只给本机的 cloudflared 用，不对外暴露
-		listen = "127.0.0.1"
-	}
 	if strings.TrimSpace(spec.Listen) != "" {
 		listen = strings.TrimSpace(spec.Listen)
+	}
+	if spec.Quick {
+		// 只给本机的 cloudflared 用，不对外暴露（传了 listen 也不放行）
+		listen = "127.0.0.1"
 	}
 	ib := map[string]any{
 		"type":        info.Proto,
@@ -1987,6 +1987,11 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	if spec.Quick && !isQuickKind(spec.Kind) {
 		return nil, fmt.Errorf("cf隧道只支持 vless-ws、vmess-ws、trojan-ws（XHTTP 类已下线）")
 	}
+	if spec.Quick && spec.Port == 0 {
+		// 临时隧道默认端口 8101（新建弹窗留空即此口径）；被占时下面
+		// portInUse 明确报错，不静默改用别的端口。
+		spec.Port = 8101
+	}
 	info, ok := nodeKindInfos[spec.Kind]
 	if !ok {
 		return nil, fmt.Errorf("不支持的入站类型 %q", spec.Kind)
@@ -2060,6 +2065,11 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	}
 	if portInUse(port, info.Net) {
 		return nil, fmt.Errorf("端口 %d 已被占用", port)
+	}
+	if spec.Quick {
+		if tag := quickPortConflict(port, ""); tag != "" {
+			return nil, fmt.Errorf("端口 %d 已被入站 %s 占用，换一个端口", port, tag)
+		}
 	}
 	hop := spec.HopMin != 0 || spec.HopMax != 0
 	if hop {

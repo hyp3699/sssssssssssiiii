@@ -1087,6 +1087,8 @@ function nodeSheetHTML(n, config){
   const canTunnel = canCDN;
   const canEnc = !n.quick && n.protocol === 'vless';
   const canQuick = !!n.quick;
+  // 连接限制入口：普通节点在设备连接数量同行右边；临时隧道在下面三按钮行里，不重复。
+  const provBtn = n.quick ? '' : '<button id="nProvOpen">连接限制</button>';
 
   return ''
     + '<div class="top" style="gap:5px;margin-bottom:9px">' + nodeBadges(n) + '</div>'
@@ -1129,25 +1131,24 @@ function nodeSheetHTML(n, config){
         // 回显存量值并允许填 0 关闭，更新内核后自动恢复生效。
         + (n.ip_limit
           ? '<div class="hintline">存量上限 ' + esc(n.ip_limit) + ' 当前不生效；可填 0 关闭，更新内核后会自动恢复生效。</div>'
-            + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit) + '" placeholder="不限" style="flex:1;min-width:110px">'
-            + '<button class="primary" id="nIPLimitSave">保存</button></div>'
-          : '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled style="flex:1;min-width:110px">'
-            + '<button class="primary" id="nIPLimitSave" disabled>保存</button></div>')
+            + '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit) + '" placeholder="不限">'
+            + '<button class="primary" id="nIPLimitSave">保存</button>' + provBtn + '</div>'
+          : '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="" placeholder="不限" disabled>'
+            + '<button class="primary" id="nIPLimitSave" disabled>保存</button>' + provBtn + '</div>')
       : (n.ip_limit_warn ? '<div class="hintline">' + esc(n.ip_limit_warn) + '</div>' : '')
-        + '<div class="rowbtn" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限" style="flex:1;min-width:110px">'
-        + '<button class="primary" id="nIPLimitSave">保存</button></div>')
+        + '<div class="rowbtn iplimitrow" style="margin-top:8px"><input id="nIPLimit" type="text" inputmode="numeric" value="' + esc(n.ip_limit || '') + '" placeholder="不限">'
+        + '<button class="primary" id="nIPLimitSave">保存</button>' + provBtn + '</div>')
+    + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接（回环/私网来源豁免不判定）</div>' : '')
+    + (n.province_limit_warn ? '<div class="hintline bad">' + esc(n.province_limit_warn) + '</div>' : '')
     + '</div></div>'
 
-    + (n.quick ? '' : ('<div class="sec nactsec"><div class="nact3">'
+    + ('<div class="sec nactsec"><div class="' + (n.quick ? 'nact3' : 'nact2') + '">'
       + (n.self_steal_mode === 'sni'
         ? '<button id="nPortOpen" disabled title="SNI 分流的偷自己节点对外端口固定 443，不能在这里改">修改端口</button>'
         : '<button id="nPortOpen">修改端口</button>')
       + '<button id="nFwOpen">端口管理</button>'
-      + '<button id="nProvOpen">连接限制</button>'
-      + '</div>'
-      + ((n.allowed_provinces || []).length ? '<div class="hintline">连接限制：仅允许 ' + esc(n.allowed_provinces.join('、')) + ' 的中国 IP 连接（回环/私网来源豁免不判定）</div>' : '')
-      + (n.province_limit_warn ? '<div class="hintline bad">' + esc(n.province_limit_warn) + '</div>' : '')
-      + '</div>'))
+      + (n.quick ? '<button id="nProvOpen">连接限制</button>' : '')
+      + '</div></div>')
 
     + (n.self_steal ? ('<div class="sec"><h3>偷自己伪装站</h3>'
       + '<div id="nSelfStealBox"></div></div>') : '')
@@ -1196,12 +1197,13 @@ function nodeSheetHTML(n, config){
       + '<label class="field"><span>fallback 端口</span><input id="nFallbackPort" type="text" inputmode="numeric" placeholder="80" value="' + esc(n.fallback_port || '') + '"></label></div>'
       + '<div class="rowbtn"><button class="primary" id="nFallbackSave">保存</button></div></div></div>') : '')
 
-    + ((canCDN || canTunnel || canEnc) ? ('<div class="sec"><h3>扩展</h3>'
-      + (canCDN ? '<div class="fgrp"><div class="rowbtn"><button class="primary" id="nCDNOpen">开启 CDN</button></div></div>' : '')
-      + (canTunnel ? '<div class="fgrp"><div class="rowbtn"><button class="primary" id="nTunOpen">开启隧道</button></div></div>' : '')
-      + (canEnc ? '<div class="fgrp"><div class="rowbtn"><button class="' + (n.enc_on ? 'danger' : 'primary') + '" id="nEncToggle">' + (n.enc_on ? '关闭 VLESS 加密' : '开启 VLESS 加密') + '</button></div>'
-        + (n.enc_on ? '<div class="hintline" style="margin-top:8px">VLESS 加密已开启，链接里的 encryption 带密钥；关掉会换回 encryption=none。</div>' : '') + '</div>' : '')
-      + '</div>') : '')
+    + ((canCDN || canTunnel || canEnc) ? ('<div class="sec"><h3>扩展</h3><div class="fgrp"><div class="nextrow">'
+      + (canCDN ? '<button class="primary" id="nCDNOpen">开启 CDN</button>' : '')
+      + (canTunnel ? '<button class="primary" id="nTunOpen">开启隧道</button>' : '')
+      + (canEnc ? '<button class="' + (n.enc_on ? 'danger' : 'primary') + '" id="nEncToggle">' + (n.enc_on ? '关闭 VLESS 加密' : '开启 VLESS 加密') + '</button>' : '')
+      + '</div>'
+      + (canEnc && n.enc_on ? '<div class="hintline" style="margin-top:8px">VLESS 加密已开启，链接里的 encryption 带密钥；关掉会换回 encryption=none。</div>' : '')
+      + '</div></div>') : '')
 
     + (canQuick ? ('<div class="sec"><h3>cf隧道' + (n.quick_on ? tag('acc', '运行中') : tag('', '未运行')) + '</h3><div class="fgrp">'
       + '<div class="hintline mono" id="nQuickDom">' + esc(n.quick_domain || '还没有分配域名') + '</div>'
@@ -1432,7 +1434,9 @@ var nodeProvTouched = false;
 function nodePortBoxHTML(n){
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>监听端口</h3><div class="fgrp">'
     + '<label class="field"><span>新端口（1-65535）</span><input id="nPortNew" type="text" inputmode="numeric" value="' + esc(n.port || '') + '"></label>'
-    + '<div class="hintline">保存后会同步更新链接与订阅，并自动放行新端口、清理旧端口放行规则。</div></div></div>';
+    + '<div class="hintline">' + (n.quick
+      ? '临时隧道端口只听本机回环、不对外放行；保存后同步更新 cloudflared 指向新端口并重启隧道，域名会换新，链接与订阅自动更新。'
+      : '保存后会同步更新链接与订阅，并自动放行新端口、清理旧端口放行规则。') + '</div></div></div>';
 }
 
 function openNodePortBox(n){
@@ -1487,6 +1491,15 @@ function nodeFwBoxHTML(n, fw){
   if(p && p.tcp && p.udp) closeBtns.push('<button class="danger" id="nfwCloseBoth">关闭放行</button>');
   if(p && p.tcp) closeBtns.push('<button class="danger" id="nfwCloseTCP">关闭 TCP</button>');
   if(p && p.udp) closeBtns.push('<button class="danger" id="nfwCloseUDP">关闭 UDP</button>');
+  if(n.quick){
+    // 临时隧道端口只听回环、定版不对外放行：端口管理只看状态，
+    // 若历史残留放行规则可在这里关闭，不提供放行设置。
+    return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>端口 ' + port + '</h3>'
+      + '<div class="dlist"><div class="drow"><span class="grow">' + esc(statusText) + '</span></div></div>'
+      + '<div class="hintline">临时隧道端口只听本机回环（127.0.0.1），不对外放行，流量只经 cloudflared 隧道进来。</div>'
+      + '</div>'
+      + (closeBtns.length ? '<div class="sec"><h3>关闭放行</h3><div class="rowbtn">' + closeBtns.join('') + '</div><div class="hintline">检测到这个隧道端口有放行规则，建议关闭，关闭后只经隧道访问。</div></div>' : '');
+  }
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>端口 ' + port + '</h3>'
     + '<div class="dlist"><div class="drow"><span class="grow">' + esc(statusText) + '</span></div></div>'
     + (fw && fw.available === false ? '<div class="hintline bad">没有检测到 nftables，端口放行/限制可能不生效。</div>' : '')
@@ -1595,13 +1608,11 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（不外发客户端 IP）</label>'
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
-    + '<div class="hintline">两个开关都是全局设置（节点与端口共用一份）：纯离线只影响节点连接限制（离线库未命中直接放行，不查在线接口），端口连接地区限制本来就只用离线库；仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载，禁用第三方镜像。</div>'
     + '</div></div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
-    + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">建议先更新面板到最新版，再更新/重装 sing-box 内核。只允许勾选省份的中国 IP 连接本节点（回环/私网/链路本地来源豁免不判定）；港澳台用 香港 / 澳门 / 台湾 单独勾选。新内核连接时直接拒绝境外与非允许省份（0 字节放行），旧内核约 3 秒内断开；离线库同时覆盖 IPv4 与 IPv6，未命中的新段由在线接口复核（默认只走 HTTPS 的 ipwho.is；明文 ip-api.com 默认关闭，需设环境变量 FANOUT_PROVINCE_ALLOW_HTTP_IPAPI=1 才启用；缓存 24 小时），两边都查不到时默认放行。</div></div>';
+    + '<div class="provgrid">' + chips + '</div></div>';
 }
 
 function bindNodeProvChips(){
@@ -1688,40 +1699,67 @@ function portProvBoxHTML(selected, db, settings, port, risk){
     + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>';
 }
 
+var nodeProvSaving = false;
 function bindNodeProvFooter(){
-  $('#nProvClear').onclick = () => { nodeProvSel = new Set(); nodeProvTouched = true; renderNodeProvBox(); };
+  $('#nProvClear').onclick = () => { if(nodeProvSaving) return; nodeProvSel = new Set(); nodeProvTouched = true; renderNodeProvBox(); };
   $('#nProvSave').onclick = async e => {
+    if(nodeProvSaving) return;
     const list = CN_PROVINCES.filter(p => nodeProvSel.has(p));
-    if(nodeProvMode === 'port'){
-      const port = nodeProvPort;
-      const r = await withBusy(e && e.currentTarget, () => postJSON('/api/firewall/provinces', {port, provinces: list}));
+    const btn = (e && e.currentTarget) || $('#nProvSave');
+    const btnText = btn ? btn.textContent : '';
+    nodeProvSaving = true;
+    if(btn){ btn.disabled = true; btn.textContent = '更新离线库中…'; }
+    try{
+      // 保存前必须先更新离线库：更新成功才保存，失败不保存。
+      const up = await postJSON('/api/nodes/provinces/refresh', {});
+      if(up && up.province_db) nodeProvDB = up.province_db;
+      if(up && up.province_settings) nodeProvSettings = up.province_settings;
+      if(!up || up.error){
+        toast('更新离线库失败，未保存：' + ((up && up.error) || '未知错误'), true);
+        renderNodeProvBox();
+        return;
+      }
+      if(btn && btn.isConnected !== false) btn.textContent = '保存中…';
+      if(nodeProvMode === 'port'){
+        const port = nodeProvPort;
+        const r = await postJSON('/api/firewall/provinces', {port, provinces: list});
+        if(r.error){ toast(r.error, true); return; }
+        toast((list.length ? ('端口 ' + port + ' 连接地区限制已保存：仅 ' + list.join('、') + '（回环/私网除外）') : ('端口 ' + port + ' 连接地区限制已关闭'))
+          + ((r.warnings && r.warnings.length) ? '；警告：' + r.warnings.join('；') : ''), !!(r.warnings && r.warnings.length));
+        if(r.province_db) nodeProvDB = r.province_db;
+        if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
+        if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
+        // 先就地更新本地 sysState 并刷新 #fwmanage 里的状态，再拉一次系统页数据对齐服务端。
+        if(typeof sysState !== 'undefined' && sysState && sysState.firewall && Array.isArray(sysState.firewall.allowed)){
+          const ap = sysState.firewall.allowed.find(x => Number(x.port) === Number(port));
+          if(ap) ap.allowed_provinces = list;
+        }
+        closeModal('nodeprov');
+        renderFwProvSection(port);
+        loadSystem(true);
+        return;
+      }
+      const cur = nodeProvCur;
+      if(!cur) return;
+      const r = await postJSON('/api/nodes/provinces', {file: cur.file, provinces: list});
       if(r.error){ toast(r.error, true); return; }
-      toast((list.length ? ('端口 ' + port + ' 连接地区限制已保存：仅 ' + list.join('、') + '（回环/私网除外）') : ('端口 ' + port + ' 连接地区限制已关闭'))
-        + ((r.warnings && r.warnings.length) ? '；警告：' + r.warnings.join('；') : ''), !!(r.warnings && r.warnings.length));
+      toast(list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭');
       if(r.province_db) nodeProvDB = r.province_db;
       if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
       if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
-      // 先就地更新本地 sysState 并刷新 #fwmanage 里的状态，再拉一次系统页数据对齐服务端。
-      if(typeof sysState !== 'undefined' && sysState && sysState.firewall && Array.isArray(sysState.firewall.allowed)){
-        const ap = sysState.firewall.allowed.find(x => Number(x.port) === Number(port));
-        if(ap) ap.allowed_provinces = list;
-      }
       closeModal('nodeprov');
-      renderFwProvSection(port);
-      loadSystem(true);
-      return;
+      openNodeSheet(cur.file);
+      loadNodes(true);
+    }finally{
+      nodeProvSaving = false;
+      if(btn && btn.isConnected !== false){
+        btn.textContent = btnText;
+        // 恢复可用状态：被拦节点仍按 renderNodeProvBox 的口径禁用。
+        if(nodeProvMode === 'port') btn.disabled = false;
+        else if(nodeProvCur) btn.disabled = !!(nodeProvCur.province_limit_block || '') && !(nodeProvSel.size === 0 && (nodeProvCur.allowed_provinces || []).length > 0);
+        else btn.disabled = false;
+      }
     }
-    const cur = nodeProvCur;
-    if(!cur) return;
-    const r = await withBusy(e && e.currentTarget, () => postJSON('/api/nodes/provinces', {file: cur.file, provinces: list}));
-    if(r.error){ toast(r.error, true); return; }
-    toast(list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭');
-    if(r.province_db) nodeProvDB = r.province_db;
-    if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
-    if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }
-    closeModal('nodeprov');
-    openNodeSheet(cur.file);
-    loadNodes(true);
   };
 }
 
@@ -6332,11 +6370,32 @@ function initAdmin(){
       }catch(e){}
     }
   };
-  $('#quickNew').onclick = async () => {
-    if(!(await confirmBox('新建一个 cf 隧道？\n会建 127.0.0.1 上的 VMess WS 入站并立刻开 trycloudflare 隧道，域名每次重启都会变。'))) return;
-    const d = await withBusy($('#quickNew'), () =>
-      postJSON('/api/nodes/create', {kind: 'cf-quick', quick: true}));
-    if(d.error) return toast(d.error, true);
+  // 新建 cf 隧道先弹窗输端口：留空默认 8101，填了校验合法性，
+  // 冲突由后端拒绝并在弹窗内报错（不关弹窗、不静默换端口）。
+  $('#quickNew').onclick = () => {
+    $('#quickNewPort').value = '';
+    const err = $('#quickNewErr');
+    err.hidden = true; err.textContent = '';
+    openModal('quicknewbox');
+  };
+  $('#quickNewGo').onclick = async e => {
+    const err = $('#quickNewErr');
+    const raw = ($('#quickNewPort').value || '').trim();
+    const port = raw === '' ? 8101 : Number(raw);
+    if(!Number.isInteger(port) || port < 1 || port > 65535){
+      err.hidden = false;
+      err.textContent = '端口要在 1-65535 之间，留空默认 8101';
+      return;
+    }
+    err.hidden = true; err.textContent = '';
+    const d = await withBusy(e && e.currentTarget, () =>
+      postJSON('/api/nodes/create', {kind: 'cf-quick', quick: true, port}));
+    if(d.error){
+      err.hidden = false;
+      err.textContent = d.error;
+      return;
+    }
+    closeModal('quicknewbox');
     toast('cf隧道已建好');
     loadNodes();
   };

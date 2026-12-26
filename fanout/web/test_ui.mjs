@@ -151,7 +151,11 @@ assert(el('#quicknodes').innerHTML.includes('隧道运行中'), 'cf隧道标记'
 assert(nodeHTML.includes('CDN'), 'CDN 标记');
 assert(el('#ncount').textContent.includes('2'), '节点数量统计（cf隧道不计入普通节点）');
 const qSheet = ctx.nodeSheetHTML(ctx.nodesState.nodes[2], '{}');
-assert(qSheet.includes('cf隧道') && !qSheet.includes('临时隧道') && !qSheet.includes('修改端口') && !qSheet.includes('开启 CDN'), 'cf隧道面板只放隧道相关，改名后无“临时隧道”残留');
+assert(qSheet.includes('cf隧道') && !qSheet.includes('临时隧道') && !qSheet.includes('开启 CDN'), 'cf隧道面板改名后无“临时隧道”残留');
+assert(qSheet.indexOf('设备连接数量') < qSheet.indexOf('nact3') &&
+  qSheet.includes('id="nPortOpen"') && qSheet.includes('id="nFwOpen"') && qSheet.includes('id="nProvOpen"') &&
+  (qSheet.match(/id="nProvOpen"/g) || []).length === 1,
+  '临时隧道设备连接数量下面有修改端口/端口管理/连接限制三按钮，连接限制只有一个');
 const rSheet = ctx.nodeSheetHTML(ctx.nodesState.nodes[0], '{}');
 assert(!rSheet.includes('nQuickStart'), '普通节点面板里没有 cf隧道');
 assert(el('#qcount').textContent.includes('1'), 'cf隧道单独一栏');
@@ -317,8 +321,17 @@ const wsSheet = ctx.nodeSheetHTML(wsNode, '{}');
 const rowStart = wsSheet.lastIndexOf('<div class="rowbtn">', wsSheet.indexOf('nEncToggle'));
 const rowEnd = wsSheet.indexOf('</div>', wsSheet.indexOf('nEncToggle'));
 const rowHtml = wsSheet.slice(rowStart, rowEnd);
-assert(wsSheet.includes('nCDNOpen') && wsSheet.includes('nTunOpen') && wsSheet.includes('nEncToggle')
-  && fgrpCount(wsSheet) >= 3, 'CDN/隧道/加密各成一组分隔开（v1.7.54）');
+assert(wsSheet.includes('nCDNOpen') && wsSheet.includes('nTunOpen') && wsSheet.includes('nEncToggle'), '扩展区有 CDN/隧道/加密三按钮');
+{
+  const mExt = wsSheet.match(/<div class="nextrow">([\s\S]*?)<\/div>/);
+  const extLabels = mExt ? [...mExt[1].matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(x => x[1]) : [];
+  assert(extLabels.length === 3 && extLabels[0] === '开启 CDN' && extLabels[1] === '开启隧道' && extLabels[2] === '开启 VLESS 加密',
+    '扩展三按钮固定同一行：开启 CDN / 开启隧道 / 开启 VLESS 加密');
+  const cssExt = fs.readFileSync('web/admin.css', 'utf8');
+  assert(cssExt.includes('.nextrow{display:flex;flex-wrap:nowrap;gap:8px;width:100%}') &&
+    /\.nextrow>button\{[\s\S]*?min-width:0;[\s\S]*?white-space:nowrap/.test(cssExt),
+    '扩展三按钮 flex nowrap 不换行不溢出');
+}
 assert(!wsSheet.includes('nCDNZone') && !wsSheet.includes('nTunZone'), '节点面板里不再直接展开 CDN/隧道设置');
 assert(rSheet.includes('nEncToggle') && !rSheet.includes('nCDNOpen'), 'vless-reality 只有加密按钮，没有 CDN');
 ctx.infraState = { zones: [{ name: 'example.com' }] };
@@ -7375,20 +7388,26 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.confirmBox = realConfirmStop;
 }
 
-// ---- v1.7.99：节点「修改端口 / 端口管理 / 连接限制」三按钮一行 + 三个弹窗 ----
+// ---- 节点连接限制入口（普通节点设备行右边 / 临时隧道下面三按钮行）+ 三个弹窗 ----
 {
   const wsNode2 = { file: 'vless-ws-2.json', kind: 'vless-ws', number: 2, tag: 'vless-ws-2', protocol: 'vless',
     port: 24443, users: [{ name: 'u1', uuid: 'x' }], tls: true, port_ok: { tcp: true, udp: false },
     cdn_domains: [], quick: false, links: [], allowed_provinces: ['广东', '浙江'] };
   const sh = ctx.nodeSheetHTML(wsNode2, '{}');
-  const m = sh.match(/<div class="nact3">([\s\S]*?)<\/div>/);
-  assert(!!m, '节点弹窗有 nact3 三按钮容器');
+  const m = sh.match(/<div class="nact2">([\s\S]*?)<\/div>/);
+  assert(!!m, '普通节点弹窗有 nact2 两按钮容器');
   const btnLabels = m ? [...m[1].matchAll(/<button[^>]*>([^<]+)<\/button>/g)].map(x => x[1]) : [];
-  assert(btnLabels.length === 3 && btnLabels[0] === '修改端口' && btnLabels[1] === '端口管理' && btnLabels[2] === '连接限制',
-    '三按钮严格同一行：修改端口 / 端口管理 / 连接限制');
+  assert(btnLabels.length === 2 && btnLabels[0] === '修改端口' && btnLabels[1] === '端口管理',
+    '普通节点下面一行：修改端口 / 端口管理');
   assert(m && !m[1].includes('端口放行'), '中间按钮不叫「端口放行」，已改叫「端口管理」');
-  assert(m && (m[1].match(/<button/g) || []).length === 3, '三按钮在同一行容器内且只有 3 个按钮');
   assert(sh.includes('id="nPortOpen"') && sh.includes('id="nFwOpen"') && sh.includes('id="nProvOpen"'), '三个按钮 id 齐全');
+  {
+    const mRow = sh.match(/<div class="rowbtn iplimitrow"[^>]*>([\s\S]*?)<\/div>/);
+    assert(!!mRow && mRow[1].indexOf('id="nIPLimit"') < mRow[1].indexOf('id="nIPLimitSave"') &&
+      mRow[1].indexOf('id="nIPLimitSave"') < mRow[1].indexOf('id="nProvOpen"') &&
+      (sh.match(/id="nProvOpen"/g) || []).length === 1,
+      '普通节点连接限制在设备连接数量同行右边且只有一个');
+  }
   assert(sh.includes('连接限制：仅允许 ' + '广东、浙江'), '启用连接限制时弹窗显示省份摘要');
   const shNoProv = ctx.nodeSheetHTML(Object.assign({}, wsNode2, { allowed_provinces: [] }), '{}');
   assert(!shNoProv.includes('连接限制：仅允许'), '未启用连接限制时不显示省份摘要');
@@ -7402,11 +7421,14 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
 
   // CSS：三按钮严格一行三等分不换行（grid 3 列 + nowrap + 窄屏适配）
   const cssProv = fs.readFileSync('web/admin.css', 'utf8');
-  assert(cssProv.includes('.nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}'),
-    '三按钮 grid 三列等分');
-  assert(/\.nact3>button\{[\s\S]*?min-width:0;[\s\S]*?white-space:nowrap/.test(cssProv), '三按钮 min-width:0 + nowrap 不换行不溢出');
-  assert(/@media \(max-width:380px\)\{[\s\S]*?\.nact3\{gap:6px\}[\s\S]*?\.nact3>button\{padding:8px 2px;font-size:12px\}/.test(cssProv),
-    '窄屏（≤380px）收紧字号与内边距防溢出');
+  assert(cssProv.includes('.nact2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}') &&
+    cssProv.includes('.nact3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:column;gap:8px;width:100%}'),
+    '两/三按钮 grid 等分一行');
+  assert(/\.nact2>button,\.nact3>button\{[\s\S]*?min-width:0;[\s\S]*?white-space:nowrap/.test(cssProv), '按钮 min-width:0 + nowrap 不换行不溢出');
+  assert(cssProv.includes('.iplimitrow{flex-wrap:nowrap}') && cssProv.includes('.iplimitrow>input{flex:1;min-width:0}'),
+    '设备连接数量行 nowrap，输入框可收缩');
+  assert(/@media \(max-width:380px\)\{[\s\S]*?\.nact2,\.nact3,\.nextrow,\.iplimitrow\{gap:6px\}/.test(cssProv),
+    '窄屏（≤380px）收紧间距防溢出');
 
   // 卡片短角标：单省 / 多省
   assert(ctx.nodeBadges(Object.assign({}, wsNode2, { allowed_provinces: ['广东'] })).includes('仅 广东'), '单省角标：仅 广东');
@@ -7443,9 +7465,9 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(provHtml.includes('离线分省库已加载：IPv4 34861 段') && provHtml.includes('含境外 9451 段') &&
     provHtml.includes('/ IPv6 13676 段') && provHtml.includes('含境外 5725 段') && provHtml.includes('2026-12-24 22:00'),
     '显示离线库状态（IPv4/IPv6 段数、境外段数与更新时间）');
-  assert(provHtml.includes('新内核连接时直接拒绝境外与非允许省份（0 字节放行）') &&
-    provHtml.includes('离线库同时覆盖 IPv4 与 IPv6') && provHtml.includes('未命中的新段由在线接口复核'),
-    '提示新内核连接时秒拒、IPv4/IPv6 离线覆盖与在线复核');
+  assert(!provHtml.includes('新内核连接时直接拒绝境外与非允许省份') &&
+    !provHtml.includes('未命中的新段由在线接口复核') && !provHtml.includes('FANOUT_PROVINCE_ALLOW_HTTP_IPAPI'),
+    '连接限制弹窗长提示已删除');
   assert(provHtml.includes('id="nProvOfflineOnly"') && provHtml.includes('id="nProvOfficialOnly"'),
     '连接限制弹窗有纯离线 / 仅官方源两个开关');
   assert(!provHtml.includes('id="nProvOfflineOnly" checked') && !provHtml.includes('id="nProvOfficialOnly" checked'),
@@ -7456,7 +7478,8 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(provToggles.includes('纯离线模式') && provToggles.includes('仅官方 GitHub 源'), '两个开关文案清晰');
   const provSrc = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 10, source_v4: 'raw.githubusercontent.com', source_v6: 'github.com' });
   assert(provSrc.includes('来源 raw.githubusercontent.com / github.com'), '显示 source_v4 / source_v6 来源');
-  assert(provHtml.includes('建议先更新面板到最新版，再更新/重装 sing-box 内核'), '连接限制弹窗提示先更新面板再更新内核');
+  assert(!provHtml.includes('建议先更新面板到最新版') && !provHtml.includes('两个开关都是全局设置'),
+    '连接限制弹窗两段提示文字已删除（开关保留）');
   assert(adminJs.includes("postJSON('/api/nodes/provinces/settings'"), '开关保存走 /api/nodes/provinces/settings');
   const provNoV6 = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true, count: 34861, foreign_count: 9451, updated_at: '2026-12-24T22:00:00+08:00' });
   assert(provNoV6.includes('/ IPv6 0 段'), '旧 FCPDB2 无 IPv6 表时显示 IPv6 0 段');
@@ -7476,6 +7499,82 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     adminJs.includes("postJSON('/api/nodes/provinces/refresh', {})"), '保存/更新离线库接口路径正确');
   assert(webGoProv.includes('id="nProvClear"') && webGoProv.includes('id="nProvSave"'), '连接限制弹窗底栏有清空/保存');
   ctx.closeModal('nodeprov');
+}
+
+// ---- v1.8.8：连接限制保存先更新离线库；新建 cf 隧道弹窗输端口 ----
+{
+  const wsNode3 = { file: 'vless-ws-3.json', kind: 'vless-ws', number: 3, tag: 'vless-ws-3', protocol: 'vless',
+    port: 24444, users: [{ name: 'u1', uuid: 'x' }], tls: true, port_ok: { tcp: true, udp: false },
+    cdn_domains: [], quick: false, links: [], allowed_provinces: [] };
+  const order = [];
+  const realFetchProv = ctx.fetch;
+  let refreshFails = false;
+  ctx.fetch = async (url, opts) => {
+    if (url === 'api/nodes/provinces/refresh') {
+      order.push('refresh');
+      return { ok: true, status: 200, json: async () => refreshFails
+        ? { error: '下载失败' }
+        : { ok: true, province_db: { loaded: true, count: 1 }, province_settings: { offline_only: false, official_sources_only: false } } };
+    }
+    if (url === 'api/nodes/provinces') {
+      order.push('save');
+      return { ok: true, status: 200, json: async () => ({ ok: true, province_db: { loaded: true, count: 1 } }) };
+    }
+    return realFetchProv(url, opts);
+  };
+  ctx.openNodeProvBox(wsNode3);
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '节点连接限制保存前先更新离线库、成功才保存');
+  // 更新失败：不发保存请求，弹窗保持打开
+  order.length = 0;
+  refreshFails = true;
+  ctx.openNodeProvBox(wsNode3);
+  ctx.nodeProvSel = new Set(['广东']);
+  ctx.renderNodeProvBox();
+  await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
+  assert(JSON.stringify(order) === JSON.stringify(['refresh']), '离线库更新失败不保存连接限制');
+  assert(el('#nodeprov').classList.contains('open'), '更新失败后连接限制弹窗保持打开');
+  assert(el('#toast').textContent.includes('更新离线库失败，未保存'), '更新失败明确提示未保存');
+  ctx.fetch = realFetchProv;
+  ctx.closeModal('nodeprov');
+
+  // 新建 cf 隧道：先弹窗，留空默认 8101，填端口带所填，非法不发请求
+  const createBodies = [];
+  const realFetchQuick = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if (url === 'api/nodes/create' && opts && opts.body) createBodies.push(JSON.parse(opts.body));
+    return realFetchQuick(url, opts);
+  };
+  responses['api/nodes/create'] = { ok: true, node: { file: 'vmess-ws-9.json' } };
+  el('#quickNew').onclick();
+  assert(el('#quicknewbox').classList.contains('open'), '点新建 cf 隧道先弹窗口');
+  el('#quickNewPort').value = '';
+  await el('#quickNewGo').onclick({ currentTarget: el('#quickNewGo') });
+  assert(createBodies.length === 1 && createBodies[0].kind === 'cf-quick' && createBodies[0].port === 8101,
+    '新建隧道端口留空提交带默认 8101');
+  el('#quickNew').onclick();
+  el('#quickNewPort').value = '8202';
+  await el('#quickNewGo').onclick({ currentTarget: el('#quickNewGo') });
+  assert(createBodies.length === 2 && createBodies[1].port === 8202, '新建隧道填端口时带所填端口');
+  el('#quickNew').onclick();
+  el('#quickNewPort').value = '70000';
+  await el('#quickNewGo').onclick({ currentTarget: el('#quickNewGo') });
+  assert(createBodies.length === 2 && el('#quicknewbox').classList.contains('open') &&
+    el('#quickNewErr').textContent.includes('1-65535'), '非法端口弹窗内报错且不发创建请求');
+  // 后端冲突报错显示在弹窗内、不关弹窗
+  responses['api/nodes/create'] = { error: '端口 8101 已被入站 vmess-ws-1 占用，换一个端口' };
+  el('#quickNewPort').value = '';
+  await el('#quickNewGo').onclick({ currentTarget: el('#quickNewGo') });
+  assert(el('#quicknewbox').classList.contains('open') && el('#quickNewErr').textContent.includes('已被入站'),
+    '端口冲突时弹窗内明确报错');
+  ctx.fetch = realFetchQuick;
+  ctx.closeModal('quicknewbox');
+  const webGoQuick = fs.readFileSync('web.go', 'utf8');
+  assert(webGoQuick.includes('id="quicknewbox"') && webGoQuick.includes('id="quickNewPort"') &&
+    webGoQuick.indexOf('id="quickNewPort"') < webGoQuick.indexOf('id="quickNewGo"'),
+    '新建隧道弹窗端口输入在创建按钮之前');
 }
 
 // ---- 已放行端口「管理 #fwmanage」→ 端口级连接地区限制（nftables，按端口统一生效）----
@@ -7530,15 +7629,20 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   let fwProvBodies = [];
+  const fwProvOrder = [];
   const realFetchFwProv = ctx.fetch;
   ctx.fetch = async (url, opts) => {
-    if (url === 'api/firewall/provinces' && opts && opts.body) fwProvBodies.push(opts.body);
+    if (url === 'api/nodes/provinces/refresh') fwProvOrder.push('refresh');
+    if (url === 'api/firewall/provinces' && opts && opts.body) { fwProvOrder.push('save'); fwProvBodies.push(opts.body); }
     return realFetchFwProv(url, opts);
   };
+  responses['api/nodes/provinces/refresh'] = { ok: true, province_db: { loaded: true, count: 34861 },
+    province_settings: { offline_only: false, official_sources_only: false } };
   responses['api/firewall/provinces'] = { ok: true, port_provinces: { '443': ['广东'] },
     province_db: { loaded: true, count: 34861 }, province_settings: { offline_only: false, official_sources_only: false } };
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
   ctx.fetch = realFetchFwProv;
+  assert(JSON.stringify(fwProvOrder) === JSON.stringify(['refresh', 'save']), '端口地区限制保存前先更新离线库');
   assert(fwProvBodies.length === 1 && JSON.parse(fwProvBodies[0]).port === 443 &&
     JSON.stringify(JSON.parse(fwProvBodies[0]).provinces) === JSON.stringify(['广东']), '保存端口地区限制走 /api/firewall/provinces 且带 port/provinces');
   assert(!el('#nodeprov').classList.contains('open'), '保存后关闭 #nodeprov');

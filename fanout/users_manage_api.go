@@ -250,6 +250,10 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 					c.fail(http.StatusOK, "%s", err.Error())
 					return
 				}
+				if n.Quick {
+					c.fail(http.StatusOK, "临时隧道端口只听本机回环、不对外放行，流量只经 cloudflared 隧道进来")
+					return
+				}
 				// 与 setNodePort / 建节点同口径：按 kindNetProtos 判定 TCP/UDP/双协议
 				// （WireGuard、Hysteria2、TUIC、QUIC 是 UDP；xhttp-udp-tls / naiveproxy 两个都放）。
 				protos := kindNetProtos(n.Kind)
@@ -271,6 +275,10 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			}
 			if body.Port <= 0 {
 				c.fail(http.StatusOK, "请传 file 或 port")
+				return
+			}
+			if qn := quickPortNode(body.Port); qn != nil {
+				c.fail(http.StatusOK, "端口 %d 是临时隧道入站端口，只听本机回环、不对外放行", body.Port)
 				return
 			}
 			syncRes, err := allowPortIPSync(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)
@@ -303,6 +311,10 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			}
 			if isSSHPort(body.Port) {
 				c.fail(http.StatusOK, "SSH 端口 %d 的 IP 限制不能改，怕断连", body.Port)
+				return
+			}
+			if qn := quickPortNode(body.Port); qn != nil {
+				c.fail(http.StatusOK, "端口 %d 是临时隧道入站端口，只听本机回环、不对外放行", body.Port)
 				return
 			}
 			syncRes, err := allowPortIPSync(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)

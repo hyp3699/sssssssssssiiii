@@ -619,6 +619,58 @@ func quickStartForce(file string) (*node, error) {
 	return quickStartForceNode(n)
 }
 
+// quickPortConflict 查配置目录里已有入站是否占用 TCP port（sing-box 没在
+// 跑时 portInUse 的监听探测查不到，重复端口写进配置会让 sing-box 起不来）。
+// excludeFile 是改端口时自己的文件。返回占用者的 tag，无冲突返回空。
+func quickPortConflict(port int, excludeFile string) string {
+	for _, a := range scanAdopted(panelPaths().ConfDir) {
+		if a.Port != port || a.File == excludeFile {
+			continue
+		}
+		switch a.Type {
+		case "hysteria2", "tuic", "wireguard":
+			continue // UDP 入站与隧道 TCP 端口可共存
+		}
+		return a.Tag
+	}
+	return ""
+}
+
+// quickSyncAfterPortChange 临时隧道入站改端口后同步 cloudflared 单元：
+// 单元 --url 必须指向新端口。隧道在跑（或想要它跑：.want 标记/已启用）时
+// 重写单元并重启进程（quick 隧道重启会换新域名，链接由 quickRefreshLink
+// 跟着更新）；手动停掉的只重写单元文件不启动，下次启动即指向新端口。
+// 没有单元（从没启动过）什么都不做，首次启动时按入站端口写单元。
+func quickSyncAfterPortChange(n *node) error {
+	unit := quickUnitForNode(n)
+	if !quickUnitExists(unit) {
+		return nil
+	}
+	if quickUnitActive(unit) || pathExists(quickWantFile(unit)) || quickUnitEnabled(unit) {
+		if !systemdAvailable() {
+			return fmt.Errorf("cf隧道目前只支持 systemd 系统，单元 --url 未同步到新端口 %d", n.Port)
+		}
+		_, err := quickStartForceNode(n)
+		return err
+	}
+	return quickWriteUnit(n)
+}
+
+// quickPortNode 返回占用 port 的临时隧道节点（没有返回 nil）：隧道端口
+// 只听回环、定版不对外放行，防火墙放行入口靠它拦截。
+func quickPortNode(port int) *node {
+	nodes, err := listNodes()
+	if err != nil {
+		return nil
+	}
+	for _, n := range nodes {
+		if n.Quick && n.Port == port {
+			return n
+		}
+	}
+	return nil
+}
+
 // quickStartForceNode 是“真启动”的那段流程（装 cloudflared、写单元、enable、
 // restart、等域名、刷新链接），quickStart（幂等未命中时）与 quickStartForce
 // 共用。单元名按绑定来（quickWriteUnit 内部走 quickUnitForNode）。

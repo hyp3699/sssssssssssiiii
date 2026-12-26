@@ -784,6 +784,30 @@ const indexTemplate = `<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="quicknewbox">
+  <div class="sheet">
+    <div class="head">
+      <h2>新建 cf 隧道</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="quicknewbox" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body">
+      <div class="sec" style="border-top:0;margin-top:0;padding-top:0"><div class="fgrp">
+        <label class="field"><span>端口（留空默认 8101）</span><input id="quickNewPort" type="text" inputmode="numeric" placeholder="8101"></label>
+        <div class="hintline">会建 127.0.0.1 上的 VMess WS 入站并立刻开 trycloudflare 隧道，端口只听本机回环、不对外放行，域名每次重启都会变。</div>
+        <div class="errline" id="quickNewErr" hidden></div>
+      </div></div>
+    </div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button data-close="quicknewbox">取消</button>
+      <button class="primary" id="quickNewGo">创建</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="cdnbox">
   <div class="sheet">
     <div class="head">

@@ -155,6 +155,11 @@ func setNodePort(file string, newPort int) (*node, error) {
 	if portInUse(newPort, proto) {
 		return nil, fmt.Errorf("端口 %d 已被占用", newPort)
 	}
+	if n.Quick {
+		if tag := quickPortConflict(newPort, file); tag != "" {
+			return nil, fmt.Errorf("端口 %d 已被入站 %s 占用，换一个端口", newPort, tag)
+		}
+	}
 	// WireGuard 是 endpoint，端口字段同名 listen_port，改法一致。
 	ib := firstInbound(doc)
 	if ib == nil {
@@ -166,6 +171,10 @@ func setNodePort(file string, newPort int) (*node, error) {
 	oldProv := portAllowedProvincesOf(n.Port)
 	newProv := portAllowedProvincesOf(newPort)
 	ib["listen_port"] = newPort
+	if n.Quick {
+		// 临时隧道入站只听回环：改端口也保持 127.0.0.1，不因改端口暴露。
+		ib["listen"] = "127.0.0.1"
+	}
 	if err := saveNodeDoc(file, doc); err != nil {
 		return nil, err
 	}
@@ -195,7 +204,25 @@ func setNodePort(file string, newPort int) (*node, error) {
 	_ = updateURLFilePort(nodeURLFile(n), old, newPort)
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
-	reloadErr := applySingboxReload()
+	var reloadErr error
+	if n.Quick {
+		// 隧道改端口：先立即重载 sing-box 让入站监听新端口，再同步
+		// cloudflared 单元 --url 并按需重启隧道（会换域名、刷新链接）。
+		// 这条路不走延迟 ack：隧道重启本身就会断开经它访问面板的连接，
+		// 顺序正确比先刷新重要。
+		reloadErr = applySingboxReloadNow()
+		if fresh, _, ferr := loadNode(file); ferr == nil {
+			if qerr := quickSyncAfterPortChange(fresh); qerr != nil {
+				if reloadErr != nil {
+					reloadErr = fmt.Errorf("%v；同步 cf隧道失败：%w", reloadErr, qerr)
+				} else {
+					reloadErr = fmt.Errorf("端口已改为 %d，但同步 cf隧道失败：%w", newPort, qerr)
+				}
+			}
+		}
+	} else {
+		reloadErr = applySingboxReload()
+	}
 
 	n, _, err = loadNode(file)
 	if err != nil {
