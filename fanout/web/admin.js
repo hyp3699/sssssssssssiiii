@@ -5214,12 +5214,16 @@ function updateWarpSubDomainHint(){
     return;
   }
   hint.hidden = false;
+  // 下拉选了与已保存域名不同的值时注明未保存，避免以为选完链接就换域名了
+  // （开启订阅会带上所选域名一并保存，单独改下拉则要点「保存」）。
+  const unsaved = domain !== ((warpSubData && warpSubData.domain) || '')
+    ? '未保存：点「保存」后订阅链接才换到这个域名。' : '';
   if(!info){
-    hint.textContent = '保存时按该域名当前状态自动处理 Nginx。';
+    hint.textContent = '保存时按该域名当前状态自动处理 Nginx。' + unsaved;
     hint.className = 'hintline';
     return;
   }
-  hint.textContent = info.note || info.label || '';
+  hint.textContent = (info.note || info.label || '') + unsaved;
   hint.className = 'hintline' + (info.status === 'no_cert' ? ' bad' : '');
 }
 function renderWarpSub(d){
@@ -5919,10 +5923,13 @@ function initAdmin(){
   };
   if($('#warpSubEnabled')) $('#warpSubEnabled').onchange = async e => {
     const kind = warpSubKind();
-    const d = await postJSON('/api/warp/vpngate-sub/config', {kind, enabled: e.target.checked, warp_id: warpSubCurrentID()});
+    // 开启/关闭一并带上当前下拉选的域名：先选域名再勾开启时，链接直接
+    // 用所选域名生成，不再丢弃选择、回落到已存的面板域名。
+    const domainEl = $('#warpSubDomain');
+    const d = await postJSON('/api/warp/vpngate-sub/config', {kind, enabled: e.target.checked, warp_id: warpSubCurrentID(), domain: domainEl ? domainEl.value : ''});
     if(d.error){ e.target.checked = !e.target.checked; return toast(d.error, true); }
     renderWarpSub(d);
-    toast(d.enabled ? '订阅已开启' : '订阅已关闭');
+    toast((d.enabled ? '订阅已开启' : '订阅已关闭') + (d.nginx_message ? ' · ' + d.nginx_message : ''));
   };
   if($('#warpZTDeleteSaved')) $('#warpZTDeleteSaved').onclick = async e => {
     const btn = e && e.currentTarget;

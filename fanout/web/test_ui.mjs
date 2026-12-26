@@ -5378,12 +5378,12 @@ async function run(name, want, fn){
   // 下拉切换：提示实时更新；无证书域名显示警示样式
   el('#warpSubDomain').value = 'attach.example.com';
   el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
-  assert(el('#warpSubDomainHint').textContent === '保存时挂接 /sub-warp/' &&
-    !el('#warpSubDomainHint').className.includes('bad'), '切换到已有 Nginx 域名时提示实时更新');
+  assert(el('#warpSubDomainHint').textContent === '保存时挂接 /sub-warp/未保存：点「保存」后订阅链接才换到这个域名。' &&
+    !el('#warpSubDomainHint').className.includes('bad'), '切换到未保存的已有 Nginx 域名时提示实时更新并注明未保存');
   el('#warpSubDomain').value = 'nocert.example.com';
   el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
-  assert(el('#warpSubDomainHint').textContent === '该域名没有证书' &&
-    el('#warpSubDomainHint').className.includes('bad'), '无证书域名显示警示提示');
+  assert(el('#warpSubDomainHint').textContent === '该域名没有证书未保存：点「保存」后订阅链接才换到这个域名。' &&
+    el('#warpSubDomainHint').className.includes('bad'), '无证书域名显示警示提示并注明未保存');
   el('#warpSubDomain').value = 'fanout.example.com';
   el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
   assert(el('#warpSubStatus').textContent.includes('订阅已关闭：链接请求会被拒绝，重新开启后恢复原链接'),
@@ -5397,22 +5397,29 @@ async function run(name, want, fn){
     el('#warpSubDelete').disabled === true && el('#warpSubEnabled').disabled === false &&
     el('#warpSubStatus').textContent.includes('未开启：勾选「开启订阅」后生成链接'),
     '无令牌时链接为空带占位提示，复制/重置/删除禁用，开关可用，状态提示开启后生成链接');
-  // 打开开关 ON：提交 kind+enabled+warp_id，立即拿到令牌与链接
+  // 打开开关 ON：先选域名再勾开启，提交 kind+enabled+warp_id+所选 domain，
+  // 链接直接用所选域名生成（回归：曾漏传 domain 丢弃选择、回落面板域名）
   const toggleOnSent = {};
   ctx.fetch = async (url, opts) => {
     if (opts && opts.body) { try { toggleOnSent[url] = JSON.parse(opts.body); } catch (e) {} }
     return realFetchSub(url, opts);
   };
-  responses['api/warp/vpngate-sub/config'] = subUrlPayload({ enabled: true });
+  responses['api/warp/vpngate-sub/config'] = subUrlPayload({
+    enabled: true, domain: 'attach.example.com',
+    url: 'https://attach.example.com/sub-warp/tok1234567890abcdef',
+  });
+  el('#warpSubDomain').value = 'attach.example.com';
   await el('#warpSubEnabled').onchange({ target: { checked: true } });
   ctx.fetch = realFetchSub;
   const toggleOnBody = toggleOnSent['api/warp/vpngate-sub/config'];
   assert(toggleOnBody && toggleOnBody.kind === 'vpngate' && toggleOnBody.enabled === true &&
-    toggleOnBody.warp_id === 'w1' && el('#warpSubEnabled').checked === true &&
-    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/tok1234567890abcdef' &&
+    toggleOnBody.warp_id === 'w1' && toggleOnBody.domain === 'attach.example.com' &&
+    el('#warpSubEnabled').checked === true &&
+    el('#warpSubDomain').value === 'attach.example.com' &&
+    el('#warpSubURL').value === 'https://attach.example.com/sub-warp/tok1234567890abcdef' &&
     el('#toast').textContent === '订阅已开启' && el('#warpSubCopy').disabled === false &&
     el('#warpSubReset').disabled === false,
-    '开启订阅提交 kind+enabled+warp_id，返回令牌后立即显示链接并启用复制/重置');
+    '选域名后开启订阅提交 kind+enabled+warp_id+domain，链接用所选域名并启用复制/重置');
   responses['api/warp/vpngate-sub?kind=vpngate&warp_id=w1'] = subUrlPayload({ enabled: true });
   await ctx.openWarpSub('w1');
   assert(el('#warpSubEnabled').checked === true, '已开启订阅时开关回显勾选');
@@ -5452,7 +5459,7 @@ async function run(name, want, fn){
     '保存后 domain_info 重新渲染，标签翻成已挂接 /sub-warp/');
   assert(el('#warpSubDomainHint').textContent === '已挂接 /sub-warp/，保存不改 Nginx',
     '保存后选中域名的提示同步更新');
-  // 顶部开关单独切换只提交 kind+enabled，关闭后仍保留链接
+  // 顶部开关单独切换提交 kind+enabled+warp_id+当前域名，关闭后仍保留链接
   const toggleSent = {};
   ctx.fetch = async (url, opts) => {
     if (opts && opts.body) { try { toggleSent[url] = JSON.parse(opts.body); } catch (e) {} }
@@ -5465,11 +5472,12 @@ async function run(name, want, fn){
   await el('#warpSubEnabled').onchange({ target: { checked: false } });
   ctx.fetch = realFetchSub;
   const toggleBody = toggleSent['api/warp/vpngate-sub/config'];
-  assert(toggleBody && Object.keys(toggleBody).length === 3 && toggleBody.kind === 'vpngate' &&
+  assert(toggleBody && Object.keys(toggleBody).length === 4 && toggleBody.kind === 'vpngate' &&
     toggleBody.enabled === false && toggleBody.warp_id === 'w1' &&
+    toggleBody.domain === 'attach.example.com' &&
     el('#warpSubEnabled').checked === false && el('#toast').textContent === '订阅已关闭' &&
     el('#warpSubURL').value === 'https://sub.example.com/sub-warp/tok1234567890abcdef',
-    '顶部开关单独切换只提交 kind+enabled+warp_id，关闭后仍保留链接');
+    '顶部开关单独切换提交 kind+enabled+warp_id+当前域名，关闭后仍保留链接');
   // VPN Gate 标签重置令牌也带 kind=vpngate
   const vResetSent = {};
   const prevConfirmV = ctx.confirmBox;
@@ -5561,6 +5569,31 @@ async function run(name, want, fn){
     'WARP端点 点「保存」带 kind=endpoints、域名与进入节点的 warp_id');
   assert(el('#warpSubURL').value === 'https://ep2.example.com/sub-warp/epToken1234567890abcdef',
     'WARP端点 保存后立即回显新域名订阅链接');
+  // WARP端点 同样：改选域名后勾开启，请求带 kind=endpoints 与所选 domain，
+  // 链接直接换到所选域名（与 VPN Gate 共用同一勾选处理函数）
+  const sentEpToggle = {};
+  ctx.fetch = async (url, opts) => {
+    if (opts && opts.body) { try { sentEpToggle[url] = JSON.parse(opts.body); } catch (e) {} }
+    return realFetchSub(url, opts);
+  };
+  responses['api/warp/vpngate-sub/config'] = subEpPayload({
+    enabled: true, domain: 'fanout.example.com',
+    url: 'https://fanout.example.com/sub-warp/epToken1234567890abcdef',
+    nginx_message: '已挂接 /sub-warp/ 到现有 Nginx',
+  });
+  el('#warpSubDomain').value = 'fanout.example.com';
+  el('#warpSubDomain').onchange({target: el('#warpSubDomain')});
+  assert(el('#warpSubDomainHint').textContent.includes('未保存：点「保存」后订阅链接才换到这个域名。'),
+    'WARP端点 改选未保存域名时提示注明未保存');
+  await el('#warpSubEnabled').onchange({ target: { checked: true } });
+  ctx.fetch = realFetchSub;
+  const epToggleBody = sentEpToggle['api/warp/vpngate-sub/config'];
+  assert(epToggleBody && epToggleBody.kind === 'endpoints' && epToggleBody.enabled === true &&
+    epToggleBody.warp_id === 'w1' && epToggleBody.domain === 'fanout.example.com' &&
+    el('#warpSubDomain').value === 'fanout.example.com' &&
+    el('#warpSubURL').value === 'https://fanout.example.com/sub-warp/epToken1234567890abcdef' &&
+    el('#toast').textContent === '订阅已开启 · 已挂接 /sub-warp/ 到现有 Nginx',
+    'WARP端点 选域名后开启提交 kind=endpoints+enabled+warp_id+domain，链接用所选域名且 toast 带 nginx_message');
   // ---- 从 ZeroTrust 节点进入：点管理弹窗「订阅链接」捕获节点 id，GET ?warp_id=w3 只读预览 ZeroTrust 池 ----
   const epDomainsW3 = {
     enabled: true, domain: 'ep.example.com',
