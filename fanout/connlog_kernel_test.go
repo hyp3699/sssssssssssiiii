@@ -112,18 +112,16 @@ func TestHandleSingboxLogLineWritesAndThrottles(t *testing.T) {
 	handleSingboxLogLine(line, now.Add(61*time.Second))
 	handleSingboxLogLine("INFO something unrelated", now)
 	path, _ := connLogNodePath("vless-ws-7.json")
-	lines, _, err := connLogTail(path, 50, "", false)
+	lines, _, err := connLogTail(connLogDenyPath(path), 50, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(lines) != 2 || !strings.Contains(lines[0], "[拒绝] 来源 8.8.4.4（境外）") {
 		t.Fatalf("拒绝行应记 2 条（1 分钟节流）: %v", lines)
 	}
-	// 只看拒绝/丢弃
-	_ = connLogAppend(path, []string{connLogTime(now) + " [连接] 来源 1.1.1.1:1（境外）"})
-	deny, _, _ := connLogTail(path, 50, "", true)
-	if len(deny) != 2 {
-		t.Fatalf("只看拒绝应只剩拒绝行: %v", deny)
+	// 拒绝行单独存 .deny.log，正常日志里没有
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("拒绝行不该写进正常连接日志: %v", err)
 	}
 }
 
@@ -204,7 +202,12 @@ func TestHandleKmsgLineWritesPortLog(t *testing.T) {
 	handleKmsgLine(drop, now.Add(time.Second)) // SYN 重传：30 秒内同一来源端口只记一次
 	handleKmsgLine("4,1,2,-;fanout-pc-443 IN=eth0 OUT= SRC=192.168.1.7 DST=10.0.0.5 PROTO=UDP SPT=5353 DPT=443", now)
 	handleKmsgLine("4,1,2,-;fanout-pc-80 IN=eth0 OUT= SRC=192.168.1.7 DST=10.0.0.5 PROTO=TCP SPT=1 DPT=80", now) // 没开日志
-	lines, _, _ := connLogTail(connLogPortPath(443), 50, "", false)
+	lines, _, _ := connLogTail(connLogPortPath(443), 50, "")
+	deny, _, _ := connLogTail(connLogDenyPath(connLogPortPath(443)), 50, "")
+	if len(lines) != 1 || len(deny) != 1 || !strings.Contains(lines[0], "[新连接]") || !strings.Contains(deny[0], "[丢弃-地区]") {
+		t.Fatalf("新连接进正常日志、丢弃进 .deny.log: %v / %v", lines, deny)
+	}
+	lines = append(lines, deny...)
 	all := strings.Join(lines, "\n")
 	if len(lines) != 2 || !strings.Contains(all, "[丢弃-地区] TCP 来源 203.0.113.9:40001") || !strings.Contains(all, "[新连接] UDP 来源 192.168.1.7:5353（内网/回环）") {
 		t.Fatalf("端口内核日志行: %v", lines)

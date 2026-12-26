@@ -885,20 +885,22 @@ html:has(.modal.open:not(.underterm)),html:has(.modal.open:not(.underterm)) body
 }
 
 /* v1.8.9：连接日志弹窗 #connlogbox（节点卡片「日志」/ 管理端口标题栏「日志」）：
-   居中卡片，日志区等宽、可横纵滚动，手机端几乎铺满屏幕高度方便翻看。 */
+   居中卡片，日志区等宽、自动换行（长行折到下一行，不横向滚动）、纵向滚动，
+   手机端几乎铺满屏幕高度方便翻看。「连接」/「拒绝/丢弃」两页切换芯片在 IP 过滤上方。 */
 .modal#connlogbox{padding:20px;align-items:center;justify-content:center}
 #connlogbox .sheet{width:min(720px,calc(100vw - 32px));height:auto;max-height:88vh;max-height:88svh;min-height:0;border-radius:10px;border:1px solid var(--line)}
 #connlogbox .sheet .head{flex:none;padding:12px 14px;border-radius:10px 10px 0 0;gap:8px;min-width:0}
 #connlogbox .sheet .body{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;display:flex;flex-direction:column}
 #connlogbox .sheet .foot{border-radius:0 0 10px 10px}
 #connlogbox .clogon{min-height:36px;font-size:13px;font-weight:600}
+#connlogbox .clogtabs{margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;min-width:0}
 #connlogbox .clogfilter{margin-top:8px;display:flex;gap:8px;align-items:center;min-width:0}
 #connlogbox .clogfilter input{width:100%;flex:1 1 auto;min-width:0;min-height:36px;font-size:14px}
 #connlogbox .clogwarn{color:var(--warn,#e0a030)}
 #connlogbox .clogchip{flex:none;min-height:36px;padding:4px 12px;border-radius:18px;border:1px solid var(--line);background:transparent;color:var(--text);font-size:12.5px;white-space:nowrap;cursor:pointer}
 #connlogbox .clogchip.on{background:var(--accent,#3b82f6);border-color:var(--accent,#3b82f6);color:#fff}
 #connlogbox .clogpre{flex:1 1 auto;min-height:180px;margin:10px 0 0;padding:8px 10px;background:#0e1116;border:1px solid var(--line);border-radius:8px;
-  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;white-space:pre;overflow:auto;-webkit-overflow-scrolling:touch;color:var(--text)}
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;overflow-x:hidden;overflow-y:auto;-webkit-overflow-scrolling:touch;color:var(--text);min-width:0;max-width:100%}
 /* 管理端口标题栏右侧「日志」按钮：和标题同一行、靠右，紧挨关闭图标 */
 #fwmanage .sheet .head .headbtn{flex:none;min-height:30px;padding:4px 12px;font-size:12.5px;white-space:nowrap}
 @media (max-width:640px){

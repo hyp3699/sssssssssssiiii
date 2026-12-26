@@ -69,11 +69,11 @@ func TestConnLogAppendCapsAtLimit(t *testing.T) {
 	if fi.Size() > connLogMaxBytes {
 		t.Fatalf("大批写入后超上限: %d", fi.Size())
 	}
-	lines, _, err := connLogTail(path, 3, "", false)
+	lines, _, err := connLogTail(path, 3, "")
 	if err != nil || len(lines) != 3 || !strings.HasPrefix(lines[0], "big-299") {
 		t.Fatalf("tail 应新的在前: %v %v", lines, err)
 	}
-	lines, _, _ = connLogTail(path, 100, "big-12", false)
+	lines, _, _ = connLogTail(path, 100, "big-12")
 	for _, l := range lines {
 		if !strings.Contains(l, "big-12") {
 			t.Fatalf("过滤失败: %q", l)
@@ -176,7 +176,7 @@ func TestPollPortConnLogs(t *testing.T) {
 	pollPortConnLogs(t0.Add(5 * time.Second))
 	write("")
 	pollPortConnLogs(t0.Add(15 * time.Second))
-	lines, _, err := connLogTail(connLogPortPath(443), 50, "", false)
+	lines, _, err := connLogTail(connLogPortPath(443), 50, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestPollPortConnLogs(t *testing.T) {
 	}
 	write("   9: 0100A8C0:01BB 0909A8C0:D439 01 0\n")
 	pollPortConnLogs(t0.Add(20 * time.Second))
-	lines, _, _ = connLogTail(connLogPortPath(443), 50, "192.168.9.9", false)
+	lines, _, _ = connLogTail(connLogPortPath(443), 50, "192.168.9.9")
 	if len(lines) != 0 {
 		t.Fatalf("关掉后不应再记: %v", lines)
 	}
@@ -283,7 +283,7 @@ func TestPollIPLimitsWithConnLogOnly(t *testing.T) {
 		t.Fatalf("开了节点日志应拉一次连接表，hits=%d", hits.Load())
 	}
 	path, _ := connLogNodePath("vless-ws-1.json")
-	lines, _, _ := connLogTail(path, 10, "", false)
+	lines, _, _ := connLogTail(path, 10, "")
 	all := strings.Join(lines, "\n")
 	if !strings.Contains(all, "198.51.100.9:4321") || !strings.Contains(all, "example.org:443") {
 		t.Fatalf("应记下连接（数字端口也能解析）: %v", lines)

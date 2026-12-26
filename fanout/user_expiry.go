@@ -1944,6 +1944,8 @@ func startUserLimitLoop() {
 			if err := reconcilePortProvinceNft(); err != nil {
 				log.Printf("端口连接地区限制启动对账失败: %v", err)
 			}
+			// 连接日志：旧版单文件里的拒绝/丢弃行一次性搬进 .deny.log。
+			connLogSplitLegacy()
 			// 端口连接日志的新连接 log 链：按开关重建/删除。
 			if err := reconcileConnLogNft(); err != nil {
 				log.Printf("端口连接日志 nft 规则启动对账失败: %v", err)

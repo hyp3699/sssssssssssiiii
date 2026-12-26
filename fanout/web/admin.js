@@ -698,8 +698,9 @@ document.addEventListener('click', async e => {
 
 // ================= 连接日志（v1.8.9，/api/connlog） =================
 // 节点卡片「日志」与已放行端口「管理端口」标题栏右侧「日志」共用一个弹窗 #connlogbox：
-// 开关、刷新、清空、按 IP 过滤、「只看拒绝/丢弃」，日志新的在前、等宽可滚动。每个节点 / 端口
-// 日志最多 1 MiB，超了自动丢最旧的一半。
+// 开关、刷新、清空、按 IP 过滤；「连接」/「拒绝/丢弃」两页各读各的文件（后端
+// view=conn|deny，拒绝类事件单独存 .deny.log，不会被大量连接行挤掉），日志新的在前、
+// 等宽、自动换行不横向滚动。每份日志最多 1 MiB，超了自动丢最旧的一半。
 var connLogCur = null;
 var connLogSeq = 0;
 function connLogQS(t){
@@ -730,14 +731,16 @@ function connLogWarnText(t, d){
   if(k.mode === 'none' && k.note) parts.push(k.note);
   return parts.length ? '⚠ ' + parts.join('；') : '';
 }
-var connLogDenyOnly = false;
+var connLogView = 'conn'; // conn = 连接记录；deny = 拒绝/丢弃
 function connLogBodyHTML(t){
   return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0">'
     + '<label class="chk clogon"><input type="checkbox" id="clogOn"> 记录连接日志</label>'
     + '<div class="hintline" id="clogStat"></div>'
     + '<div class="hintline clogwarn" id="clogWarn" style="display:none"></div>'
-    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）">'
-    + '<button type="button" class="clogchip" id="clogDeny" aria-pressed="false">只看拒绝/丢弃</button></div>'
+    + '<div class="clogtabs" role="tablist">'
+    + '<button type="button" class="clogchip on" id="clogConn" role="tab" aria-selected="true">连接</button>'
+    + '<button type="button" class="clogchip" id="clogDeny" role="tab" aria-selected="false">拒绝/丢弃</button></div>'
+    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）"></div>'
     + '</div>'
     + '<pre class="clogpre" id="clogLines">读取中…</pre>';
 }
@@ -745,23 +748,30 @@ function renderConnLogLines(d){
   const lines = (d && d.lines) || [];
   const ip = ($('#clogIP').value || '').trim();
   let empty = '还没有记录';
-  if(ip) empty = '没有匹配 ' + ip + ' 的' + (connLogDenyOnly ? '拒绝/丢弃' : '') + '记录';
-  else if(connLogDenyOnly) empty = '没有拒绝/丢弃记录';
+  const deny = connLogView === 'deny';
+  if(ip) empty = '没有匹配 ' + ip + ' 的' + (deny ? '拒绝/丢弃' : '') + '记录';
+  else if(deny) empty = '没有拒绝/丢弃记录';
   $('#clogLines').textContent = lines.length ? lines.join('\n') : empty;
 }
-function setConnLogDeny(on){
-  connLogDenyOnly = !!on;
-  const b = $('#clogDeny');
-  if(b){ b.classList.toggle('on', connLogDenyOnly); b.setAttribute('aria-pressed', connLogDenyOnly ? 'true' : 'false'); }
+function setConnLogView(v){
+  connLogView = v === 'deny' ? 'deny' : 'conn';
+  for(const [id, key] of [['#clogConn', 'conn'], ['#clogDeny', 'deny']]){
+    const b = $(id);
+    if(b){ b.classList.toggle('on', connLogView === key); b.setAttribute('aria-selected', connLogView === key ? 'true' : 'false'); }
+  }
+  // 清空只清当前这一页，按钮文字跟着页走
+  const c = $('#clogClear');
+  if(c) c.textContent = connLogView === 'deny' ? '清空拒绝' : '清空连接';
 }
 async function loadConnLog(){
   const t = connLogCur; if(!t) return;
   const seq = ++connLogSeq;
   const ip = ($('#clogIP').value || '').trim();
+  const view = connLogView;
   let d;
-  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (ip ? '&ip=' + encodeURIComponent(ip) : '') + (connLogDenyOnly ? '&only=deny' : '')); }
+  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (connLogView === 'deny' ? '&view=deny' : '') + (ip ? '&ip=' + encodeURIComponent(ip) : '')); }
   catch(e){ d = {error: String((e && e.message) || e)}; }
-  if(seq !== connLogSeq || connLogCur !== t) return; // 已切到别的目标 / 有更新的请求
+  if(seq !== connLogSeq || connLogCur !== t || view !== connLogView) return; // 已切到别的目标 / 别的页 / 有更新的请求
   if(d.error){ $('#clogLines').textContent = '读取失败：' + d.error; return; }
   $('#clogOn').checked = !!d.enabled;
   $('#clogStat').textContent = (d.enabled ? '正在记录 · ' : '未开启记录 · ') + connLogSizeText(d.size, d.max);
@@ -775,8 +785,9 @@ function openConnLog(t){
   $('#connlogtitle').textContent = '连接日志 · ' + (t.kind === 'port' ? '端口 ' + t.port : (t.title || t.file));
   $('#connlogbody').innerHTML = connLogBodyHTML(t);
   $('#clogIP').value = '';
-  setConnLogDeny(false);
-  $('#clogDeny').onclick = () => { setConnLogDeny(!connLogDenyOnly); return loadConnLog(); };
+  setConnLogView('conn');
+  $('#clogConn').onclick = () => { setConnLogView('conn'); return loadConnLog(); };
+  $('#clogDeny').onclick = () => { setConnLogView('deny'); return loadConnLog(); };
   $('#clogOn').onchange = async () => {
     const on = !!$('#clogOn').checked;
     const r = await postJSON('/api/connlog/toggle', Object.assign(connLogTargetBody(t), {enabled: on}));
@@ -788,10 +799,12 @@ function openConnLog(t){
   $('#clogIP').onchange = () => loadConnLog();
   $('#clogRefresh').onclick = e => withBusy((e && e.currentTarget), () => loadConnLog());
   $('#clogClear').onclick = async e => {
-    if(!(await confirmBox('清空这份连接日志？清空后不能恢复。'))) return;
-    const r = await withBusy((e && e.currentTarget), () => postJSON('/api/connlog/clear', connLogTargetBody(t)));
+    const deny = connLogView === 'deny';
+    if(!(await confirmBox(deny ? '清空这份日志的「拒绝/丢弃」记录？连接记录不受影响，清空后不能恢复。'
+      : '清空这份日志的「连接」记录？拒绝/丢弃记录不受影响，清空后不能恢复。'))) return;
+    const r = await withBusy((e && e.currentTarget), () => postJSON('/api/connlog/clear', Object.assign(connLogTargetBody(t), {view: deny ? 'deny' : 'conn'})));
     if(r && r.error) return toast(r.error, true);
-    toast('连接日志已清空');
+    toast(deny ? '拒绝/丢弃记录已清空' : '连接记录已清空');
     loadConnLog();
   };
   openModal('connlogbox');

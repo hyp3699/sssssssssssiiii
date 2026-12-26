@@ -779,7 +779,7 @@ const indexTemplate = `<!DOCTYPE html>
     <div class="body" id="connlogbody"></div>
     <div class="foot">
       <button data-close="connlogbox">关闭</button>
-      <button class="danger" id="clogClear">清空</button>
+      <button class="danger" id="clogClear">清空连接</button>
       <button class="primary" id="clogRefresh">刷新</button>
     </div>
   </div>

@@ -34,6 +34,10 @@ package main
 //     只记刚开启时的「在线」与「断开」。
 //
 // 存储：<user_manager>/connlog/node-<入站文件名>.log、port-<端口>.log，
+// 拒绝类事件（节点 [拒绝]/[踢出]，端口 [丢弃-地区]/[丢弃统计]）v1.9.1 起单独
+// 存 node-<入站文件名>.deny.log / port-<端口>.deny.log，各自 1 MiB 上限，
+// 不和正常连接记录混在一起、也不会被大量连接行挤掉；旧版单文件里的拒绝类
+// 行在启动时一次性搬到 .deny.log（connLogSplitLegacy）。
 // 开关存 <user_manager>/connlog.json（默认全关）。每份日志上限 1 MiB：
 // 追加会超过时先把旧内容裁到只剩最新的约一半（按整行切）再追加，单个
 // 节点/端口的日志文件任何时候都不超过 1 MiB，不另留 .1 轮转文件。
@@ -120,7 +124,17 @@ func connLogNodePath(file string) (string, error) {
 	if !connLogFileNameRe.MatchString(file) || strings.Contains(file, "..") {
 		return "", fmt.Errorf("节点文件名无效")
 	}
-	return filepath.Join(connLogDir(), "node-"+strings.TrimSuffix(file, ".json")+".log"), nil
+	stem := strings.TrimSuffix(file, ".json")
+	if strings.HasSuffix(stem, ".deny") {
+		// node-x.deny.log 是节点 x 的拒绝日志，不能让名为 x.deny 的节点撞上。
+		return "", fmt.Errorf("节点文件名无效")
+	}
+	return filepath.Join(connLogDir(), "node-"+stem+".log"), nil
+}
+
+// connLogDenyPath 正常日志路径 → 对应的拒绝/丢弃日志路径（x.log → x.deny.log）。
+func connLogDenyPath(path string) string {
+	return strings.TrimSuffix(path, ".log") + ".deny.log"
 }
 
 func connLogPortPath(port int) string {
@@ -224,7 +238,15 @@ func connLogNoteErr(err error) {
 	log.Printf("连接日志写入失败（不影响限制判定）: %v", err)
 }
 
+// connLogEmit 追加若干行：拒绝类行（connLogIsDeny）自动分到 .deny.log，
+// 其余进正常日志，两份各自裁剪、互不挤占。
 func connLogEmit(path string, lines []string) {
+	normal, deny := connLogSplitLines(lines)
+	connLogEmitRaw(path, normal)
+	connLogEmitRaw(connLogDenyPath(path), deny)
+}
+
+func connLogEmitRaw(path string, lines []string) {
 	if len(lines) == 0 {
 		return
 	}
@@ -249,21 +271,98 @@ func connLogEmit(path string, lines []string) {
 
 // ---- 读取 ----
 
-// connLogDenyTags 「只看拒绝/丢弃」筛选认的标签。
-var connLogDenyTags = []string{"[拒绝]", "[踢出]", "[丢弃-地区]", "[丢弃统计]"}
+// connLogDenyTags 写进 .deny.log（「拒绝/丢弃」页）的行标签。
+var connLogDenyTags = map[string]bool{"[拒绝]": true, "[踢出]": true, "[丢弃-地区]": true, "[丢弃统计]": true}
 
-func connLogIsDeny(l string) bool {
-	for _, t := range connLogDenyTags {
-		if strings.Contains(l, t) {
-			return true
-		}
+// connLogLineTag 行里第一个 [..] 标签（时间戳之后那个），没有返回 ""。
+// 只看第一个标签：描述里碰巧出现的 "[拒绝]" 之类不会误判。
+func connLogLineTag(l string) string {
+	i := strings.IndexByte(l, '[')
+	if i < 0 {
+		return ""
 	}
-	return false
+	j := strings.IndexByte(l[i:], ']')
+	if j < 0 {
+		return ""
+	}
+	return l[i : i+j+1]
 }
 
-// connLogTail 读最新 n 行（新的在前），ip 非空时只留包含它的行，
-// denyOnly 时只留拒绝/踢出/丢弃行。
-func connLogTail(path string, n int, ip string, denyOnly bool) (lines []string, size int64, err error) {
+func connLogIsDeny(l string) bool {
+	return connLogDenyTags[connLogLineTag(l)]
+}
+
+// connLogSplitLines 按标签把行分成 正常 / 拒绝类，各自保持原顺序。
+func connLogSplitLines(lines []string) (normal, deny []string) {
+	for _, l := range lines {
+		if connLogIsDeny(l) {
+			deny = append(deny, l)
+		} else {
+			normal = append(normal, l)
+		}
+	}
+	return normal, deny
+}
+
+// connLogSplitLegacy 启动时一次性迁移：v1.9.1 之前拒绝类行和连接行写在同一个
+// 文件里。某份正常日志里有拒绝类行、且对应 .deny.log 还不存在时，把这些行
+// （保持顺序）搬进 .deny.log，正常日志只留其余行。.deny.log 已存在就不动
+// （说明迁过了，或新版本已经在写），保证只迁一次、不重复。
+func connLogSplitLegacy() {
+	entries, err := os.ReadDir(connLogDir())
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".log") || strings.HasSuffix(name, ".deny.log") ||
+			!(strings.HasPrefix(name, "node-") || strings.HasPrefix(name, "port-")) {
+			continue
+		}
+		if err := connLogSplitLegacyFile(filepath.Join(connLogDir(), name)); err != nil {
+			log.Printf("连接日志拆分拒绝记录失败 %s: %v", name, err)
+		}
+	}
+}
+
+func connLogSplitLegacyFile(path string) error {
+	denyPath := connLogDenyPath(path)
+	mu := connLogLock(path)
+	mu.Lock()
+	defer mu.Unlock()
+	dmu := connLogLock(denyPath)
+	dmu.Lock()
+	defer dmu.Unlock()
+	if _, err := os.Stat(denyPath); err == nil || !os.IsNotExist(err) {
+		return nil
+	}
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	text := strings.TrimRight(string(blob), "\n")
+	if text == "" {
+		return nil
+	}
+	normal, deny := connLogSplitLines(strings.Split(text, "\n"))
+	if len(deny) == 0 {
+		return nil
+	}
+	if err := writeFileAtomic(denyPath, []byte(strings.Join(deny, "\n")+"\n"), 0600); err != nil {
+		return err
+	}
+	var rest []byte
+	if len(normal) > 0 {
+		rest = []byte(strings.Join(normal, "\n") + "\n")
+	}
+	return writeFileAtomic(path, rest, 0600)
+}
+
+// connLogTail 读最新 n 行（新的在前），ip 非空时只留包含它的行。
+func connLogTail(path string, n int, ip string) (lines []string, size int64, err error) {
 	mu := connLogLock(path)
 	mu.Lock()
 	blob, err := os.ReadFile(path)
@@ -280,7 +379,7 @@ func connLogTail(path string, n int, ip string, denyOnly bool) (lines []string, 
 	out := make([]string, 0, n)
 	for i := len(all) - 1; i >= 0 && len(out) < n; i-- {
 		l := all[i]
-		if l == "" || (ip != "" && !strings.Contains(l, ip)) || (denyOnly && !connLogIsDeny(l)) {
+		if l == "" || (ip != "" && !strings.Contains(l, ip)) {
 			continue
 		}
 		out = append(out, l)
@@ -906,12 +1005,37 @@ func purgeNodeConnLog(file string) {
 	connLogSetMu.Unlock()
 	if path, err := connLogNodePath(file); err == nil {
 		_ = clearConnLog(path)
+		_ = clearConnLog(connLogDenyPath(path))
 	}
 }
 
 // ---- HTTP ----
 
-// connLogTarget 解析请求里的 kind + file/port，返回日志路径与开关状态。
+// connLogView 规范化「哪一页」：conn（默认，连接记录）/ deny（拒绝/丢弃）。
+// 兼容旧参数 only=deny（v1.8.9 的「只看拒绝/丢弃」）。
+func connLogView(view, only string) (string, error) {
+	switch strings.TrimSpace(view) {
+	case "", "conn":
+		if strings.TrimSpace(view) == "" && only == "deny" {
+			return "deny", nil
+		}
+		return "conn", nil
+	case "deny":
+		return "deny", nil
+	}
+	return "", fmt.Errorf("view 只能是 conn 或 deny")
+}
+
+// connLogTargetView 同 connLogTarget，view=deny 时换成 .deny.log。
+func connLogTargetView(kind, file string, port int, view string) (string, bool, error) {
+	path, enabled, err := connLogTarget(kind, file, port)
+	if err == nil && view == "deny" {
+		path = connLogDenyPath(path)
+	}
+	return path, enabled, err
+}
+
+// connLogTarget 解析请求里的 kind + file/port，返回（正常）日志路径与开关状态。
 func connLogTarget(kind, file string, port int) (path string, enabled bool, err error) {
 	st := loadConnLogSettings()
 	switch kind {
@@ -930,8 +1054,9 @@ func connLogTarget(kind, file string, port int) (path string, enabled bool, err 
 	return "", false, fmt.Errorf("kind 只能是 node 或 port")
 }
 
-// apiConnLog GET /api/connlog?kind=node&file=…|kind=port&port=…&n=300&ip=…
-// 返回最新 n 行（新的在前）、开关状态、文件大小与上限。
+// apiConnLog GET /api/connlog?kind=node&file=…|kind=port&port=…&view=conn|deny&n=300&ip=…
+// 返回该页（连接 / 拒绝丢弃）最新 n 行（新的在前）、开关状态、文件大小与上限。
+// 旧参数 only=deny 等同 view=deny。
 func apiConnLog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 GET"})
@@ -940,7 +1065,12 @@ func apiConnLog(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	kind := q.Get("kind")
 	port, _ := strconv.Atoi(q.Get("port"))
-	path, enabled, err := connLogTarget(kind, q.Get("file"), port)
+	view, err := connLogView(q.Get("view"), q.Get("only"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	path, enabled, err := connLogTargetView(kind, q.Get("file"), port, view)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -949,12 +1079,12 @@ func apiConnLog(w http.ResponseWriter, r *http.Request) {
 	if n <= 0 || n > 2000 {
 		n = 300
 	}
-	lines, size, err := connLogTail(path, n, q.Get("ip"), q.Get("only") == "deny")
+	lines, size, err := connLogTail(path, n, q.Get("ip"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读日志失败：" + err.Error()})
 		return
 	}
-	out := map[string]any{"ok": true, "enabled": enabled, "lines": lines, "size": size, "max": connLogMaxBytes}
+	out := map[string]any{"ok": true, "enabled": enabled, "view": view, "lines": lines, "size": size, "max": connLogMaxBytes}
 	if kind == "port" {
 		out["udp_supported"] = connLogPortUDPSupported()
 		out["kernel"] = connLogPortKernelStatus(port)
@@ -1010,7 +1140,7 @@ func apiConnLogToggle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// apiConnLogClear POST {kind, file|port}
+// apiConnLogClear POST {kind, file|port, view}：只清当前这一页（conn 默认 / deny）。
 func apiConnLogClear(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
@@ -1019,12 +1149,17 @@ func apiConnLogClear(w http.ResponseWriter, r *http.Request) {
 		Kind string `json:"kind"`
 		File string `json:"file"`
 		Port int    `json:"port"`
+		View string `json:"view"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 		return
 	}
-	path, _, err := connLogTarget(in.Kind, in.File, in.Port)
+	view, err := connLogView(in.View, "")
+	path := ""
+	if err == nil {
+		path, _, err = connLogTargetView(in.Kind, in.File, in.Port, view)
+	}
 	if err == nil {
 		err = clearConnLog(path)
 	}

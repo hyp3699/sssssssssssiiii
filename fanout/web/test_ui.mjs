@@ -7788,7 +7788,11 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     logHTML.includes('id="clogClear"') && logHTML.includes('id="clogRefresh"') && logHTML.includes('data-close="connlogbox"'),
     '#connlogbox 有标题、正文、清空、刷新、关闭');
   assert(cssLog.includes('#connlogbox .clogpre{') && cssLog.includes('font-family:ui-monospace') &&
-    cssLog.includes('white-space:pre;overflow:auto'), '日志区等宽、可滚动');
+    cssLog.includes('white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;overflow-x:hidden;overflow-y:auto'),
+    '日志区等宽、自动换行、不横向滚动');
+  assert(!/#connlogbox \.clogpre\{[^}]*white-space:pre;/.test(cssLog) && !/#connlogbox \.clogpre\{[^}]*overflow:auto/.test(cssLog),
+    '日志区不再 white-space:pre / 横向滚动');
+  assert(logHTML.includes('id="clogClear">清空连接<'), '清空按钮默认「清空连接」');
   assert(cssLog.includes('@media (max-width:640px){\n  .modal#connlogbox{padding:8px}') &&
     cssLog.includes('#connlogbox .clogfilter input{font-size:16px}'), '手机端日志弹窗铺满、输入框 16px 不触发缩放');
 
@@ -7821,22 +7825,44 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   // 用户要求：去掉长说明段与标签图例，只留有问题时的短警告
   assert(!body.includes('clogNote') && !body.includes('clogLegend') && !body.includes('每 3 秒随连接限制轮询') &&
     !body.includes('[连接] 新连上'), '节点日志弹窗没有长说明与标签图例');
-  assert(body.includes('id="clogDeny"') && body.includes('只看拒绝/丢弃') && body.indexOf('id="clogIP"') < body.indexOf('id="clogDeny"'),
-    '「只看拒绝/丢弃」筛选芯片与 IP 过滤同一行');
+  assert(body.includes('id="clogConn"') && body.includes('>连接</button>') && body.includes('id="clogDeny"') &&
+    body.includes('>拒绝/丢弃</button>') && !body.includes('只看拒绝/丢弃') && body.indexOf('id="clogConn"') < body.indexOf('id="clogDeny"'),
+    '两页芯片「连接」「拒绝/丢弃」（不再叫「只看拒绝/丢弃」）');
+  assert(el('#clogConn').classList.contains('on') && !el('#clogDeny').classList.contains('on') && el('#clogClear').textContent === '清空连接',
+    '默认「连接」页，清空按钮写「清空连接」');
   assert(el('#clogWarn').style.display === 'none', '没有警告时不显示警告行');
-  // 只看拒绝/丢弃：带 only=deny 重读，再点取消
+  // 拒绝/丢弃页：带 view=deny 重读，再点「连接」回来
   calls.length = 0;
   logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576, kernel: { mode: 'journal', note: '跟随 journalctl -u sing-box', warn: 'sing-box 日志级别是 panic：ERROR 级的拒绝行会被吞掉' } };
   await el('#clogDeny').onclick();
-  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&only=deny'), '芯片打开后带 only=deny');
-  assert(el('#clogDeny').classList.contains('on') && el('#clogDeny').getAttribute('aria-pressed') === 'true', '芯片高亮且 aria-pressed');
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&view=deny'), '「拒绝/丢弃」页带 view=deny');
+  assert(el('#clogDeny').classList.contains('on') && el('#clogDeny').getAttribute('aria-selected') === 'true' &&
+    !el('#clogConn').classList.contains('on') && el('#clogClear').textContent === '清空拒绝', '芯片高亮、aria-selected、清空按钮写「清空拒绝」');
   assert(el('#clogLines').textContent === '没有拒绝/丢弃记录', '筛选无结果明确提示');
   assert(el('#clogWarn').style.display === '' && el('#clogWarn').textContent.includes('panic'), 'sing-box 日志级别会吞拒绝行时弹窗警告');
   calls.length = 0;
   logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576 };
-  await el('#clogDeny').onclick();
+  // 拒绝页里 IP 过滤也带上 view=deny
+  el('#clogIP').value = '8.8.4.4';
+  await ctx.loadConnLog();
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&view=deny&ip=8.8.4.4'), 'IP 过滤作用在当前页');
+  assert(el('#clogLines').textContent === '没有匹配 8.8.4.4 的拒绝/丢弃记录', '拒绝页过滤无结果提示');
+  // 拒绝页清空只清拒绝
+  const realConfirmDeny = ctx.confirmBox;
+  let confirmText = '';
+  ctx.confirmBox = async m => { confirmText = m; return true; };
+  calls.length = 0;
+  await el('#clogClear').onclick({ currentTarget: el('#clogClear') });
+  const cld = calls.find(([u]) => u === 'api/connlog/clear');
+  assert(cld && cld[1].view === 'deny' && cld[1].file === 'vless-ws-7.json' && confirmText.includes('连接记录不受影响') &&
+    el('#toast').textContent.includes('拒绝/丢弃记录已清空'), '拒绝页清空带 view=deny，只清拒绝');
+  ctx.confirmBox = realConfirmDeny;
+  el('#clogIP').value = '';
+  calls.length = 0;
+  await el('#clogConn').onclick();
   assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500') && !el('#clogDeny').classList.contains('on') &&
-    el('#clogWarn').style.display === 'none', '再点取消筛选、警告消失');
+    el('#clogConn').classList.contains('on') && el('#clogClear').textContent === '清空连接' &&
+    el('#clogWarn').style.display === 'none', '点「连接」回到连接页、警告消失');
   // 打开开关
   calls.length = 0;
   logReply = { ok: true, enabled: true, size: 2048, max: 1048576,
@@ -7868,7 +7894,8 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   calls.length = 0;
   await el('#clogClear').onclick({ currentTarget: el('#clogClear') });
   const cl = calls.find(([u]) => u === 'api/connlog/clear');
-  assert(cl && cl[1].kind === 'node' && cl[1].file === 'vless-ws-7.json' && el('#toast').textContent.includes('已清空'), '清空走 /api/connlog/clear');
+  assert(cl && cl[1].kind === 'node' && cl[1].file === 'vless-ws-7.json' && cl[1].view === 'conn' &&
+    el('#toast').textContent.includes('连接记录已清空'), '连接页清空走 /api/connlog/clear 且只清连接');
   ctx.confirmBox = realConfirmLog;
   ctx.closeModal('connlogbox');
 
@@ -7894,15 +7921,15 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#clogWarn').textContent.includes('断开只记 TCP') && el('#clogWarn').style.display !== 'none', '读不到 conntrack 时短警告明说断开只记 TCP');
   const pbody = el('#connlogbody').innerHTML;
   assert(!pbody.includes('clogNote') && !pbody.includes('clogLegend') && !pbody.includes('[丢弃统计] 每分钟') &&
-    pbody.includes('只看拒绝/丢弃'), '端口日志弹窗也没有长说明与图例，只留筛选芯片');
-  assert(!el('#clogDeny').classList.contains('on'), '换目标打开时筛选复位');
+    pbody.includes('>拒绝/丢弃</button>') && !pbody.includes('只看拒绝/丢弃'), '端口日志弹窗也没有长说明与图例，只留两页芯片');
+  assert(!el('#clogDeny').classList.contains('on') && el('#clogConn').classList.contains('on'), '换目标打开时回到「连接」页');
   calls.length = 0;
   logReply = { ok: true, enabled: true, lines: ['2026-12-26 20:00:00 [丢弃-地区] TCP 来源 8.8.8.8:5（境外）'], size: 10, max: 1048576,
     kernel: { nft: false, note: '本机没有 nft 命令：新连接与地区丢弃记不了' } };
   await el('#clogDeny').onclick();
-  assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500&only=deny'), '端口筛选带 only=deny');
+  assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500&view=deny'), '端口「拒绝/丢弃」页带 view=deny');
   assert(el('#clogLines').textContent.includes('[丢弃-地区]') && el('#clogWarn').textContent.includes('没有 nft'), '没有 nft 时弹窗明说');
-  await el('#clogDeny').onclick();
+  await el('#clogConn').onclick();
   calls.length = 0;
   el('#clogOn').checked = true;
   await el('#clogOn').onchange();
