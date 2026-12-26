@@ -1721,6 +1721,9 @@ func selfStealStreamRealityForm(st selfStealState) (direct, ok bool) {
 // nginx 事务失败（内部已回滚）就把入站字段改回去。两步之间
 // 有个短暂窗口新连接会被拒（严格模式没头/有头对不上），
 // 秒级，换来任一步失败都停在旧形态而不是半新半旧。
+// selfStealFormSaveState 形态对账最后一步存状态（测试可替换成失败，验证回滚顺序）。
+var selfStealFormSaveState = saveSelfStealState
+
 func syncSelfStealProxyForm() {
 	if !nginxInstalled() {
 		return
@@ -1853,10 +1856,18 @@ func syncSelfStealProxyForm() {
 	st.StreamInstalled = true
 	st.Mode = selfStealModeSNI
 	st.SNIBackups = plan.Backups
-	if err := saveSelfStealState(st); err != nil {
+	if err := selfStealFormSaveState(st); err != nil {
 		log.Printf("SNI 分流形态对账：存状态失败（回滚 nginx 与入站字段）: %v", err)
-		restoreField(fieldChanged)
-		rollbackNginx()
+		// 两边都已切到新形态，回滚也要背靠背、按反方向：刚打开
+		// proxy_protocol 的先让 nginx 停发头、再让入站不收头；刚关掉的
+		// 先让入站重新收头、再让 nginx 发头——否则中间几秒 Reality 全挂。
+		if desired {
+			rollbackNginx()
+			restoreField(fieldChanged)
+		} else {
+			restoreField(fieldChanged)
+			rollbackNginx()
+		}
 		return
 	}
 	if desired {

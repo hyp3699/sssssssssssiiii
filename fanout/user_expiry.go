@@ -1942,6 +1942,11 @@ func startUserLimitLoop() {
 			if layoutOverride == nil && pathExists(subServicePath) {
 				_ = ensureSubService()
 			}
+			// 连接日志：旧版单文件里的拒绝/丢弃行一次性搬进 .deny.log。
+			// 必须在任何会写日志的步骤之前（下面的到期对账会给节点记
+			// [到期]、写出 .deny.log），否则 .deny.log 先被建出来，迁移
+			// 就认为“迁过了”而跳过，旧拒绝行永远留在「连接」页。
+			connLogSplitLegacy()
 			// 启动先对账一次：面板停机期间过期的用户立刻停用，
 			// 续期了但没恢复的也补上。
 			if err := reconcileUserLimits(time.Now()); err != nil {
@@ -1960,9 +1965,7 @@ func startUserLimitLoop() {
 			if err := reconcilePortProvinceNft(); err != nil {
 				log.Printf("端口连接地区限制启动对账失败: %v", err)
 			}
-			// 连接日志：旧版单文件里的拒绝/丢弃行一次性搬进 .deny.log；
-			// 流量到量停用目录建基线（之后每分钟比对，新停用的记 [超流量]）。
-			connLogSplitLegacy()
+			// 连接日志：流量到量停用目录建基线（之后每分钟比对，新停用的记 [超流量]）。
 			connLogQuotaCheck(time.Now())
 			// 端口连接日志的新连接 log 链：按开关重建/删除。
 			if err := reconcileConnLogNft(); err != nil {

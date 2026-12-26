@@ -298,6 +298,9 @@ func parseKernelReject(line string) (kernelReject, bool) {
 		return kernelReject{}, false
 	}
 	line = stripANSI(line)
+	if !kernelRejectGenuine(line) {
+		return kernelReject{}, false
+	}
 	if m := rejForeignRe.FindStringSubmatch(line); m != nil {
 		return kernelReject{kind: "foreign", ip: m[1], inbound: m[2]}, true
 	}
@@ -313,6 +316,40 @@ func parseKernelReject(line string) (kernelReject, bool) {
 		return kernelReject{kind: "iplimit", scope: "user", user: m[1], ip: m[2], limit: n}, true
 	}
 	return kernelReject{}, false
+}
+
+// kernelRejectGenuine 防伪造：入站握手错误行会原样带上客户端可控的内容
+// （ws/httpupgrade/http 传输的 "bad path: <URL 路径>"，路径里 %20 解码后可以
+// 有空格），扫描器能借此在一行 "inbound/…: process connection from <来源>:
+// bad path: /province gate rejected foreign source <任意 IP> on inbound <任意 tag>"
+// 里塞出一条假的内核拒绝——既伪造 [拒绝] 日志，又往「最近见过 CF 边缘来源」
+// 证据里塞任意节点 tag（让那个节点 1 小时内设不了连接限制）。真的拒绝行是
+// limiter 出站自己打的（outbound/bandwidth-limiter[…]: province gate …），
+// 不带 "process connection from"；万一经入站报出来，拒绝原文也紧跟在
+// "process connection from <来源>: " 之后。所以：行里第一次出现的
+// "process connection from" 到拒绝原文之间只能是「<来源>: 」，否则不认。
+func kernelRejectGenuine(line string) bool {
+	at := -1
+	for _, h := range kernelRejHint {
+		if i := strings.Index(line, h); i >= 0 && (at < 0 || i < at) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	const pcf = "process connection from "
+	i := strings.Index(line, pcf)
+	if i < 0 {
+		return true
+	}
+	if i > at {
+		// 拒绝原文在 "process connection from" 之前：不是入站错误行里带出来的。
+		return true
+	}
+	rest := line[i+len(pcf) : at]
+	src, ok := strings.CutSuffix(rest, ": ")
+	return ok && src != "" && !strings.ContainsAny(src, " \t")
 }
 
 // kernelRejectLine 拼日志行（不含时间前缀）。
@@ -686,6 +723,9 @@ var connLogKmsgPath = "/dev/kmsg"
 var connLogPortKernelMode atomic.Value // string
 
 func runPortKernelFollow(ctx context.Context) error {
+	// 读取器停下（出错退避重启中 / 被取消）时来源清空：connLogPortNftActive
+	// 据此判断新连接日志是否真的在读，读不了时 5 秒轮询恢复记「连接」。
+	defer connLogPortKernelMode.Store("")
 	onLine := func(l string) { handleKmsgLine(l, time.Now()) }
 	err := connLogReadKmsg(ctx, connLogKmsgPath, onLine)
 	if err == nil || ctx.Err() != nil {
@@ -833,7 +873,10 @@ func connLogPortKernelSync(ports map[int]bool) {
 // 生效时 5 秒轮询不再重复记「连接」，只记断开。
 func connLogPortNftActive() bool {
 	ok, _ := connLogNftStatus()
-	return ok && connLogPortFollower.running()
+	mode, _ := connLogPortKernelMode.Load().(string)
+	// 协程「在跑」不等于在读：/dev/kmsg 打不开又没有 journalctl 时它只是在
+	// 退避重启，这时不能让轮询静音「连接」，否则新连接一条都记不下。
+	return ok && mode != "" && connLogPortFollower.running()
 }
 
 // connLogPortKernelStatus 给接口：端口内核日志的状态说明。

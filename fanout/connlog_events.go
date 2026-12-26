@@ -290,9 +290,21 @@ func connLogNoteUserIP(user, tag, ip string, now time.Time) {
 	if st.m[user][tag] == nil {
 		st.m[user][tag] = map[string]time.Time{}
 	}
-	if len(st.m[user][tag]) < 200 {
-		st.m[user][tag][ip] = now
+	ips := st.m[user][tag]
+	if _, ok := ips[ip]; !ok && len(ips) >= 200 {
+		// 满了先清过期的（超过 connLogUserIPKeep 的本来也不会被用到），
+		// 不能满了就再也记不进新 IP——那样用户换过 200 个 IP 后
+		// 「最近来源」永远是空的，已记的 IP 时间也不再刷新。
+		for k, at := range ips {
+			if now.Sub(at) > connLogUserIPKeep {
+				delete(ips, k)
+			}
+		}
+		if len(ips) >= 200 {
+			return
+		}
 	}
+	ips[ip] = now
 }
 
 func connLogRecentUserIPs(user, tag string, now time.Time) []string {
@@ -413,6 +425,9 @@ func connLogQuotaCheck(now time.Time) {
 		if !prev[u] {
 			fresh = append(fresh, u)
 		}
+	}
+	if len(fresh) == 0 || len(connLogEnabledNodeTags()) == 0 {
+		return // 没开任何节点日志：只维护基线，不读备份内容
 	}
 	sort.Strings(fresh)
 	for _, u := range fresh {

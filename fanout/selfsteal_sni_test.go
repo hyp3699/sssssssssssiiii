@@ -994,3 +994,57 @@ func TestSyncSelfStealProxyFormReloadOrder(t *testing.T) {
 		t.Fatal("故障解除后应对账切直连")
 	}
 }
+
+// 形态已切完、最后存状态失败时的回滚也要按反方向背靠背：刚打开
+// proxy_protocol 的回滚先让 nginx 停发头（reload nginx），再让入站不收头
+// （重载 sing-box），不能反过来留几秒「nginx 发头、入站不收」的窗口。
+func TestSyncSelfStealProxyFormStateSaveFailRollbackOrder(t *testing.T) {
+	lp, fake := setupSelfStealSNIPanel(t)
+	writeFakeKernel(t, lp, strings.Fields(midKernelMarkers)...)
+	n, err := createNode(nodeCreateSpec{
+		Kind: "vless-reality", SelfSteal: true,
+		Domain: "drive.example.com", SelfStealService: selfStealSpeedtest,
+	})
+	if err != nil {
+		t.Fatalf("建偷自己节点失败: %v", err)
+	}
+	oldReload, oldSave := singboxReloadNowFn, selfStealFormSaveState
+	t.Cleanup(func() { singboxReloadNowFn, selfStealFormSaveState = oldReload, oldSave })
+	singboxReloadNowFn = func() error {
+		fake.mu.Lock()
+		fake.calls = append(fake.calls, "SINGBOX-RELOAD")
+		fake.mu.Unlock()
+		return nil
+	}
+	selfStealFormSaveState = func(selfStealState) error { return fmt.Errorf("fake 存状态失败") }
+	isNginxReload := func(c string) bool {
+		return c == "nginx -s reload" || c == "systemctl reload nginx" || c == "systemctl start nginx" ||
+			c == "rc-service nginx reload" || c == "rc-service nginx start"
+	}
+	stream := readFileString(t, lp.NginxStreamConf)
+	writeFakeKernel(t, lp, strings.Fields(newKernelMarkers)...)
+	syncTrustedSource()
+	from := len(fake.calls)
+	syncSelfStealProxyForm()
+	if selfStealInboundProxyProtocol(n.File) {
+		t.Fatal("存状态失败：入站字段应改回")
+	}
+	if got := readFileString(t, lp.NginxStreamConf); got != stream {
+		t.Fatalf("存状态失败：stream 应回滚原样:\n%s", got)
+	}
+	fake.mu.Lock()
+	calls := append([]string(nil), fake.calls[from:]...)
+	fake.mu.Unlock()
+	var seq []string
+	for _, c := range calls {
+		if c == "SINGBOX-RELOAD" {
+			seq = append(seq, "sb")
+		} else if isNginxReload(c) {
+			seq = append(seq, "ng")
+		}
+	}
+	// 前进：sb → ng；回滚：ng → sb。
+	if strings.Join(seq, ",") != "sb,ng,ng,sb" {
+		t.Fatalf("前进 sing-box→nginx，回滚应 nginx→sing-box，实际 %v（%v）", seq, calls)
+	}
+}
