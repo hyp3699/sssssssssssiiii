@@ -7752,3 +7752,122 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.setTimeout = savedSetTimeout;
   ctx.clearTimeout = savedClearTimeout;
 }
+
+// ---- v1.8.9 连接日志：节点卡片「日志」与管理端口标题栏「日志」 ----
+{
+  const adminJsLog = fs.readFileSync('web/admin.js', 'utf8');
+  const webGoLog = fs.readFileSync('web.go', 'utf8');
+  const cssLog = fs.readFileSync('web/admin.css', 'utf8');
+  // 节点卡片：「日志」与 管理/链接/配置 同一行（.nacts），普通节点与临时隧道节点都有
+  const plainCard = ctx.nodeCardHTML({ file: 'vless-ws-7.json', tag: 'vless-ws-7', protocol: 'vless', port: 24447, users: [] });
+  const quickCard = ctx.nodeCardHTML({ file: 'vmess-ws-8.json', tag: 'vmess-ws-8', protocol: 'vmess', port: 8101, users: [], quick: true, quick_domain: 'a.trycloudflare.com' });
+  for (const [name, html] of [['普通节点', plainCard], ['临时隧道节点', quickCard]]) {
+    const acts = html.slice(html.indexOf('<div class="nacts">'), html.indexOf('</div>', html.indexOf('<div class="nacts">')));
+    assert(acts.includes('data-nact="manage">管理<') && acts.includes('data-nact="links">链接<') &&
+      acts.includes('data-nact="config">配置<') && acts.includes('data-nact="log">日志</button>') &&
+      acts.indexOf('data-nact="config"') < acts.indexOf('data-nact="log"'),
+      name + '卡片「日志」与管理/链接/配置在同一行、排在配置后面');
+  }
+  assert(!adminJsLog.includes('>连接日志</button>'), '节点日志按钮文字是「日志」，不放在连接限制/设备连接数量附近');
+  // 弹窗结构
+  const logStart = webGoLog.indexOf('<div class="modal" id="connlogbox">');
+  const logHTML = webGoLog.slice(logStart, webGoLog.indexOf('<div class="modal"', logStart + 10));
+  assert(logStart !== -1 && logHTML.includes('id="connlogtitle"') && logHTML.includes('id="connlogbody"') &&
+    logHTML.includes('id="clogClear"') && logHTML.includes('id="clogRefresh"') && logHTML.includes('data-close="connlogbox"'),
+    '#connlogbox 有标题、正文、清空、刷新、关闭');
+  assert(cssLog.includes('#connlogbox .clogpre{') && cssLog.includes('font-family:ui-monospace') &&
+    cssLog.includes('white-space:pre;overflow:auto'), '日志区等宽、可滚动');
+  assert(cssLog.includes('@media (max-width:640px){\n  .modal#connlogbox{padding:8px}') &&
+    cssLog.includes('#connlogbox .clogfilter input{font-size:16px}'), '手机端日志弹窗铺满、输入框 16px 不触发缩放');
+
+  // 行为：点节点卡片「日志」打开弹窗并读日志
+  const calls = [];
+  const realFetchLog = ctx.fetch;
+  let logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576 };
+  let toggleReply = { ok: true, enabled: true };
+  ctx.fetch = async (url, opts) => {
+    calls.push([url, opts && opts.body ? JSON.parse(opts.body) : null]);
+    if (url.startsWith('api/connlog?')) return { ok: true, status: 200, json: async () => logReply };
+    if (url === 'api/connlog/toggle') return { ok: true, status: 200, json: async () => toggleReply };
+    if (url === 'api/connlog/clear') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    return realFetchLog(url, opts);
+  };
+  ctx.nodesState.nodes = [{ file: 'vless-ws-7.json', tag: 'vless-ws-7' }];
+  const card = { dataset: { file: 'vless-ws-7.json' } };
+  const logBtn = { dataset: { nact: 'log' }, closest: sel => sel === '[data-file]' ? card : null };
+  for (const [t, fn] of docListeners) if (t === 'click')
+    await fn({ target: { closest: sel => sel === '[data-nact]' ? logBtn : null } });
+  await new Promise(r => setImmediate(r));
+  assert(el('#connlogbox').classList.contains('open'), '点节点「日志」打开连接日志弹窗');
+  assert(el('#connlogtitle').textContent === '连接日志 · vless-ws-7', '弹窗标题带节点 tag');
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500'), '按节点文件读日志');
+  assert(el('#clogLines').textContent === '还没有记录' && el('#clogStat').textContent.includes('未开启记录') &&
+    el('#clogStat').textContent.includes('/ 1024 KB'), '空日志与未开启状态、1 MiB 上限显示');
+  const body = el('#connlogbody').innerHTML;
+  assert(body.includes('id="clogOn"') && body.includes('id="clogIP"') && body.includes('按 IP 过滤') && body.includes('class="clogpre"'),
+    '弹窗有开关、IP 过滤与日志区');
+  assert(el('#clogNote').textContent.includes('离线分省库') && el('#clogNote').textContent.includes('clash_api'), '节点日志说明口径');
+  // 打开开关
+  calls.length = 0;
+  logReply = { ok: true, enabled: true, size: 2048, max: 1048576,
+    lines: ['2026-12-26 20:00:03 [连接] 来源 8.8.8.8:1234（境外） TCP → a.com:443', '2026-12-26 20:00:00 [开启记录]'] };
+  el('#clogOn').checked = true;
+  await el('#clogOn').onchange();
+  await new Promise(r => setImmediate(r));
+  const tg = calls.find(([u]) => u === 'api/connlog/toggle');
+  assert(tg && tg[1].kind === 'node' && tg[1].file === 'vless-ws-7.json' && tg[1].enabled === true, '开关走 /api/connlog/toggle');
+  assert(el('#clogLines').textContent.startsWith('2026-12-26 20:00:03 [连接]') && el('#clogStat').textContent.includes('正在记录'),
+    '开启后刷新显示日志（新的在前）');
+  // 开启失败：开关回弹并报错
+  toggleReply = { error: '开启连接日志需要 sing-box clash_api' };
+  el('#clogOn').checked = false;
+  await el('#clogOn').onchange();
+  assert(el('#clogOn').checked === true && el('#toast').textContent.includes('clash_api'), '开关失败回弹并提示原因');
+  toggleReply = { ok: true };
+  // IP 过滤
+  calls.length = 0;
+  el('#clogIP').value = '8.8.8.8';
+  await el('#clogRefresh').onclick({ currentTarget: el('#clogRefresh') });
+  assert(calls.some(([u]) => u === 'api/connlog?kind=node&file=vless-ws-7.json&n=500&ip=8.8.8.8'), '刷新带 IP 过滤参数');
+  logReply = { ok: true, enabled: true, size: 0, max: 1048576, lines: [] };
+  await ctx.loadConnLog();
+  assert(el('#clogLines').textContent === '没有匹配 8.8.8.8 的记录', '过滤无结果时明确提示');
+  // 清空
+  const realConfirmLog = ctx.confirmBox;
+  ctx.confirmBox = async () => true;
+  calls.length = 0;
+  await el('#clogClear').onclick({ currentTarget: el('#clogClear') });
+  const cl = calls.find(([u]) => u === 'api/connlog/clear');
+  assert(cl && cl[1].kind === 'node' && cl[1].file === 'vless-ws-7.json' && el('#toast').textContent.includes('已清空'), '清空走 /api/connlog/clear');
+  ctx.confirmBox = realConfirmLog;
+  ctx.closeModal('connlogbox');
+
+  // 管理端口：「日志」在标题栏同一行、标题左边按钮靠右（spacer 之后、关闭图标之前）
+  const fwmStart = webGoLog.indexOf('<div class="modal" id="fwmanage">');
+  const fwmHead = webGoLog.slice(fwmStart, webGoLog.indexOf('</div>', webGoLog.indexOf('<div class="head">', fwmStart)));
+  const pTitle = fwmHead.indexOf('id="fwmtitle"'), pSpacer = fwmHead.indexOf('class="spacer"'),
+    pLog = fwmHead.indexOf('id="fwmLogOpen"'), pClose = fwmHead.indexOf('data-close="fwmanage"');
+  assert(pTitle !== -1 && pTitle < pSpacer && pSpacer < pLog && pLog < pClose && fwmHead.includes('>日志</button>'),
+    '管理端口标题栏：标题在左，「日志」靠右与标题同一行');
+  assert(cssLog.includes('#fwmanage .sheet .head .headbtn{flex:none;') && cssLog.includes('white-space:nowrap}'), '标题栏日志按钮不换行不挤压');
+  ctx.sysState.firewall = { allowed: [{ port: 60001, tcp: true, udp: true, tcp_ip: { mode: 'none', detail: '' }, udp_ip: { mode: 'none', detail: '' }, allowed_provinces: [] }], cdn: {} };
+  ctx.openFwManage(60001);
+  assert(el('#fwmtitle').textContent === '管理端口 60001', '管理端口标题');
+  assert(!el('#fwmbody').innerHTML.includes('fwmLogOpen'), '日志按钮不在正文里，只在标题栏');
+  calls.length = 0;
+  logReply = { ok: true, enabled: false, lines: [], size: 0, max: 1048576, udp_supported: false };
+  await el('#fwmLogOpen').onclick();
+  await new Promise(r => setImmediate(r));
+  assert(el('#connlogbox').classList.contains('open') && el('#fwmanage').classList.contains('open'), '端口日志弹窗叠在管理端口上');
+  assert(el('#connlogtitle').textContent === '连接日志 · 端口 60001', '端口日志标题');
+  assert(calls.some(([u]) => u === 'api/connlog?kind=port&port=60001&n=500'), '按端口读日志');
+  assert(el('#clogNote').textContent.includes('UDP 不记'), '读不到 conntrack 时明说 UDP 不记');
+  calls.length = 0;
+  el('#clogOn').checked = true;
+  await el('#clogOn').onchange();
+  const tgp = calls.find(([u]) => u === 'api/connlog/toggle');
+  assert(tgp && tgp[1].kind === 'port' && tgp[1].port === 60001 && tgp[1].enabled === true, '端口日志开关带 port');
+  ctx.fetch = realFetchLog;
+  ctx.closeModal('connlogbox');
+  ctx.closeModal('fwmanage');
+}

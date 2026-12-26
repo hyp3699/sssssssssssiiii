@@ -116,6 +116,8 @@ func deleteNodeWith(file string, removeCDN bool, cr *cfCreds) error {
 	_ = removeInnerSS(n)
 	// 节点 IP 限制记录随节点一起清，不留孤儿（同名重建不继承旧限制）。
 	purgeNodeIPLimit(file)
+	// 连接日志开关与日志文件随节点一起删（同名重建不继承旧日志）。
+	purgeNodeConnLog(file)
 	// 删掉的入站文件里可能有限速规则复制过的出站：限速文件跟着重建
 	_, _, _ = syncLimiterFile(lp.ConfDir)
 	_ = os.Remove(nodeURLFile(n))

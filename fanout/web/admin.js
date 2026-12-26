@@ -675,6 +675,7 @@ function nodeCardHTML(n){
       + '<button data-nact="manage">管理</button>'
       + '<button data-nact="links">链接</button>'
       + '<button data-nact="config">配置</button>'
+      + '<button data-nact="log">日志</button>'
       + '</div></div></div>';
   }
 }
@@ -689,7 +690,92 @@ document.addEventListener('click', async e => {
   if(act === 'manage') return openNodeSheet(file);
   if(act === 'links') return showNodeLinks(file);
   if(act === 'config') return showNodeConfig(file);
+  if(act === 'log'){
+    const n = ((nodesState && nodesState.nodes) || []).find(x => x.file === file);
+    return openConnLog({kind: 'node', file, title: (n && n.tag) || file});
+  }
 });
+
+// ================= 连接日志（v1.8.9，/api/connlog） =================
+// 节点卡片「日志」与已放行端口「管理端口」标题栏右侧「日志」共用一个弹窗 #connlogbox：
+// 开关、刷新、清空、按 IP 过滤，日志新的在前、等宽可滚动。每个节点 / 端口
+// 日志最多 1 MiB，超了自动丢最旧的一半。
+var connLogCur = null;
+var connLogSeq = 0;
+function connLogQS(t){
+  return t.kind === 'port'
+    ? 'kind=port&port=' + encodeURIComponent(t.port)
+    : 'kind=node&file=' + encodeURIComponent(t.file);
+}
+function connLogTargetBody(t){
+  return t.kind === 'port' ? {kind: 'port', port: Number(t.port)} : {kind: 'node', file: t.file};
+}
+function connLogSizeText(size, max){
+  const kb = n => (Number(n || 0) / 1024).toFixed(Number(n || 0) >= 102400 ? 0 : 1) + ' KB';
+  return '已用 ' + kb(size) + ' / ' + kb(max || 1048576) + '（满了自动丢掉最旧的一半）';
+}
+function connLogNoteText(t, d){
+  if(t.kind === 'port'){
+    return '每 5 秒查一次本机连接表：记录 TCP 连接/断开' + (d && d.udp_supported === false
+      ? '；本机读不到 conntrack，UDP 不记'
+      : '与 UDP 会话（UDP 断开 = conntrack 条目超时）')
+      + '。5 秒内连上又断开的短连接看不到，被防火墙地区限制丢弃的包不在这里。';
+  }
+  return '每 3 秒随连接限制轮询记录：连接、断开（时长与最后一次轮询的上下行字节）、被面板踢出及原因。来源地只查离线分省库；内核握手阶段直接拒绝的连接不在这里。开启需要 sing-box clash_api（没开会自动补开）。';
+}
+function connLogBodyHTML(t){
+  return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0">'
+    + '<label class="chk clogon"><input type="checkbox" id="clogOn"> 记录连接日志</label>'
+    + '<div class="hintline" id="clogStat"></div>'
+    + '<div class="hintline" id="clogNote">' + esc(connLogNoteText(t, null)) + '</div>'
+    + '<div class="clogfilter"><input id="clogIP" type="text" inputmode="text" autocomplete="off" placeholder="按 IP 过滤（留空显示全部）"></div>'
+    + '</div>'
+    + '<pre class="clogpre" id="clogLines">读取中…</pre>';
+}
+function renderConnLogLines(d){
+  const lines = (d && d.lines) || [];
+  const ip = ($('#clogIP').value || '').trim();
+  $('#clogLines').textContent = lines.length ? lines.join('\n') : (ip ? '没有匹配 ' + ip + ' 的记录' : '还没有记录');
+}
+async function loadConnLog(){
+  const t = connLogCur; if(!t) return;
+  const seq = ++connLogSeq;
+  const ip = ($('#clogIP').value || '').trim();
+  let d;
+  try{ d = await api('/api/connlog?' + connLogQS(t) + '&n=500' + (ip ? '&ip=' + encodeURIComponent(ip) : '')); }
+  catch(e){ d = {error: String((e && e.message) || e)}; }
+  if(seq !== connLogSeq || connLogCur !== t) return; // 已切到别的目标 / 有更新的请求
+  if(d.error){ $('#clogLines').textContent = '读取失败：' + d.error; return; }
+  $('#clogOn').checked = !!d.enabled;
+  $('#clogStat').textContent = (d.enabled ? '正在记录 · ' : '未开启记录 · ') + connLogSizeText(d.size, d.max);
+  $('#clogNote').textContent = connLogNoteText(t, d);
+  renderConnLogLines(d);
+}
+function openConnLog(t){
+  connLogCur = t;
+  $('#connlogtitle').textContent = '连接日志 · ' + (t.kind === 'port' ? '端口 ' + t.port : (t.title || t.file));
+  $('#connlogbody').innerHTML = connLogBodyHTML(t);
+  $('#clogIP').value = '';
+  $('#clogOn').onchange = async () => {
+    const on = !!$('#clogOn').checked;
+    const r = await postJSON('/api/connlog/toggle', Object.assign(connLogTargetBody(t), {enabled: on}));
+    if(r && r.error){ $('#clogOn').checked = !on; toast(r.error, true); return; }
+    toast(on ? '已开启连接日志' : '已关闭连接日志（已有记录保留，可清空）');
+    loadConnLog();
+  };
+  $('#clogIP').onkeydown = e => { if(e && e.key === 'Enter') loadConnLog(); };
+  $('#clogIP').onchange = () => loadConnLog();
+  $('#clogRefresh').onclick = e => withBusy((e && e.currentTarget), () => loadConnLog());
+  $('#clogClear').onclick = async e => {
+    if(!(await confirmBox('清空这份连接日志？清空后不能恢复。'))) return;
+    const r = await withBusy((e && e.currentTarget), () => postJSON('/api/connlog/clear', connLogTargetBody(t)));
+    if(r && r.error) return toast(r.error, true);
+    toast('连接日志已清空');
+    loadConnLog();
+  };
+  openModal('connlogbox');
+  return loadConnLog();
+}
 
 // v1.7.15：每条链接一张卡（复制 + 二维码）；IP 直连且这台 VPS 有全局 IPv6 时，IPv4 / IPv6 各一张。
 // links_v6 由处理请求的那台机器给（与 links 一一对应，给不了的是空串；老版本子机没有这个字段）。
@@ -5086,6 +5172,8 @@ function openFwManage(port){
   fwBindIPModeForm('fwm');
   fwSetCDNWarn('fwm', cdn);
   bindFwProvOpen(port);
+  // 标题栏右侧「日志」：这个已放行端口的连接日志（#connlogbox 叠在 #fwmanage 上）。
+  if($('#fwmLogOpen')) $('#fwmLogOpen').onclick = () => openConnLog({kind: 'port', port});
   const closeOne = async (proto, btn) => {
     if(!(await confirmBox('关闭端口 ' + port + ' 的 ' + proto.toUpperCase() + ' 放行？'))) return;
     const d = await withBusy(btn, () => postJSON('/api/firewall', {action: 'close', port, proto}));

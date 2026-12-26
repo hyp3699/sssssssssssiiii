@@ -767,6 +767,24 @@ const indexTemplate = `<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="connlogbox">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="connlogtitle">连接日志</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="connlogbox" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body" id="connlogbody"></div>
+    <div class="foot">
+      <button data-close="connlogbox">关闭</button>
+      <button class="danger" id="clogClear">清空</button>
+      <button class="primary" id="clogRefresh">刷新</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="nodeprov">
   <div class="sheet">
     <div class="head">
@@ -1567,6 +1585,7 @@ const indexTemplate = `<!DOCTYPE html>
     <div class="head">
       <h2 id="fwmtitle">管理端口</h2>
       <span class="spacer"></span>
+      <button id="fwmLogOpen" class="headbtn">日志</button>
       <button class="icon" data-close="fwmanage" title="关闭">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>

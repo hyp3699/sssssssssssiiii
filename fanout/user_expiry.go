@@ -62,6 +62,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1299,6 +1300,34 @@ type clashConn struct {
 	// 名额，90 秒后释放（见 ipSlotTracker）。
 	Upload   int64
 	Download int64
+	// 以下只给连接日志用（connlog.go），限制判定不看。
+	Network  string   // tcp / udp
+	SrcPort  string   // 来源端口
+	Dest     string   // 目标 host:port（有域名用域名，否则目标 IP）
+	Chains   []string // 出站链（clash_api chains，末尾是最先匹配的出站）
+	RuleText string   // 命中的路由规则原文
+}
+
+// looseStr 接受 JSON 字符串或数字（clash_api 各版本端口字段类型不一），
+// 其它类型（null / 对象）当空串，绝不让整张连接表解析失败——限制判定
+// 依赖这张表，日志用的辅助字段不能拖垮它。
+type looseStr string
+
+func (s *looseStr) UnmarshalJSON(b []byte) error {
+	var v any
+	if json.Unmarshal(b, &v) != nil {
+		*s = ""
+		return nil
+	}
+	switch x := v.(type) {
+	case string:
+		*s = looseStr(x)
+	case float64:
+		*s = looseStr(strconv.FormatFloat(x, 'f', -1, 64))
+	default:
+		*s = ""
+	}
+	return nil
 }
 
 // parseClashConns 解析 /connections 返回；用户名从 matched rule 里认
@@ -1307,14 +1336,20 @@ type clashConn struct {
 func parseClashConns(blob []byte) []clashConn {
 	var doc struct {
 		Connections []struct {
-			ID       string `json:"id"`
-			Rule     string `json:"rule"`
-			Start    string `json:"start"`
-			Upload   int64  `json:"upload"`
-			Download int64  `json:"download"`
+			ID       string   `json:"id"`
+			Rule     string   `json:"rule"`
+			Start    string   `json:"start"`
+			Upload   int64    `json:"upload"`
+			Download int64    `json:"download"`
+			Chains   []string `json:"chains"`
 			Metadata struct {
-				SourceIP string `json:"sourceIP"`
-				Type     string `json:"type"`
+				SourceIP        string   `json:"sourceIP"`
+				SourcePort      looseStr `json:"sourcePort"`
+				Type            string   `json:"type"`
+				Network         string   `json:"network"`
+				DestinationIP   string   `json:"destinationIP"`
+				DestinationPort looseStr `json:"destinationPort"`
+				Host            string   `json:"host"`
 			} `json:"metadata"`
 		} `json:"connections"`
 	}
@@ -1335,7 +1370,15 @@ func parseClashConns(blob []byte) []clashConn {
 			node = c.Metadata.Type[i+1:]
 		}
 		start, _ := time.Parse(time.RFC3339Nano, c.Start)
-		out = append(out, clashConn{ID: c.ID, User: user, Node: node, SourceIP: c.Metadata.SourceIP, Start: start, Upload: c.Upload, Download: c.Download})
+		dest := c.Metadata.Host
+		if dest == "" {
+			dest = c.Metadata.DestinationIP
+		}
+		if dest != "" && c.Metadata.DestinationPort != "" {
+			dest = net.JoinHostPort(dest, string(c.Metadata.DestinationPort))
+		}
+		out = append(out, clashConn{ID: c.ID, User: user, Node: node, SourceIP: c.Metadata.SourceIP, Start: start, Upload: c.Upload, Download: c.Download,
+			Network: c.Metadata.Network, SrcPort: string(c.Metadata.SourcePort), Dest: dest, Chains: c.Chains, RuleText: c.Rule})
 	}
 	return out
 }
@@ -1697,13 +1740,23 @@ func ipLimitsConfigured() bool {
 // 都没有限制时不拉 clash_api（只读本地配置），返回 false；
 // 有限制配置返回 true。
 func pollIPLimits() bool {
-	if !ipLimitsConfigured() {
+	limitsOn := ipLimitsConfigured()
+	// 连接日志（connlog.go）复用这一轮拉到的连接表：只有开了日志的节点
+	// 才有 tag，没开任何节点日志时为空，不多做一点事。
+	logTags := connLogEnabledNodeTags()
+	if !limitsOn && len(logTags) == 0 {
+		connLogNodeReset()
 		return false
 	}
-	limits := ipLimitedUsers()
-	nodeLimits := nodeLimitsByTag()
-	provAllowed := nodeProvincesByTag()
-	if len(limits) == 0 && len(nodeLimits) == 0 && len(provAllowed) == 0 {
+	var limits, nodeLimits map[string]int
+	var provAllowed map[string][]string
+	if limitsOn {
+		limits = ipLimitedUsers()
+		nodeLimits = nodeLimitsByTag()
+		provAllowed = nodeProvincesByTag()
+	}
+	judge := len(limits) > 0 || len(nodeLimits) > 0 || len(provAllowed) > 0
+	if !judge && len(logTags) == 0 {
 		// 限制挂在已删的节点上等情形：配置还在，但没有可判定的
 		// 分组，不拉连接表。
 		return true
@@ -1730,11 +1783,18 @@ func pollIPLimits() bool {
 		return true
 	}
 	conns := parseClashConns(blob)
-	kick, online := pollLimitKicks(conns, limits, nodeLimits, provAllowed, globalIPSlots, time.Now())
-	onlineIPsCache.Lock()
-	onlineIPsCache.ips = online
-	onlineIPsCache.at = time.Now()
-	onlineIPsCache.Unlock()
+	var kick []string
+	var reasons map[string]string
+	if judge {
+		var online map[string][]string
+		kick, online, reasons = pollLimitKicksDetail(conns, limits, nodeLimits, provAllowed, globalIPSlots, time.Now())
+		onlineIPsCache.Lock()
+		onlineIPsCache.ips = online
+		onlineIPsCache.at = time.Now()
+		onlineIPsCache.Unlock()
+	}
+	// 记日志不阻塞踢人：写盘交给后台写入协程，失败只打日志。
+	connLogNodeObserve(conns, logTags, reasons, time.Now())
 	for _, id := range kick {
 		req, err := http.NewRequest(http.MethodDelete, base+"/connections/"+id, nil)
 		if err != nil {
@@ -1759,6 +1819,13 @@ func pollIPLimits() bool {
 // 不被它挤掉；省份未命中待在线复核的连接本轮放行、照常占名额，与内核
 // 未命中放行一致。
 func pollLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[string]int, provAllowed map[string][]string, tracker *ipSlotTracker, now time.Time) (kick []string, online map[string][]string) {
+	kick, online, _ = pollLimitKicksDetail(conns, limits, nodeLimits, provAllowed, tracker, now)
+	return kick, online
+}
+
+// pollLimitKicksDetail 同 pollLimitKicks，另外给出每条被踢连接的原因
+// （连接日志用）：省份限制优先，其余是设备连接数量（IP 名额）超限。
+func pollLimitKicksDetail(conns []clashConn, limits map[string]int, nodeLimits map[string]int, provAllowed map[string][]string, tracker *ipSlotTracker, now time.Time) (kick []string, online map[string][]string, reasons map[string]string) {
 	provKick := map[string]bool{}
 	if len(provAllowed) > 0 {
 		for _, id := range provinceLimitKicks(conns, provAllowed) {
@@ -1814,7 +1881,17 @@ func pollLimitKicks(conns []clashConn, limits map[string]int, nodeLimits map[str
 		}
 		sort.Strings(kick)
 	}
-	return kick, online
+	if len(kick) > 0 {
+		reasons = make(map[string]string, len(kick))
+		for _, id := range kick {
+			if provKick[id] {
+				reasons[id] = connLogReasonProvince
+			} else {
+				reasons[id] = connLogReasonIPLimit
+			}
+		}
+	}
+	return kick, online, reasons
 }
 
 // ---- 后台循环与 HTTP ----
@@ -1852,8 +1929,10 @@ func startUserLimitLoop() {
 			}
 			minute := time.NewTicker(time.Minute)
 			poll := time.NewTicker(ipPollInterval)
+			portLog := time.NewTicker(connLogPortInterval)
 			defer minute.Stop()
 			defer poll.Stop()
+			defer portLog.Stop()
 			for {
 				select {
 				case now := <-minute.C:
@@ -1866,6 +1945,9 @@ func startUserLimitLoop() {
 					maybeReconcilePortProvinceNft()
 				case <-poll.C:
 					pollIPLimits()
+				case now := <-portLog.C:
+					// 端口连接日志：没开任何端口日志时只读一次开关文件。
+					pollPortConnLogs(now)
 				}
 			}
 		}()

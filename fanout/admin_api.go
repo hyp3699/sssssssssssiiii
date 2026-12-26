@@ -150,6 +150,10 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/nodes/provinces", apiNodeProvinces)
 	mux.HandleFunc("/api/nodes/provinces/refresh", apiNodeProvincesRefresh)
 	mux.HandleFunc("/api/nodes/provinces/settings", apiNodeProvinceSettings)
+	// 连接日志（节点 / 已放行端口，各 1 MiB 上限，见 connlog.go）
+	mux.HandleFunc("/api/connlog", apiConnLog)
+	mux.HandleFunc("/api/connlog/toggle", apiConnLogToggle)
+	mux.HandleFunc("/api/connlog/clear", apiConnLogClear)
 	mux.HandleFunc("/api/nodes/cdn", handleNodeCDN)
 	mux.HandleFunc("/api/nodes/tunnel", handleNodeTunnel)
 	mux.HandleFunc("/api/nodes/enc", handleNodeEnc)

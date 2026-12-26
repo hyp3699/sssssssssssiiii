@@ -1,0 +1,972 @@
+package main
+
+// 连接日志（v1.8.9）：每个节点 / 每个已放行端口各一份，记录谁（来源 IP:端口、
+// 离线库省份/境外）在什么时候连上、什么时候断开、被面板踢掉的原因等。
+//
+// 节点日志：
+//   - 复用 IP 限制那条 3 秒一轮的 clash_api /connections 轮询（pollIPLimits），
+//     不另起轮询；每轮按连接 ID 对比上一轮：新出现的记「连接」，消失的记
+//     「断开」（时长 + 最后一轮看到的上/下行字节，连接关掉之后 clash_api
+//     不再给最终字节数，所以断开行的字节是“最后一次轮询值”，略小于实际）；
+//     面板踢掉的（省份限制 / 设备连接数量超限）记「踢出」+ 原因。
+//   - 刚开启记录（或面板重启后第一轮）时已经在线的连接记「在线」并带
+//     clash_api 给的开始时间，不冒充新连接。
+//   - 来源地只查离线分省库（lookupProvinceOffline），绝不为了记日志去调
+//     在线接口外发客户端 IP。
+//   - 用户名只有 clash_api 命中规则里带 auth_user= 时才有（开了用户级 IP
+//     限制等会下发 auth_user 规则）；否则留空。
+//   - 内核侧门控拒绝（sing-box 在握手时就按省份拒掉、连接根本没进连接表）
+//     这里看不到：面板目前不增量读 sing-box 日志，不记。
+//
+// 端口日志：
+//   - 只有至少一个端口开了日志才干活：每 5 秒直接读 /proc/net/tcp、tcp6
+//     （不跑外部命令）取本机端口 = 该端口、状态 ESTABLISHED 的连接；UDP
+//     读 /proc/net/nf_conntrack（原始方向 dport = 该端口），读不到（没装
+//     conntrack 模块 / 无权限）就不记 UDP，接口里 udp_supported=false 明说。
+//   - 按 (协议, 来源 IP:端口) 对比上一轮：新出现记「连接」，消失记「断开」
+//     + 时长。5 秒一轮，5 秒内连上又断开的短连接看不到；UDP 是 conntrack
+//     条目，断开 = 条目超时（通常空闲 30~180 秒后）。
+//   - 防火墙层地区限制丢弃的包没有连接，这里不记（drop 规则没带计数器）。
+//
+// 存储：<user_manager>/connlog/node-<入站文件名>.log、port-<端口>.log，
+// 开关存 <user_manager>/connlog.json（默认全关）。每份日志上限 1 MiB：
+// 追加会超过时先把旧内容裁到只剩最新的约一半（按整行切）再追加，单个
+// 节点/端口的日志文件任何时候都不超过 1 MiB，不另留 .1 轮转文件。
+// 删节点时连同它的日志与开关一起删；关闭开关不删日志，可在弹窗里「清空」。
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// connLogMaxBytes 单个节点 / 端口日志上限（1 MiB）。
+var connLogMaxBytes int64 = 1 << 20
+
+// connLogPortInterval 端口连接轮询周期。
+const connLogPortInterval = 5 * time.Second
+
+// connLogMaxTracked 每类（节点 / 端口）最多同时跟踪的连接数，防内存无限涨。
+// 超出的新连接不再跟踪也不记（打一次系统日志说明）。
+var connLogMaxTracked = 50000
+
+const (
+	connLogReasonProvince = "省份限制：来源不在允许省份"
+	connLogReasonIPLimit  = "设备连接数量超限：超出用户或节点的在线 IP 名额"
+)
+
+// ---- 开关 ----
+
+type connLogSettings struct {
+	Nodes map[string]bool `json:"nodes,omitempty"` // 入站文件名 → 开
+	Ports map[string]bool `json:"ports,omitempty"` // 端口号字符串 → 开
+}
+
+var connLogSetMu sync.Mutex
+
+func connLogDir() string {
+	return filepath.Join(panelPaths().UserManagerDir, "connlog")
+}
+
+func connLogSettingsPath() string {
+	return filepath.Join(panelPaths().UserManagerDir, "connlog.json")
+}
+
+func loadConnLogSettings() *connLogSettings {
+	st := &connLogSettings{}
+	if blob, err := os.ReadFile(connLogSettingsPath()); err == nil {
+		_ = json.Unmarshal(blob, st)
+	}
+	if st.Nodes == nil {
+		st.Nodes = map[string]bool{}
+	}
+	if st.Ports == nil {
+		st.Ports = map[string]bool{}
+	}
+	return st
+}
+
+func saveConnLogSettings(st *connLogSettings) error {
+	if err := os.MkdirAll(filepath.Dir(connLogSettingsPath()), 0700); err != nil {
+		return err
+	}
+	return writeJSONFileAtomic(connLogSettingsPath(), st)
+}
+
+var connLogFileNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$`)
+
+// connLogNodePath 节点日志路径（按入站文件名，文件名先校验，防路径穿越）。
+func connLogNodePath(file string) (string, error) {
+	file = strings.TrimSpace(file)
+	if !connLogFileNameRe.MatchString(file) || strings.Contains(file, "..") {
+		return "", fmt.Errorf("节点文件名无效")
+	}
+	return filepath.Join(connLogDir(), "node-"+strings.TrimSuffix(file, ".json")+".log"), nil
+}
+
+func connLogPortPath(port int) string {
+	return filepath.Join(connLogDir(), fmt.Sprintf("port-%d.log", port))
+}
+
+// ---- 写入（1 MiB 上限，O_APPEND，每文件一把锁） ----
+
+var connLogFileLocks sync.Map // path → *sync.Mutex
+
+func connLogLock(path string) *sync.Mutex {
+	v, _ := connLogFileLocks.LoadOrStore(path, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// connLogAppend 追加若干行；追加后会超过上限时先把旧内容裁到最新的约一半
+// （整行切），保证文件始终 ≤ connLogMaxBytes。
+func connLogAppend(path string, lines []string) error {
+	if len(lines) == 0 {
+		return nil
+	}
+	data := []byte(strings.Join(lines, "\n") + "\n")
+	half := connLogMaxBytes / 2
+	if int64(len(data)) > half {
+		// 单批就超过一半（极端情况）：只留这批最新的部分。
+		cut := data[int64(len(data))-half:]
+		if i := bytes.IndexByte(cut, '\n'); i >= 0 && i+1 < len(cut) {
+			cut = cut[i+1:]
+		}
+		data = cut
+	}
+	mu := connLogLock(path)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	var size int64
+	if fi, err := os.Stat(path); err == nil {
+		size = fi.Size()
+	}
+	if size+int64(len(data)) > connLogMaxBytes {
+		old, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		keep := half - int64(len(data))
+		if keep < 0 {
+			keep = 0
+		}
+		if int64(len(old)) > keep {
+			old = old[int64(len(old))-keep:]
+			if i := bytes.IndexByte(old, '\n'); i >= 0 {
+				old = old[i+1:]
+			} else {
+				old = nil
+			}
+		}
+		if err := writeFileAtomic(path, old, 0600); err != nil {
+			return err
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// connLogSync 为 true 时同步写（单测用）；生产走后台写入协程，轮询线程
+// 只把行丢进带缓冲的通道，盘慢/盘满都不拖住限制判定与踢人。
+var connLogSync = false
+
+type connLogWrite struct {
+	path  string
+	lines []string
+}
+
+var (
+	connLogWriterOnce sync.Once
+	connLogWriteCh    chan connLogWrite
+	connLogErrAt      time.Time
+	connLogErrMu      sync.Mutex
+)
+
+func connLogNoteErr(err error) {
+	if err == nil {
+		return
+	}
+	connLogErrMu.Lock()
+	defer connLogErrMu.Unlock()
+	if time.Since(connLogErrAt) < time.Minute {
+		return
+	}
+	connLogErrAt = time.Now()
+	log.Printf("连接日志写入失败（不影响限制判定）: %v", err)
+}
+
+func connLogEmit(path string, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	if connLogSync {
+		connLogNoteErr(connLogAppend(path, lines))
+		return
+	}
+	connLogWriterOnce.Do(func() {
+		connLogWriteCh = make(chan connLogWrite, 256)
+		go func() {
+			for w := range connLogWriteCh {
+				connLogNoteErr(connLogAppend(w.path, w.lines))
+			}
+		}()
+	})
+	select {
+	case connLogWriteCh <- connLogWrite{path: path, lines: lines}:
+	default:
+		connLogNoteErr(fmt.Errorf("写入队列已满，丢弃 %d 行", len(lines)))
+	}
+}
+
+// ---- 读取 ----
+
+// connLogTail 读最新 n 行（新的在前），ip 非空时只留包含它的行。
+func connLogTail(path string, n int, ip string) (lines []string, size int64, err error) {
+	mu := connLogLock(path)
+	mu.Lock()
+	blob, err := os.ReadFile(path)
+	mu.Unlock()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, 0, nil
+		}
+		return nil, 0, err
+	}
+	size = int64(len(blob))
+	ip = strings.TrimSpace(ip)
+	all := strings.Split(strings.TrimRight(string(blob), "\n"), "\n")
+	out := make([]string, 0, n)
+	for i := len(all) - 1; i >= 0 && len(out) < n; i-- {
+		l := all[i]
+		if l == "" || (ip != "" && !strings.Contains(l, ip)) {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out, size, nil
+}
+
+// ---- 公共格式 ----
+
+func connLogTime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04:05")
+}
+
+// connLogPlace 来源地：只查离线库，不发在线请求。
+func connLogPlace(ip string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return "未知"
+	}
+	a = a.Unmap()
+	if skipProvinceCheck(a) {
+		return "内网/回环"
+	}
+	if country, prov, ok := lookupProvinceOffline(a); ok {
+		if country == "FOREIGN" {
+			return "境外"
+		}
+		if prov != "" {
+			return prov
+		}
+		return "中国"
+	}
+	if db := provinceDBCurrent(); db == nil || !db.loaded {
+		return "无离线库"
+	}
+	return "离线库未命中"
+}
+
+func connLogAddr(ip, port string) string {
+	if ip == "" {
+		return "?"
+	}
+	if port == "" {
+		return ip
+	}
+	return net.JoinHostPort(ip, port)
+}
+
+func connLogBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2fGB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.2fMB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1fKB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%dB", n)
+}
+
+func connLogDur(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Round(time.Second)
+	h := int(d / time.Hour)
+	m := int(d % time.Hour / time.Minute)
+	s := int(d % time.Minute / time.Second)
+	if h > 0 {
+		return fmt.Sprintf("%d时%d分%d秒", h, m, s)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%d分%d秒", m, s)
+	}
+	return fmt.Sprintf("%d秒", s)
+}
+
+// ---- 节点日志 ----
+
+// connLogEnabledNodeTags 开了日志的节点：入站 tag → 入站文件名。没开任何
+// 节点日志时返回 nil（只读一个小 json，不扫配置目录）。
+func connLogEnabledNodeTags() map[string]string {
+	st := loadConnLogSettings()
+	if len(st.Nodes) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, a := range scanAdopted(panelPaths().ConfDir) {
+		if st.Nodes[a.File] && a.Tag != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[a.Tag] = a.File
+		}
+	}
+	return out
+}
+
+type connLogNodeConn struct {
+	tag, file string
+	src       string
+	start     time.Time
+	up, down  int64
+	kicked    bool
+}
+
+var connLogNodeState struct {
+	sync.Mutex
+	seen     map[string]*connLogNodeConn
+	tags     map[string]bool // 上一轮开着日志的 tag
+	overflow bool
+}
+
+func connLogNodeReset() {
+	connLogNodeState.Lock()
+	connLogNodeState.seen = nil
+	connLogNodeState.tags = nil
+	connLogNodeState.overflow = false
+	connLogNodeState.Unlock()
+}
+
+// connLogNodeDescribe 一条连接的固定描述：来源、来源地、用户、协议、目标、出站。
+func connLogNodeDescribe(c clashConn) string {
+	var b strings.Builder
+	b.WriteString("来源 ")
+	b.WriteString(connLogAddr(c.SourceIP, c.SrcPort))
+	b.WriteString("（" + connLogPlace(c.SourceIP) + "）")
+	if c.User != "" {
+		b.WriteString(" 用户 " + c.User)
+	}
+	if c.Network != "" {
+		b.WriteString(" " + strings.ToUpper(c.Network))
+	}
+	if c.Dest != "" {
+		b.WriteString(" → " + c.Dest)
+	}
+	if len(c.Chains) > 0 {
+		// clash_api 的 chains 是从最终出站到第一跳倒序，反过来更好读。
+		ch := make([]string, len(c.Chains))
+		for i := range c.Chains {
+			ch[i] = c.Chains[len(c.Chains)-1-i]
+		}
+		b.WriteString(" 出站 " + strings.Join(ch, " → "))
+	}
+	return b.String()
+}
+
+// connLogNodeLines 一轮对比，返回 入站文件名 → 要追加的行。纯内存操作，
+// 方便单测；写盘在 connLogNodeObserve。
+func connLogNodeLines(conns []clashConn, tagFile map[string]string, reasons map[string]string, now time.Time) map[string][]string {
+	st := &connLogNodeState
+	st.Lock()
+	defer st.Unlock()
+	if len(tagFile) == 0 {
+		st.seen, st.tags, st.overflow = nil, nil, false
+		return nil
+	}
+	if st.seen == nil {
+		st.seen = map[string]*connLogNodeConn{}
+	}
+	out := map[string][]string{}
+	ts := connLogTime(now)
+	cur := map[string]bool{}
+	for _, c := range conns {
+		file := tagFile[c.Node]
+		if file == "" || c.ID == "" {
+			continue
+		}
+		cur[c.ID] = true
+		e := st.seen[c.ID]
+		if e == nil {
+			if len(st.seen) >= connLogMaxTracked {
+				if !st.overflow {
+					st.overflow = true
+					log.Printf("连接日志：同时跟踪的连接超过 %d 条，新连接暂不记录", connLogMaxTracked)
+				}
+				continue
+			}
+			desc := connLogNodeDescribe(c)
+			e = &connLogNodeConn{tag: c.Node, file: file, src: desc, start: c.Start, up: c.Upload, down: c.Download}
+			if e.start.IsZero() {
+				e.start = now
+			}
+			st.seen[c.ID] = e
+			if !st.tags[c.Node] {
+				// 刚开启记录 / 面板重启后第一轮：已经在线的连接，不冒充新连接。
+				out[file] = append(out[file], ts+" [在线] "+desc+" 开始于 "+connLogTime(e.start))
+			} else {
+				out[file] = append(out[file], ts+" [连接] "+desc)
+			}
+		} else {
+			e.up, e.down = c.Upload, c.Download
+		}
+		if r := reasons[c.ID]; r != "" && !e.kicked {
+			e.kicked = true
+			out[file] = append(out[file], ts+" [踢出] "+e.src+" 原因："+r)
+		}
+	}
+	for id, e := range st.seen {
+		if cur[id] {
+			continue
+		}
+		delete(st.seen, id)
+		if tagFile[e.tag] != e.file {
+			continue // 这个节点关了日志 / 换了文件：不再记
+		}
+		note := ""
+		if e.kicked {
+			note = "（被面板断开）"
+		}
+		out[e.file] = append(out[e.file], ts+" [断开] "+e.src+" 时长 "+connLogDur(now.Sub(e.start))+
+			" ↑"+connLogBytes(e.up)+" ↓"+connLogBytes(e.down)+"（字节为最后一次轮询值）"+note)
+	}
+	if len(st.seen) < connLogMaxTracked {
+		st.overflow = false
+	}
+	tags := map[string]bool{}
+	for t := range tagFile {
+		tags[t] = true
+	}
+	st.tags = tags
+	return out
+}
+
+// connLogNodeObserve 一轮节点日志：对比 + 交给后台写盘。
+func connLogNodeObserve(conns []clashConn, tagFile map[string]string, reasons map[string]string, now time.Time) {
+	byFile := connLogNodeLines(conns, tagFile, reasons, now)
+	files := make([]string, 0, len(byFile))
+	for f := range byFile {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	for _, f := range files {
+		path, err := connLogNodePath(f)
+		if err != nil {
+			continue
+		}
+		connLogEmit(path, byFile[f])
+	}
+}
+
+// ---- 端口日志 ----
+
+var (
+	connLogProcTCP       = "/proc/net/tcp"
+	connLogProcTCP6      = "/proc/net/tcp6"
+	connLogProcConntrack = "/proc/net/nf_conntrack"
+)
+
+type portConn struct {
+	proto string // tcp / udp
+	ip    string
+	sport string
+	port  int // 本机端口
+}
+
+func (c portConn) key() string {
+	return c.proto + "|" + c.ip + "|" + c.sport + "|" + strconv.Itoa(c.port)
+}
+
+// parseProcNetTCP 解析 /proc/net/tcp(6)：只要 ESTABLISHED（01）、本机端口在 ports 里的。
+func parseProcNetTCP(blob []byte, v6 bool, ports map[int]bool) []portConn {
+	var out []portConn
+	sc := bufio.NewScanner(bytes.NewReader(blob))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	first := true
+	for sc.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		f := strings.Fields(sc.Text())
+		if len(f) < 4 || f[3] != "01" {
+			continue
+		}
+		_, lport, ok := parseProcAddr(f[1], v6)
+		if !ok || !ports[lport] {
+			continue
+		}
+		rip, rport, ok := parseProcAddr(f[2], v6)
+		if !ok {
+			continue
+		}
+		out = append(out, portConn{proto: "tcp", ip: rip, sport: strconv.Itoa(rport), port: lport})
+	}
+	return out
+}
+
+// parseProcAddr "0100007F:1F90" → 127.0.0.1, 8080。地址按 32 位字小端存。
+func parseProcAddr(s string, v6 bool) (string, int, bool) {
+	i := strings.IndexByte(s, ':')
+	if i < 0 {
+		return "", 0, false
+	}
+	raw, err := hex.DecodeString(s[:i])
+	if err != nil {
+		return "", 0, false
+	}
+	p, err := strconv.ParseUint(s[i+1:], 16, 16)
+	if err != nil {
+		return "", 0, false
+	}
+	if (!v6 && len(raw) != 4) || (v6 && len(raw) != 16) {
+		return "", 0, false
+	}
+	for w := 0; w+4 <= len(raw); w += 4 {
+		raw[w], raw[w+1], raw[w+2], raw[w+3] = raw[w+3], raw[w+2], raw[w+1], raw[w]
+	}
+	a, ok := netip.AddrFromSlice(raw)
+	if !ok {
+		return "", 0, false
+	}
+	return a.Unmap().String(), int(p), true
+}
+
+// parseConntrackUDP 解析 nf_conntrack 里的 UDP 条目：原始方向 dport 在 ports 里的。
+func parseConntrackUDP(blob []byte, ports map[int]bool) []portConn {
+	var out []portConn
+	sc := bufio.NewScanner(bytes.NewReader(blob))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 3 || f[2] != "udp" {
+			continue
+		}
+		var src, sport, dport string
+		for _, kv := range f[3:] {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "src":
+				if src == "" {
+					src = v
+				}
+			case "sport":
+				if sport == "" {
+					sport = v
+				}
+			case "dport":
+				if dport == "" {
+					dport = v
+				}
+			}
+			if src != "" && sport != "" && dport != "" {
+				break
+			}
+		}
+		p, err := strconv.Atoi(dport)
+		if err != nil || !ports[p] || src == "" {
+			continue
+		}
+		if a, err := netip.ParseAddr(src); err == nil {
+			src = a.Unmap().String()
+		}
+		out = append(out, portConn{proto: "udp", ip: src, sport: sport, port: p})
+	}
+	return out
+}
+
+type portConnSeen struct {
+	c     portConn
+	start time.Time
+}
+
+var connLogPortState struct {
+	sync.Mutex
+	seen     map[string]*portConnSeen
+	ports    map[int]bool
+	udpOK    bool
+	overflow bool
+}
+
+// connLogEnabledPorts 开了日志的端口。
+func connLogEnabledPorts() map[int]bool {
+	st := loadConnLogSettings()
+	var out map[int]bool
+	for ps, on := range st.Ports {
+		if !on {
+			continue
+		}
+		if p, err := strconv.Atoi(ps); err == nil && validPort(p) {
+			if out == nil {
+				out = map[int]bool{}
+			}
+			out[p] = true
+		}
+	}
+	return out
+}
+
+// connLogPortUDPSupported conntrack 表能不能读（UDP 能不能记）。
+func connLogPortUDPSupported() bool {
+	f, err := os.Open(connLogProcConntrack)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
+}
+
+// connLogPortLines 一轮端口对比，返回 端口 → 行。
+func connLogPortLines(conns []portConn, ports map[int]bool, udpOK bool, now time.Time) map[int][]string {
+	st := &connLogPortState
+	st.Lock()
+	defer st.Unlock()
+	if len(ports) == 0 {
+		st.seen, st.ports, st.overflow = nil, nil, false
+		return nil
+	}
+	if st.seen == nil {
+		st.seen = map[string]*portConnSeen{}
+	}
+	ts := connLogTime(now)
+	out := map[int][]string{}
+	cur := map[string]bool{}
+	for _, c := range conns {
+		if !ports[c.port] {
+			continue
+		}
+		k := c.key()
+		if cur[k] {
+			continue
+		}
+		cur[k] = true
+		if st.seen[k] != nil {
+			continue
+		}
+		if len(st.seen) >= connLogMaxTracked {
+			if !st.overflow {
+				st.overflow = true
+				log.Printf("端口连接日志：同时跟踪的连接超过 %d 条，新连接暂不记录", connLogMaxTracked)
+			}
+			continue
+		}
+		st.seen[k] = &portConnSeen{c: c, start: now}
+		kind := "[连接]"
+		if !st.ports[c.port] {
+			kind = "[在线]" // 刚开启记录 / 面板重启后第一轮已经在的连接
+		}
+		out[c.port] = append(out[c.port], ts+" "+kind+" "+strings.ToUpper(c.proto)+" 来源 "+
+			connLogAddr(c.ip, c.sport)+"（"+connLogPlace(c.ip)+"）")
+	}
+	for k, e := range st.seen {
+		if cur[k] {
+			continue
+		}
+		// UDP 这一轮读不到 conntrack 时不把 UDP 当成全断开。
+		if e.c.proto == "udp" && !udpOK {
+			continue
+		}
+		delete(st.seen, k)
+		if !ports[e.c.port] {
+			continue
+		}
+		extra := ""
+		if e.c.proto == "udp" {
+			extra = "（conntrack 条目超时）"
+		}
+		out[e.c.port] = append(out[e.c.port], ts+" [断开] "+strings.ToUpper(e.c.proto)+" 来源 "+
+			connLogAddr(e.c.ip, e.c.sport)+"（"+connLogPlace(e.c.ip)+"） 时长约 "+connLogDur(now.Sub(e.start))+extra)
+	}
+	if len(st.seen) < connLogMaxTracked {
+		st.overflow = false
+	}
+	st.ports = ports
+	st.udpOK = udpOK
+	return out
+}
+
+// pollPortConnLogs 端口日志一轮：没开任何端口日志时只读一次开关文件。
+func pollPortConnLogs(now time.Time) {
+	ports := connLogEnabledPorts()
+	if len(ports) == 0 {
+		connLogPortLines(nil, nil, false, now)
+		return
+	}
+	var conns []portConn
+	if blob, err := os.ReadFile(connLogProcTCP); err == nil {
+		conns = append(conns, parseProcNetTCP(blob, false, ports)...)
+	}
+	if blob, err := os.ReadFile(connLogProcTCP6); err == nil {
+		conns = append(conns, parseProcNetTCP(blob, true, ports)...)
+	}
+	udpOK := false
+	if blob, err := os.ReadFile(connLogProcConntrack); err == nil {
+		udpOK = true
+		conns = append(conns, parseConntrackUDP(blob, ports)...)
+	}
+	byPort := connLogPortLines(conns, ports, udpOK, now)
+	keys := make([]int, 0, len(byPort))
+	for p := range byPort {
+		keys = append(keys, p)
+	}
+	sort.Ints(keys)
+	for _, p := range keys {
+		connLogEmit(connLogPortPath(p), byPort[p])
+	}
+}
+
+// ---- 开关 / 清空 / 删节点 ----
+
+// setNodeConnLog 开/关节点连接日志。开启需要 clash_api（没开会补开）。
+func setNodeConnLog(file string, on bool) error {
+	path, err := connLogNodePath(file)
+	if err != nil {
+		return err
+	}
+	if on {
+		if _, _, err := loadNode(file); err != nil {
+			return err
+		}
+		if err := ensureClashAPI(); err != nil {
+			return fmt.Errorf("开启连接日志需要 sing-box clash_api，补开失败：%v", err)
+		}
+	}
+	connLogSetMu.Lock()
+	st := loadConnLogSettings()
+	if on {
+		st.Nodes[file] = true
+	} else {
+		delete(st.Nodes, file)
+	}
+	err = saveConnLogSettings(st)
+	connLogSetMu.Unlock()
+	if err != nil {
+		return err
+	}
+	msg := "关闭记录"
+	if on {
+		msg = "开启记录"
+	}
+	connLogNoteErr(connLogAppend(path, []string{connLogTime(time.Now()) + " [" + msg + "]"}))
+	return nil
+}
+
+// setPortConnLog 开/关端口连接日志（开启只允许已放行端口）。
+func setPortConnLog(port int, on bool) error {
+	if !validPort(port) {
+		return fmt.Errorf("端口无效: %d", port)
+	}
+	if on && !portHasAcceptRule(port) {
+		return fmt.Errorf("端口 %d 还没放行：只能给已放行端口开连接日志", port)
+	}
+	connLogSetMu.Lock()
+	st := loadConnLogSettings()
+	if on {
+		st.Ports[strconv.Itoa(port)] = true
+	} else {
+		delete(st.Ports, strconv.Itoa(port))
+	}
+	err := saveConnLogSettings(st)
+	connLogSetMu.Unlock()
+	if err != nil {
+		return err
+	}
+	msg := "关闭记录"
+	if on {
+		msg = "开启记录"
+		if !connLogPortUDPSupported() {
+			msg += "（本机读不到 /proc/net/nf_conntrack，只记 TCP，UDP 不记）"
+		}
+	}
+	connLogNoteErr(connLogAppend(connLogPortPath(port), []string{connLogTime(time.Now()) + " [" + msg + "]"}))
+	return nil
+}
+
+func clearConnLog(path string) error {
+	mu := connLogLock(path)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// purgeNodeConnLog 删节点时调：开关与日志文件一起删，同名重建不继承。
+func purgeNodeConnLog(file string) {
+	connLogSetMu.Lock()
+	st := loadConnLogSettings()
+	if st.Nodes[file] {
+		delete(st.Nodes, file)
+		_ = saveConnLogSettings(st)
+	}
+	connLogSetMu.Unlock()
+	if path, err := connLogNodePath(file); err == nil {
+		_ = clearConnLog(path)
+	}
+}
+
+// ---- HTTP ----
+
+// connLogTarget 解析请求里的 kind + file/port，返回日志路径与开关状态。
+func connLogTarget(kind, file string, port int) (path string, enabled bool, err error) {
+	st := loadConnLogSettings()
+	switch kind {
+	case "node":
+		path, err = connLogNodePath(file)
+		if err != nil {
+			return "", false, err
+		}
+		return path, st.Nodes[strings.TrimSpace(file)], nil
+	case "port":
+		if !validPort(port) {
+			return "", false, fmt.Errorf("端口无效: %d", port)
+		}
+		return connLogPortPath(port), st.Ports[strconv.Itoa(port)], nil
+	}
+	return "", false, fmt.Errorf("kind 只能是 node 或 port")
+}
+
+// apiConnLog GET /api/connlog?kind=node&file=…|kind=port&port=…&n=300&ip=…
+// 返回最新 n 行（新的在前）、开关状态、文件大小与上限。
+func apiConnLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 GET"})
+		return
+	}
+	q := r.URL.Query()
+	kind := q.Get("kind")
+	port, _ := strconv.Atoi(q.Get("port"))
+	path, enabled, err := connLogTarget(kind, q.Get("file"), port)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	n, _ := strconv.Atoi(q.Get("n"))
+	if n <= 0 || n > 2000 {
+		n = 300
+	}
+	lines, size, err := connLogTail(path, n, q.Get("ip"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读日志失败：" + err.Error()})
+		return
+	}
+	out := map[string]any{"ok": true, "enabled": enabled, "lines": lines, "size": size, "max": connLogMaxBytes}
+	if kind == "port" {
+		out["udp_supported"] = connLogPortUDPSupported()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// apiConnLogToggle POST {kind, file|port, enabled}
+func apiConnLogToggle(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var in struct {
+		Kind    string `json:"kind"`
+		File    string `json:"file"`
+		Port    int    `json:"port"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	var err error
+	target := ""
+	switch in.Kind {
+	case "node":
+		target = "节点 " + in.File
+		err = setNodeConnLog(in.File, in.Enabled)
+	case "port":
+		target = fmt.Sprintf("端口 %d", in.Port)
+		err = setPortConnLog(in.Port, in.Enabled)
+	default:
+		err = fmt.Errorf("kind 只能是 node 或 port")
+	}
+	act := "关闭连接日志"
+	if in.Enabled {
+		act = "开启连接日志"
+	}
+	recordOp(act, target, err)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": in.Enabled})
+}
+
+// apiConnLogClear POST {kind, file|port}
+func apiConnLogClear(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var in struct {
+		Kind string `json:"kind"`
+		File string `json:"file"`
+		Port int    `json:"port"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	path, _, err := connLogTarget(in.Kind, in.File, in.Port)
+	if err == nil {
+		err = clearConnLog(path)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
