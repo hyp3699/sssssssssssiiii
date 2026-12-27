@@ -860,11 +860,31 @@ func nginxCustomFirewallIPs(ips []string) []string {
 	return out
 }
 
+// nftAddrKey 把 IP/CIDR 规范成 nft 列规则时的写法（小写、压缩 IPv6、
+// 网络地址、/32 与 /128 省略），用来比对状态与内核规则。用户填的
+// 「2001:DB8::1」「1.2.3.4/32」「10.0.0.5/24」nft 显示成
+// 「2001:db8::1」「1.2.3.4」「10.0.0.0/24」，不规范化比对会每分钟
+// 判不一致、反复删加整组放行规则（删加之间的新连接被丢）。
+func nftAddrKey(s string) string {
+	s = strings.TrimSpace(s)
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap().String()
+	}
+	if p, err := netip.ParsePrefix(s); err == nil {
+		p = p.Masked()
+		if p.Bits() == p.Addr().BitLen() {
+			return p.Addr().String()
+		}
+		return p.String()
+	}
+	return strings.ToLower(s)
+}
+
 // nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好「特定 IP ∪ CF 段」。
 func nginxCustomFirewallInSync(port int, ips []string) bool {
 	want := map[string]bool{}
 	for _, ip := range nginxCustomFirewallIPs(ips) {
-		want[ip] = true
+		want[nftAddrKey(ip)] = true
 	}
 	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
 		if ap.Port != port || !ap.TCP {
@@ -875,20 +895,13 @@ func nginxCustomFirewallInSync(port int, ips []string) bool {
 		}
 		got := map[string]bool{}
 		for _, ip := range strings.Fields(ap.TCPIP.Detail) {
-			got[ip] = true
+			got[nftAddrKey(ip)] = true
 		}
 		if len(got) != len(want) {
 			return false
 		}
 		for ip := range want {
 			if !got[ip] {
-				// nft 可能把 1.2.3.4/32 显示成 1.2.3.4
-				if strings.HasSuffix(ip, "/32") && got[strings.TrimSuffix(ip, "/32")] {
-					continue
-				}
-				if strings.HasSuffix(ip, "/128") && got[strings.TrimSuffix(ip, "/128")] {
-					continue
-				}
 				return false
 			}
 		}
@@ -899,12 +912,34 @@ func nginxCustomFirewallInSync(port int, ips []string) bool {
 
 // ensureNginxCustomFirewall 把 nginx 特定 IP 端口的防火墙 TCP 放行对成
 // 「特定 IP ∪ CF 段」（放行被外部删掉时补回、CF 段刷新后跟上）。
+// 对账在保存锁外跑：动手前再读一次状态，用户刚改/清了该端口特定 IP
+// 就不拿旧列表覆盖（否则清除后防火墙被写回旧白名单、状态已空没人再对）。
 func ensureNginxCustomFirewall(port int, ips []string) error {
 	if !haveCmd("nft") || nginxCustomFirewallInSync(port, ips) {
 		return nil
 	}
+	if cur := portCustomIPsOf(port); !sameStringSet(cur, ips) {
+		return nil
+	}
 	_, err := allowPortIPSync(port, "tcp", ipModeCustom, nginxCustomFirewallIPs(ips), nil)
 	return err
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := map[string]int{}
+	for _, s := range a {
+		m[s]++
+	}
+	for _, s := range b {
+		if m[s] == 0 {
+			return false
+		}
+		m[s]--
+	}
+	return true
 }
 
 // nginxCustomMigratedMarker 特定 IP 一次性迁移做完的标记：之后脚本

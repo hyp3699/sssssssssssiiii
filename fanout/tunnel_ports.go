@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,7 +38,7 @@ var (
 		"/root/.cloudflared/*.yml", "/root/.cloudflared/*.yaml",
 		"/etc/systemd/system/*cloudflared*.service",
 	}
-	tunnelLocalURLRe = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::(\d+))?`)
+	tunnelLocalURLRe = regexp.MustCompile(`(?i)https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::(\d+))?(?:[/\s"'?#]|$)`)
 )
 
 var tunnelPortsCache struct {
@@ -69,15 +70,7 @@ func recordLocalTunnelIngress(tunnelID string, ingress []any) {
 		}
 		svc := str(o["service"])
 		if m := tunnelLocalURLRe.FindStringSubmatch(svc); m != nil {
-			p := 0
-			if m[1] != "" {
-				p, _ = strconv.Atoi(m[1])
-			} else if p, _ = parseIngressService(svc); p == 0 {
-				p = 80
-				if len(svc) > 5 && svc[:5] == "https" {
-					p = 443
-				}
-			}
+			p := tunnelURLPort(m)
 			if p > 0 && !seen[p] {
 				seen[p] = true
 				ports = append(ports, p)
@@ -89,6 +82,23 @@ func recordLocalTunnelIngress(tunnelID string, ingress []any) {
 	_ = os.MkdirAll(filepath.Dir(tunnelIngressPortsPath()), 0755)
 	_ = writeFileAtomic(tunnelIngressPortsPath(), blob, 0600)
 	invalidateTunnelPorts()
+}
+
+// tunnelURLPort 回源地址的端口：没写端口按协议默认（http 80、https 443），
+// 本地 config.yml 与记录的远程 ingress 同口径（以前本地配置不写端口的
+// 「service: http://localhost」被漏掉，该端口隧道回源按回环豁免不判）。
+func tunnelURLPort(m []string) int {
+	if len(m) < 2 {
+		return 0
+	}
+	if m[1] != "" {
+		p, _ := strconv.Atoi(m[1])
+		return p
+	}
+	if strings.HasPrefix(strings.ToLower(m[0]), "https") {
+		return 443
+	}
+	return 80
 }
 
 func invalidateTunnelPorts() {
@@ -118,10 +128,7 @@ func scanTunnelTargetPorts() map[int]bool {
 	out := map[int]bool{}
 	addFrom := func(blob []byte) {
 		for _, m := range tunnelLocalURLRe.FindAllStringSubmatch(string(blob), -1) {
-			if m[1] == "" {
-				continue
-			}
-			if p, err := strconv.Atoi(m[1]); err == nil && validPort(p) {
+			if p := tunnelURLPort(m); validPort(p) {
 				out[p] = true
 			}
 		}

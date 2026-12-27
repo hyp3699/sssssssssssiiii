@@ -272,7 +272,11 @@ func TestNginxCustomFirewallInSync(t *testing.T) {
 		if strings.Contains(ip, ":") {
 			fam = "ip6"
 		}
-		rules.WriteString("\t\t" + fam + " saddr " + strings.TrimSuffix(ip, "/32") + " tcp dport 443 accept comment \"ScriptManaged\"\n")
+		shown := ip
+		if fam == "ip" {
+			shown = strings.TrimSuffix(ip, "/32") // nft 只把 IPv4 的 /32 显示成单 IP
+		}
+		rules.WriteString("\t\t" + fam + " saddr " + shown + " tcp dport 443 accept comment \"ScriptManaged\"\n")
 	}
 	_, fake := setupFwTest(t, rules.String(), rules.String())
 	if !nginxCustomFirewallInSync(443, []string{"1.2.3.4"}) {
