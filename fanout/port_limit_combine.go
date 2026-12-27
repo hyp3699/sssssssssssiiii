@@ -61,12 +61,18 @@ func setPortLimitOrState(port int, or bool) error {
 // accept 规则；地区或规则不算来源限制，parseAcceptRule 已排除）。
 // tcpOn/udpOn 表示该协议有放行规则。
 func portSourceRestricts(port int) (tcp, udp ipRestrict, tcpOn, udpOn bool) {
+	tcp, udp = ipRestrict{Mode: ipModeNone}, ipRestrict{Mode: ipModeNone}
 	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
 		if ap.Port == port {
-			return ap.TCPIP, ap.UDPIP, ap.TCP, ap.UDP
+			tcp, udp, tcpOn, udpOn = ap.TCPIP, ap.UDPIP, ap.TCP, ap.UDP
+			break
 		}
 	}
-	return ipRestrict{Mode: ipModeNone}, ipRestrict{Mode: ipModeNone}, false, false
+	if ips := portCustomIPsOf(port); len(ips) > 0 {
+		tcp = ipRestrict{Mode: ipModeCustom, Detail: strings.Join(ips, " ")}
+		tcpOn = true
+	}
+	return tcp, udp, tcpOn, udpOn
 }
 
 // orActiveProtos 或模式下真正双设的协议（地区已设 + 该协议来源受限）。

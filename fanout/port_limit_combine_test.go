@@ -236,7 +236,7 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 	installSampleDB(t)
 	ports := map[int][]string{443: {"广东"}}
 	orSrc := map[int]ipRestrict{443: {Mode: ipModeCustom, Detail: "1.2.3.4 2001:db8::/32"}}
-	geo, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc)
+	geo, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,17 +253,17 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 		}
 	}
 	conf := "server {\n    listen 443 ssl;\n    location / { return 200; }\n}\n"
-	out := string(injectProvinceChecks([]byte(conf), ports, map[int]bool{443: true}))
+	out := string(injectProvinceChecks([]byte(conf), ports, map[int]bool{443: true}, nil))
 	if !strings.Contains(out, "if ($fanout_allow_443 = 0) { return 403; }") {
 		t.Errorf("或模式注入应判合并变量:\n%s", out)
 	}
-	out = string(injectProvinceChecks([]byte(conf), ports, nil))
+	out = string(injectProvinceChecks([]byte(conf), ports, nil, nil))
 	if !strings.Contains(out, "if ($fanout_prov_443 = 0) { return 403; }") {
 		t.Errorf("与模式注入应判地区变量:\n%s", out)
 	}
 	// 仅 IPv4 / 仅 CDN 来源变量
 	geo, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
-		map[int]ipRestrict{443: {Mode: ipModeIPv4}})
+		map[int]ipRestrict{443: {Mode: ipModeIPv4}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 		t.Errorf("仅 IPv4 应生成 map 来源变量:\n%s", geo)
 	}
 	geo, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
-		map[int]ipRestrict{443: {Mode: ipModeCDN, Detail: "Cloudflare"}})
+		map[int]ipRestrict{443: {Mode: ipModeCDN, Detail: "Cloudflare"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -285,6 +285,46 @@ func nginxProvincePorts() map[int][]string {
 func provinceGeoVar(port int) string { return "fanout_prov_" + strconv.Itoa(port) }
 func sourceGeoVar(port int) string   { return "fanout_src_" + strconv.Itoa(port) }
 func allowGeoVar(port int) string    { return "fanout_allow_" + strconv.Itoa(port) }
+func customGeoVar(port int) string   { return "fanout_custom_" + strconv.Itoa(port) }
+
+// nginxCustomPorts nginx 网页端口的「特定 IP」限制（状态
+// port_custom_ips）：套 CDN 时防火墙看到边缘 IP，特定 IP 只能在
+// nginx 层按还原的真实 IP 判定，防火墙只留不限制放行。
+func nginxCustomPorts() map[int][]string {
+	out := map[int][]string{}
+	for ps, ips := range loadUserLimits().PortCustomIPs {
+		if len(ips) == 0 {
+			continue
+		}
+		if port, err := strconv.Atoi(ps); err == nil && validPort(port) {
+			out[port] = ips
+		}
+	}
+	return out
+}
+
+func portCustomIPsOf(port int) []string {
+	if !validPort(port) {
+		return nil
+	}
+	return loadUserLimits().PortCustomIPs[strconv.Itoa(port)]
+}
+
+func setPortCustomIPsState(port int, ips []string) error {
+	userLimitMu.Lock()
+	defer userLimitMu.Unlock()
+	st := loadUserLimits()
+	if st.PortCustomIPs == nil {
+		st.PortCustomIPs = map[string][]string{}
+	}
+	key := strconv.Itoa(port)
+	if len(ips) == 0 {
+		delete(st.PortCustomIPs, key)
+	} else {
+		st.PortCustomIPs[key] = ips
+	}
+	return saveUserLimits(st)
+}
 
 // nginxOrSourceRestricts 或模式 nginx 判定端口的 TCP 来源限制
 // （双设才有；与模式/单设返回空表）。
@@ -293,6 +333,9 @@ func nginxOrSourceRestricts(ports map[int][]string) map[int]ipRestrict {
 	for port := range ports {
 		if !orActiveProto(port, "tcp") {
 			continue
+		}
+		if len(portCustomIPsOf(port)) > 0 {
+			continue // 特定 IP 已在 nginx 层按真实 IP 判定，或合并看 custom 变量
 		}
 		tcp, _, _, _ := portSourceRestricts(port)
 		out[port] = tcp
@@ -394,28 +437,55 @@ func renderSourceGeo(b *strings.Builder, port int, r ipRestrict) {
 
 // renderNginxProvinceGeo 生成 geo 配置：每个 nginx 判定端口一个变量，
 // 允许省份 CIDR 与豁免段（回环/私网/链路本地）=1，其余 default 0。
-// orSrc 里的端口是或模式双设，另加来源变量与或合并变量。
-func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict) (string, error) {
-	if len(ports) == 0 {
+// orSrc 里的端口是或模式双设，另加来源变量与或合并变量。custom 是
+// nginx 端口特定 IP 限制，按还原的真实 IP 判定（豁免段同样放行，
+// 本机/内网管理不锁死）；与地区双设且或模式时或合并看 custom 变量。
+func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool) (string, error) {
+	if len(ports) == 0 && len(custom) == 0 {
 		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil
 	}
-	keys := make([]int, 0, len(ports))
+	keySet := map[int]bool{}
 	for p := range ports {
+		keySet[p] = true
+	}
+	for p := range custom {
+		keySet[p] = true
+	}
+	keys := make([]int, 0, len(keySet))
+	for p := range keySet {
 		keys = append(keys, p)
 	}
 	sort.Ints(keys)
 	var b strings.Builder
 	b.WriteString("# fanout 生成：端口地区限制（nginx 判定），按还原后的真实 IP 查省份。勿手改。\n")
 	for _, port := range keys {
-		v4, v6, err := provinceRangesToCIDRs(db, ports[port])
-		if err != nil {
-			return "", err
+		if provs, ok := ports[port]; ok {
+			v4, v6, err := provinceRangesToCIDRs(db, provs)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "geo $remote_addr $%s {\n    default 0;\n", provinceGeoVar(port))
+			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), append(v4, v6...)...) {
+				fmt.Fprintf(&b, "    %s 1;\n", cidr)
+			}
+			b.WriteString("}\n")
 		}
-		fmt.Fprintf(&b, "geo $remote_addr $%s {\n    default 0;\n", provinceGeoVar(port))
-		for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), append(v4, v6...)...) {
-			fmt.Fprintf(&b, "    %s 1;\n", cidr)
+		if ips, ok := custom[port]; ok {
+			fmt.Fprintf(&b, "geo $remote_addr $%s {\n    default 0;\n", customGeoVar(port))
+			seen := map[string]bool{}
+			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), ips...) {
+				if seen[cidr] || !validIPOrCIDR(cidr) {
+					continue
+				}
+				seen[cidr] = true
+				fmt.Fprintf(&b, "    %s 1;\n", cidr)
+			}
+			b.WriteString("}\n")
+			if _, hasProv := ports[port]; hasProv && orPorts[port] {
+				fmt.Fprintf(&b, "map \"$%s:$%s\" $%s {\n    \"0:0\" 0;\n    default 1;\n}\n",
+					provinceGeoVar(port), customGeoVar(port), allowGeoVar(port))
+			}
 		}
-		b.WriteString("}\n")
 		if r, ok := orSrc[port]; ok {
 			renderSourceGeo(&b, port, r)
 		}
@@ -453,8 +523,9 @@ func stripProvinceInjections(lines []string) []string {
 
 // injectProvinceChecks 给监听 ports 中端口的 server 块注入判定行
 // （先剥旧注入再按当前 ports 注入，幂等）。orPorts 里的端口是或模式
-// 双设，判定行看或合并变量（地区与来源都为 0 才 403）。返回新内容。
-func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool) []byte {
+// 双设，判定行看或合并变量（地区与来源都为 0 才 403）；customPorts
+// 是 nginx 特定 IP 判定端口，与模式另加一条 custom 判定行。返回新内容。
+func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) []byte {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
 	// 从后往前插入，行号不失效
@@ -466,16 +537,23 @@ func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]b
 		var inject []string
 		seen := map[int]bool{}
 		for _, p := range blk.ports {
-			if _, ok := ports[p]; ok && !seen[p] {
+			_, hasProv := ports[p]
+			if (hasProv || customPorts[p]) && !seen[p] {
 				seen[p] = true
-				varName := provinceGeoVar(p)
-				if orPorts[p] {
-					varName = allowGeoVar(p)
+				inject = append(inject, "    "+provinceInjectBegin(p))
+				if hasProv {
+					varName := provinceGeoVar(p)
+					if orPorts[p] {
+						varName = allowGeoVar(p)
+					}
+					inject = append(inject,
+						fmt.Sprintf("    if ($%s = 0) { return 403; }", varName))
 				}
-				inject = append(inject,
-					"    "+provinceInjectBegin(p),
-					fmt.Sprintf("    if ($%s = 0) { return 403; }", varName),
-					"    "+provinceInjectEnd(p))
+				if customPorts[p] && !orPorts[p] {
+					inject = append(inject,
+						fmt.Sprintf("    if ($%s = 0) { return 403; }", customGeoVar(p)))
+				}
+				inject = append(inject, "    "+provinceInjectEnd(p))
 			}
 		}
 		if len(inject) == 0 {
@@ -503,12 +581,22 @@ func syncNginxProvince() error {
 
 func syncNginxProvinceLocked() error {
 	ports := nginxProvincePorts()
+	custom := nginxCustomPorts()
 	orSrc := nginxOrSourceRestricts(ports)
 	orPorts := map[int]bool{}
 	for p := range orSrc {
 		orPorts[p] = true
 	}
-	geoWant, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc)
+	for p := range custom {
+		if _, hasProv := ports[p]; hasProv && orActiveProto(p, "tcp") {
+			orPorts[p] = true
+		}
+	}
+	customPorts := map[int]bool{}
+	for p := range custom {
+		customPorts[p] = true
+	}
+	geoWant, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, custom, orPorts)
 	if err != nil {
 		return err
 	}
@@ -559,7 +647,7 @@ func syncNginxProvinceLocked() error {
 		if err != nil {
 			continue
 		}
-		next := injectProvinceChecks(blob, ports, orPorts)
+		next := injectProvinceChecks(blob, ports, orPorts, customPorts)
 		if string(next) == string(blob) {
 			continue
 		}

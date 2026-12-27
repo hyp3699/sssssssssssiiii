@@ -538,6 +538,11 @@ func listAllowedPorts() []allowedPort {
 		ap.Process = combineProcess(listeners["tcp:"+strconv.Itoa(ap.Port)], listeners["udp:"+strconv.Itoa(ap.Port)], ap.TCP, ap.UDP)
 		ap.AllowedProvinces = portAllowedProvincesOf(ap.Port)
 		ap.LimitOr = portLimitOr(ap.Port)
+		if ips := portCustomIPsOf(ap.Port); len(ips) > 0 {
+			// nginx 层特定 IP 判定：防火墙是 不限制放行，显示按状态
+			ap.TCP = true
+			ap.TCPIP = ipRestrict{Mode: ipModeCustom, Detail: strings.Join(ips, " ")}
+		}
 		ap.RiskHint = portProvinceRiskHintWith(ap.Port, ap.Process, ap.TCPIP, ap.UDPIP, cdnTags[ap.Port])
 		kept = append(kept, ap)
 	}
@@ -1012,6 +1017,69 @@ func allowPortIPSync(port int, proto, ipMode string, customIPs, cdn []string) (*
 	return syncRes, nil
 }
 
+// setPortIPRestriction 保存端口 IP 来源限制。nginx 网页端口的 TCP
+// 「特定 IP」改走 nginx 层判定（按还原的真实 IP，套 CDN 也能认）：
+// 状态存 port_custom_ips，防火墙 TCP 只留不限制放行——否则 CDN 回源
+// 来源是边缘 IP、与填的真实 IP 不符，合法访问会被防火墙丢弃
+// （2026-12-27 huang 报告：443 只设特定 IP 面板打不开）。UDP 与
+// 非 nginx 端口保持防火墙判定。返回给用户的说明（可空）。
+func setPortIPRestriction(port int, proto, ipMode string, customIPs, cdn []string) (string, *cdnSyncResult, error) {
+	protos, err := parseProtoList(proto)
+	if err != nil {
+		return "", nil, err
+	}
+	hasTCP, hasUDP := false, false
+	for _, pr := range protos {
+		if pr == "tcp" {
+			hasTCP = true
+		}
+		if pr == "udp" {
+			hasUDP = true
+		}
+	}
+	nginxCustom := hasTCP && ipMode == ipModeCustom && nginxListensOnPort(port)
+	oldCustom := portCustomIPsOf(port)
+	if nginxCustom {
+		if err := validateIPMode(ipMode, customIPs, cdn); err != nil {
+			return "", nil, err
+		}
+		if err := setPortCustomIPsState(port, customIPs); err != nil {
+			return "", nil, err
+		}
+		if err := syncNginxProvince(); err != nil {
+			_ = setPortCustomIPsState(port, oldCustom)
+			_ = syncNginxProvince()
+			return "", nil, fmt.Errorf("特定 IP nginx 判定未生效，已回滚: %w", err)
+		}
+		// 防火墙 TCP 改不限制放行（判定已在 nginx 层）；UDP 照常
+		if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
+			_ = setPortCustomIPsState(port, oldCustom)
+			_ = syncNginxProvince()
+			return "", nil, err
+		}
+		if hasUDP {
+			if _, err := allowPortIPSync(port, "udp", ipMode, customIPs, cdn); err != nil {
+				return "", nil, err
+			}
+		}
+		return "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN 也能认", nil, nil
+	}
+	syncRes, err := allowPortIPSync(port, proto, ipMode, customIPs, cdn)
+	if err != nil {
+		return "", syncRes, err
+	}
+	if hasTCP && len(oldCustom) > 0 {
+		// 已改成别的模式：清掉 nginx 特定 IP 状态与判定
+		if err := setPortCustomIPsState(port, nil); err != nil {
+			return "", syncRes, err
+		}
+		if err := syncNginxProvince(); err != nil {
+			return "", syncRes, err
+		}
+	}
+	return "", syncRes, nil
+}
+
 // closePortProto 关闭端口的指定协议（删掉对应放行规则），失败回滚。
 // SSH 端口拒绝关闭（怕断连）。
 func closePortProto(port int, proto string) error {
@@ -1047,6 +1115,15 @@ func closePortProto(port int, proto string) error {
 	// 以及端口连接日志开关/nft log 规则/读取器（旧日志文件保留）。
 	// 清理失败不吞：放行已关，但残留规则要报给用户重试。
 	var errs []string
+	for _, pr := range protos {
+		if pr == "tcp" && len(portCustomIPsOf(port)) > 0 {
+			if err := setPortCustomIPsState(port, nil); err != nil {
+				errs = append(errs, "清理特定 IP 限制失败: "+err.Error())
+			} else if err := syncNginxProvince(); err != nil {
+				errs = append(errs, "清理特定 IP nginx 判定失败: "+err.Error())
+			}
+		}
+	}
 	if err := cleanupPortProvincesIfClosed(port); err != nil {
 		errs = append(errs, "清理连接地区限制失败（请重试关闭或在地区限制里手动关闭）: "+err.Error())
 	} else if portHasAcceptRule(port) && len(portAllowedProvincesOf(port)) > 0 {

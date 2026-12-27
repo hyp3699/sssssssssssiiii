@@ -123,6 +123,12 @@ type userLimitStore struct {
 	// 「两个都满足」关闭）；缺失/false = 与逻辑（两个都满足才放行，
 	// 开关默认开启，老数据升级语义不变）。见 port_limit_combine.go。
 	PortLimitOr map[string]bool `json:"port_limit_or,omitempty"`
+	// PortCustomIPs 是 nginx 网页端口的「特定 IP」限制：端口号字符串 →
+	// IP/CIDR 列表。这类端口套 CDN 时防火墙看到的是边缘 IP，特定 IP
+	// 必须在 nginx 层按还原的真实 IP 判定（见 nginx_realip.go），
+	// 防火墙只留不限制放行；非 nginx 端口的特定 IP 仍在防火墙判定、
+	// 不进这个字段。空/缺失 = 无。sb.sh 清除限制时清这个字段。
+	PortCustomIPs map[string][]string `json:"port_custom_ips,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
 	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
 	// 缺失/false = 关闭，保持旧行为。

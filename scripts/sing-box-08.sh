@@ -13974,6 +13974,7 @@ panel = st.pop("panel_provinces", None)
 ports = st.pop("port_provinces", None)
 st.pop("port_province_modes", None)
 st.pop("port_limit_or", None)
+st.pop("port_custom_ips", None)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".user_limits.")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -14051,8 +14052,11 @@ PYEOF
                     yellow "端口 $port 是 SSH 端口，IP 限制保留未清。"
                     continue ;;
             esac
-            # 同端口同协议已有不限制放行就不用补
-            if ! nft list chain inet filter script_input 2>/dev/null | grep -qE "(^|[[:space:]])$proto dport $port accept"; then
+            # 同端口同协议已有不限制放行就不用补。必须锚定行首：受限规则
+            # （ip saddr X tcp dport 443 accept）也含 "tcp dport 443 accept"，
+            # 不锚定会误判已有不限制放行、跳过补规则，删掉受限规则后端口
+            # 无放行被拦截默认丢弃（2026-12-27 清除后面板打不开）。
+            if ! nft list chain inet filter script_input 2>/dev/null | grep -qE "^[[:space:]]*$proto dport $port accept([[:space:]]|$)"; then
                 nft insert rule inet filter script_input "$proto" dport "$port" accept comment "ScriptManaged" 2>/dev/null
             fi
             if nft delete rule inet filter "$chain" handle "$handle" 2>/dev/null; then

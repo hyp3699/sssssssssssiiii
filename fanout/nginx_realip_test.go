@@ -71,17 +71,17 @@ func TestNginxProvinceInjection(t *testing.T) {
 		"server {\n    listen 8443 ssl;\n    location / { return 200; }\n}\n" +
 		"server {\n    listen 127.0.0.1:9443 ssl proxy_protocol;\n    location / { return 200; }\n}\n"
 	ports := map[int][]string{443: {"广东"}}
-	out := string(injectProvinceChecks([]byte(conf), ports, nil))
+	out := string(injectProvinceChecks([]byte(conf), ports, nil, nil))
 	if strings.Count(out, "if ($fanout_prov_443 = 0) { return 403; }") != 1 {
 		t.Fatalf("应只注入 443 块一次:\n%s", out)
 	}
 	// 幂等
-	out2 := string(injectProvinceChecks([]byte(out), ports, nil))
+	out2 := string(injectProvinceChecks([]byte(out), ports, nil, nil))
 	if out2 != out {
 		t.Fatalf("注入应幂等:\n%s\n---\n%s", out, out2)
 	}
 	// 清除
-	clean := string(injectProvinceChecks([]byte(out), nil, nil))
+	clean := string(injectProvinceChecks([]byte(out), nil, nil, nil))
 	if strings.Contains(clean, "fanout-province") || clean != conf {
 		t.Fatalf("清除后应还原:\n%s", clean)
 	}

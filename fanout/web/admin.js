@@ -5302,6 +5302,7 @@ function openFwManage(port){
     const d = await withBusy((e && e.currentTarget), () => postJSON('/api/firewall', {action: 'setip', port, proto: f.proto, ip_mode: f.ipMode, ips: f.ips, cdn: f.cdn}));
     if(d.error) return toast(d.error, true);
     toast('已保存端口 ' + port + ' 的 IP 限制' + fwCDNSyncText(d));
+    if(d.warning) toast(d.warning);
     closeModal('fwmanage');
     loadSystem();
   };

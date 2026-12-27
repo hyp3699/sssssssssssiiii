@@ -282,7 +282,7 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "端口 %d 是临时隧道入站端口，只听本机回环、不对外放行", body.Port)
 				return
 			}
-			syncRes, err := allowPortIPSync(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)
+			warning, syncRes, err := setPortIPRestriction(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)
 			recordOp("放行端口", fmt.Sprintf("%d/%s/%s", body.Port, body.Proto, body.IPMode), err)
 			if err != nil {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
@@ -297,6 +297,9 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			resp := map[string]any{"firewall": firewallSnapshot()}
 			if syncRes != nil {
 				resp["cdn_sync"] = syncRes
+			}
+			if warning != "" {
+				resp["warning"] = warning
 			}
 			c.ok(resp)
 		case "close":
@@ -324,7 +327,7 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "端口 %d 是临时隧道入站端口，只听本机回环、不对外放行", body.Port)
 				return
 			}
-			syncRes, err := allowPortIPSync(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)
+			warning, syncRes, err := setPortIPRestriction(body.Port, body.Proto, body.IPMode, splitIPs(body.IPs), body.CDN)
 			recordOp("设置端口 IP 限制", fmt.Sprintf("%d/%s/%s", body.Port, body.Proto, body.IPMode), err)
 			if err != nil {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
@@ -339,6 +342,9 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			resp := map[string]any{"firewall": firewallSnapshot()}
 			if syncRes != nil {
 				resp["cdn_sync"] = syncRes
+			}
+			if warning != "" {
+				resp["warning"] = warning
 			}
 			c.ok(resp)
 		case "setcombine":

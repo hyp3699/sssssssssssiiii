@@ -958,7 +958,7 @@ func portProvinceKernelInSync() bool {
 func maybeReconcilePortProvinceNft() {
 	// nginx 判定对账：有 nginx 判定端口，或状态被外部清除后还留着
 	// 或模式地区 accept 残留时同步自愈。
-	needNginxSync := len(nginxProvincePorts()) > 0
+	needNginxSync := len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0
 	if !needNginxSync {
 		for _, port := range orRegionAcceptPorts() {
 			if len(portAllowedProvincesOf(port)) == 0 {
@@ -970,6 +970,15 @@ func maybeReconcilePortProvinceNft() {
 	if needNginxSync {
 		if err := syncNginxProvince(); err != nil {
 			log.Printf("端口地区限制 nginx 判定对账失败: %v", err)
+		}
+	}
+	// 特定 IP nginx 判定端口的防火墙放行被外部删掉时补回不限制放行
+	// （判定在 nginx 层；放行没了会被拦截默认丢弃，站点打不开）。
+	for port := range nginxCustomPorts() {
+		if haveCmd("nft") && !portHasAcceptRule(port) {
+			if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
+				log.Printf("补回端口 %d 放行规则失败: %v", port, err)
+			}
 		}
 	}
 	if len(portAllowedProvinces()) == 0 && !haveCmd("nft") {
@@ -1016,7 +1025,11 @@ func cleanupPortProvincesIfClosed(port int) error {
 	if err := setPortLimitOrState(port, false); err != nil {
 		return err
 	}
-	if wasNginx {
+	hadCustom := len(portCustomIPsOf(port)) > 0
+	if err := setPortCustomIPsState(port, nil); err != nil {
+		return err
+	}
+	if wasNginx || hadCustom {
 		return syncNginxProvince()
 	}
 	return nil
