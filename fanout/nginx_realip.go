@@ -531,10 +531,21 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		"    \"~^\\[([0-9a-fA-F:]+)\\]:[0-9]+$\" $1;\n" +
 		"    default \"\";\n}\n")
 	b.WriteString("map $http_x_forwarded_for $fanout_xff_last {\n    \"~([^,\\s]+)\\s*$\" $1;\n    default \"\";\n}\n")
-	b.WriteString("map \"$fanout_peer_aws:$fanout_cfva_ip\" $fanout_aws_cfva {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
-	b.WriteString("map \"$fanout_aws_cfva:$fanout_xff_last\" $fanout_aws_ip {\n    \"~^:(.+)$\" $1;\n    default $fanout_aws_cfva;\n}\n")
-	b.WriteString("map \"$fanout_peer_gcore:$http_x_real_ip\" $fanout_gcore_xri {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
-	b.WriteString("map \"$fanout_gcore_xri:$fanout_xff_last\" $fanout_gcore_ip {\n    \"~^:(.+)$\" $1;\n    default $fanout_gcore_xri;\n}\n")
+	// AWS/Gcore 两段把「对端属于该厂商」的门控一起放进 key：旧写法先把
+	// 厂商头算成空串再拼 XFF，直连/CF 等 peer=0 时 key 形如 ":9.9.9.9"，
+	// 命中 "~^:(.+)$" 把客户端伪造的 XFF 最右段当成真实 IP（P0）。
+	// key 字段用 | 分隔（IPv6 含冒号，不能用 :）；门控为 1 且有对应头
+	// 才取头，缺头才退回 XFF 最右段，其余一律空串（后续回退 $remote_addr）。
+	b.WriteString("map \"$fanout_peer_aws|$fanout_cfva_ip|$fanout_xff_last\" $fanout_aws_ip {\n" +
+		"    \"~^1\\|([^|]+)\\|.*$\" $1;\n" +
+		"    \"~^1\\|\\|([^|]+)$\" $1;\n" +
+		"    default \"\";\n" +
+		"}\n")
+	b.WriteString("map \"$fanout_peer_gcore|$http_x_real_ip|$fanout_xff_last\" $fanout_gcore_ip {\n" +
+		"    \"~^1\\|([^|]+)\\|.*$\" $1;\n" +
+		"    \"~^1\\|\\|([^|]+)$\" $1;\n" +
+		"    default \"\";\n" +
+		"}\n")
 	b.WriteString("map $fanout_gcore_ip $fanout_cdn_after_gcore {\n    \"\" $remote_addr;\n    default $fanout_gcore_ip;\n}\n")
 	b.WriteString("map $fanout_aws_ip $fanout_cdn_after_aws {\n    \"\" $fanout_cdn_after_gcore;\n    default $fanout_aws_ip;\n}\n")
 	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $fanout_cdn_after_aws;\n}\n")

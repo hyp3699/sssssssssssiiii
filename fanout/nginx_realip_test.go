@@ -246,10 +246,10 @@ func TestRenderNginxGeoThreeCDNBlocks(t *testing.T) {
 		`"~^\[([0-9a-fA-F:]+)\]:[0-9]+$" $1;`,
 		`map $http_x_forwarded_for $fanout_xff_last {`,
 		`"~([^,\s]+)\s*$" $1;`,
-		`map "$fanout_peer_aws:$fanout_cfva_ip" $fanout_aws_cfva {`,
-		`map "$fanout_aws_cfva:$fanout_xff_last" $fanout_aws_ip {`,
-		`map "$fanout_peer_gcore:$http_x_real_ip" $fanout_gcore_xri {`,
-		`map "$fanout_gcore_xri:$fanout_xff_last" $fanout_gcore_ip {`,
+		`map "$fanout_peer_aws|$fanout_cfva_ip|$fanout_xff_last" $fanout_aws_ip {`,
+		`"~^1\|([^|]+)\|.*$" $1;`,
+		`"~^1\|\|([^|]+)$" $1;`,
+		`map "$fanout_peer_gcore|$http_x_real_ip|$fanout_xff_last" $fanout_gcore_ip {`,
 		`map $fanout_gcore_ip $fanout_cdn_after_gcore {`,
 		`map $fanout_aws_ip $fanout_cdn_after_aws {`,
 		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_client_ip {`,
@@ -265,8 +265,8 @@ func TestRenderNginxGeoThreeCDNBlocks(t *testing.T) {
 		`^\[([0-9a-fA-F:]+)\]:[0-9]+$`,
 		`([^,\s]+)\s*$`,
 		`^1:(.+)$`,
-		`^:(.+)$`,
-		`^1:(.+)$`,
+		`^1\|([^|]+)\|.*$`,
+		`^1\|\|([^|]+)$`,
 	} {
 		if _, err := regexp.Compile(pat); err != nil {
 			t.Errorf("正则 %q 编译失败: %v", pat, err)
