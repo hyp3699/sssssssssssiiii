@@ -539,7 +539,7 @@ func listAllowedPorts() []allowedPort {
 		ap.AllowedProvinces = portAllowedProvincesOf(ap.Port)
 		ap.LimitOr = portLimitOr(ap.Port)
 		if ips := portCustomIPsOf(ap.Port); len(ips) > 0 {
-			// nginx 层特定 IP 判定：防火墙是「特定 IP ∪ CF 段」，显示按状态（只列特定 IP）
+			// nginx 层特定 IP 判定：防火墙是「特定 IP ∪ 三家 CDN 段」，显示按状态（只列特定 IP）
 			ap.TCP = true
 			ap.TCPIP = ipRestrict{Mode: ipModeCustom, Detail: strings.Join(ips, " ")}
 		}
@@ -1041,10 +1041,11 @@ func reapplyIPRestrict(port int, proto string, r ipRestrict) error {
 
 // setPortIPRestriction 保存端口 IP 来源限制。nginx 网页端口的 TCP
 // 「特定 IP」改走 nginx 层判定（按还原的真实 IP，套 CDN 也能认）：
-// 状态存 port_custom_ips，防火墙 TCP 只放「特定 IP ∪ CF 段」（v1.9.9）——只放特定 IP 的话 CDN 回源
-// 来源是边缘 IP、与填的真实 IP 不符，合法访问会被防火墙丢弃
-// （2026-12-27 huang 报告：443 只设特定 IP 面板打不开）。UDP 与
-// 非 nginx 端口保持防火墙判定。返回给用户的说明（可空）。
+// 状态存 port_custom_ips，防火墙 TCP 只放「特定 IP ∪ 三家 CDN 段」
+// （Cloudflare / AWS CloudFront / Gcore，v1.10.0 起三家；v1.9.9 只放
+// CF 段）——只放特定 IP 的话 CDN 回源来源是边缘 IP、与填的真实 IP 不符，
+// 合法访问会被防火墙丢弃（2026-12-27 huang 报告：443 只设特定 IP 面板
+// 打不开）。UDP 与非 nginx 端口保持防火墙判定。返回给用户的说明（可空）。
 func setPortIPRestriction(port int, proto, ipMode string, customIPs, cdn []string) (string, *cdnSyncResult, error) {
 	protos, err := parseProtoList(proto)
 	if err != nil {
@@ -1091,17 +1092,18 @@ func setPortIPRestriction(port int, proto, ipMode string, customIPs, cdn []strin
 			rollbackUDP()
 			return "", nil, fmt.Errorf("特定 IP nginx 判定未生效，已回滚: %w", err)
 		}
-		// 防火墙 TCP 只放「特定 IP ∪ CF 官方段」（v1.9.9；以前改成不限制
-		// 放行，SNI 分流时 Reality/无 SNI 直连对全网开放）：CF 回源进 nginx
-		// 按 CF-Connecting-IP 判，直连非特定 IP 防火墙先挡。
-		if _, err := allowPortIPSync(port, "tcp", ipModeCustom, nginxCustomFirewallIPs(customIPs), nil); err != nil {
+		// 防火墙 TCP 只放「特定 IP ∪ 三家 CDN 官方段」（v1.9.9 起特定 IP ∪ CF
+		// 段，v1.10.0 补 AWS CloudFront / Gcore；以前改成不限制放行，SNI 分流
+		// 时 Reality/无 SNI 直连对全网开放）：CDN 回源进 nginx 按该家还原的
+		// 真实 IP 判，直连非特定 IP 防火墙先挡。
+		if err := applyNginxCustomFirewall(port, customIPs); err != nil {
 			_ = setPortCustomIPsState(port, oldCustom)
 			_ = syncNginxProvince()
 			_ = reapplyIPRestrict(port, "tcp", prevTCP)
 			rollbackUDP()
 			return "", nil, err
 		}
-		msg := "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN（Cloudflare）也能认；防火墙只放特定 IP 与 Cloudflare 回源段"
+		msg := "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN（Cloudflare / AWS CloudFront / Gcore）也能认；防火墙只放特定 IP 与三家 CDN 回源段"
 		if len(warnings) > 0 {
 			msg += "；" + strings.Join(warnings, "；")
 		}

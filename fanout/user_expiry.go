@@ -126,7 +126,7 @@ type userLimitStore struct {
 	// PortCustomIPs 是 nginx 网页端口的「特定 IP」限制：端口号字符串 →
 	// IP/CIDR 列表。这类端口套 CDN 时防火墙看到的是边缘 IP，特定 IP
 	// 必须在 nginx 层按还原的真实 IP 判定（见 nginx_realip.go），
-	// 防火墙只放「特定 IP ∪ CF 段」（v1.9.9）；非 nginx 端口的特定 IP 仍在防火墙判定、
+	// 防火墙只放「特定 IP ∪ 三家 CDN 段」（v1.9.9 起 CF，v1.10.0 三家）；非 nginx 端口的特定 IP 仍在防火墙判定、
 	// 不进这个字段。空/缺失 = 无。sb.sh 清除限制时清这个字段。
 	PortCustomIPs map[string][]string `json:"port_custom_ips,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中

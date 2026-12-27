@@ -808,7 +808,12 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 		if err := syncNginxProvince(); err != nil {
 			return nil, err
 		}
-		return append([]string{"该端口是 nginx 网页服务，走 nginx 层判定：套 CDN 按还原的真实 IP 判省份；直连同样判定；同端口 UDP 走防火墙判定"}, warnings...), nil
+		if w, oerr := autoPersistForcedCombineOr(port); oerr != nil {
+			warnings = append(warnings, "同时启用了特定 IP 与地区限制，应改为「满足其一放行」，但开关状态保存失败："+oerr.Error())
+		} else if w != "" {
+			warnings = append(warnings, w)
+		}
+		return append([]string{"该端口是 nginx 网页服务，走 nginx 层判定：套 CDN（Cloudflare / AWS CloudFront / Gcore）按还原的真实 IP 判省份；直连同样判定；同端口 UDP 走防火墙判定"}, warnings...), nil
 	}
 	if !haveCmd("nft") {
 		return nil, fmt.Errorf("没有 nft 命令，无法设置端口连接地区限制")
@@ -846,6 +851,11 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 		if err := syncNginxProvince(); err != nil {
 			return warnings, err
 		}
+	}
+	if w, oerr := autoPersistForcedCombineOr(port); oerr != nil {
+		warnings = append(warnings, "同时启用了特定 IP 与地区限制，应改为「满足其一放行」，但开关状态保存失败："+oerr.Error())
+	} else if w != "" {
+		warnings = append(warnings, w)
 	}
 	return warnings, nil
 }
@@ -1002,6 +1012,10 @@ func maybeReconcilePortProvinceNft() {
 			log.Printf("nginx 真实 IP 还原对账失败: %v", err)
 		}
 	}
+	// AWS / Gcore 段文件缺失或过期时后台异步重拉（仅真有功能用到时）。
+	maybeRefreshAuxCDNRanges()
+	// 同时启用特定 IP 与地区限制的端口强制或口径：存量数据 or=false 的补写。
+	normalizeForcedPortLimitOr()
 	migrateNginxPortLimits()
 	// nginx 判定对账：有 nginx 判定端口，或状态被外部清除后还留着
 	// 或模式地区 accept 残留时同步自愈。
@@ -1019,7 +1033,14 @@ func maybeReconcilePortProvinceNft() {
 			log.Printf("端口地区限制 nginx 判定对账失败: %v", err)
 		}
 	}
-	// 特定 IP nginx 判定端口的防火墙 TCP 放行对成「特定 IP ∪ CF 段」：
+	// 特定 IP nginx 判定端口：CDN 集合被外部清空时补回（规则引用集合，
+	// 集合空着会静默断开 CDN 回源）。
+	if len(nginxCustomPorts()) > 0 && haveCmd("nft") {
+		if err := ensureNginxCustomCDNSets(); err != nil {
+			log.Printf("对账补齐 nginx 特定 IP 端口 CDN 集合失败: %v", err)
+		}
+	}
+	// 特定 IP nginx 判定端口的防火墙 TCP 放行对成「特定 IP ∪ 三家 CDN 段」：
 	// 被外部删掉时补回、CF 段刷新后跟上、v1.9.6–v1.9.8 改成的不限制放行
 	// 收紧回来（判定在 nginx 层，CF 回源要能进来；其余来源防火墙先挡）。
 	for port, ips := range nginxCustomPorts() {
@@ -1318,6 +1339,7 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 			"port_provinces":      portProvincesMap(),
 			"port_province_modes": portProvinceModesMap(),
 			"nginx_ports":         nginxPortList(),
+			"limit_or":            portLimitOr(in.Port),
 			"province_db":         provinceDBStatusNow(),
 			"province_settings":   loadProvinceSettings(),
 		}

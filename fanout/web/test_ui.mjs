@@ -7502,6 +7502,9 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     '连接限制弹窗长提示已删除');
   assert(provHtml.includes('id="nProvOfflineOnly"') && provHtml.includes('id="nProvOfficialOnly"'),
     '连接限制弹窗有纯离线 / 仅官方源两个开关');
+  assert(provHtml.includes('节点层真实 IP 还原') && provHtml.includes('CF-Connecting-IP') &&
+    provHtml.includes('AWS CloudFront') && provHtml.includes('Gcore'),
+    '节点连接限制写明内核单头模式仅支持 Cloudflare，AWS CloudFront / Gcore 节点层暂不支持');
   assert(!provHtml.includes('id="nProvOfflineOnly" checked') && !provHtml.includes('id="nProvOfficialOnly" checked'),
     '两个开关默认关闭');
   const provToggles = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true }, { offline_only: true, official_sources_only: true });
@@ -7683,6 +7686,43 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   await bothBox.onchange({ currentTarget: bothBox });
   assert(ctx.sysState.firewall.allowed[0].limit_or === true, '拨开关后本地状态更新为或模式');
   ctx.sysState.firewall.allowed[0].limit_or = false;
+  ctx.openFwManage(443);
+  // v1.10.0：同时启用特定 IP 与地区限制 → 「两个都满足」未勾选且禁用 + 简短提示
+  const savedTcpIP0 = ctx.sysState.firewall.allowed[0].tcp_ip;
+  ctx.sysState.firewall.allowed[0].tcp_ip = { mode: 'custom', detail: '1.2.3.4' };
+  ctx.sysState.firewall.allowed[0].limit_or = false;
+  ctx.openFwManage(443);
+  const fwHtmlLocked = el('#fwmbody').innerHTML;
+  assert(fwHtmlLocked.includes('id="fwmBoth" disabled> 两个都满足') && !fwHtmlLocked.includes('id="fwmBoth" checked'),
+    '双开时「两个都满足」显示未勾选且禁用');
+  assert(fwHtmlLocked.includes('id="fwmBothHint"') && fwHtmlLocked.includes('同时启用特定 IP 与地区限制时不可用，当前为满足其一放行'),
+    '双开时开关旁有简短提示');
+  // 只开特定 IP（无地区限制）保持原有行为：可勾选、可切换
+  ctx.sysState.firewall.allowed[0].allowed_provinces = [];
+  ctx.openFwManage(443);
+  const fwHtmlCustomOnly = el('#fwmbody').innerHTML;
+  assert(fwHtmlCustomOnly.includes('id="fwmBoth" checked> 两个都满足') && !fwHtmlCustomOnly.includes('id="fwmBoth" disabled'),
+    '只开特定 IP 时开关保持原有可勾选行为');
+  // 恢复 443 原状态
+  ctx.sysState.firewall.allowed[0].allowed_provinces = ['广东', '北京'];
+  ctx.sysState.firewall.allowed[0].tcp_ip = savedTcpIP0;
+  // 地区限制保存返回后同步开关（syncFwBothSwitch）：任一协议特定 IP + 地区 = 禁用未勾选
+  ctx.sysState.firewall.allowed[1].tcp_ip = { mode: 'custom', detail: '1.2.3.4' };
+  ctx.sysState.firewall.allowed[1].allowed_provinces = ['广东'];
+  ctx.sysState.firewall.allowed[1].limit_or = false;
+  el('#fwmBoth').checked = true;
+  el('#fwmBoth').disabled = false;
+  ctx.syncFwBothSwitch(8443);
+  assert(el('#fwmBoth').disabled === true && el('#fwmBoth').checked === false &&
+    el('#fwmBothHint').hidden === false && el('#fwmBothHint').textContent.includes('满足其一放行'),
+    '双开（含 UDP 特定 IP）时同步开关为禁用未勾选并显示提示');
+  ctx.sysState.firewall.allowed[1].allowed_provinces = [];
+  ctx.sysState.firewall.allowed[1].limit_or = true;
+  ctx.syncFwBothSwitch(8443);
+  assert(el('#fwmBoth').disabled === false && el('#fwmBoth').checked === false && el('#fwmBothHint').hidden === true,
+    '只开一项时开关恢复可勾选并回显或模式');
+  ctx.sysState.firewall.allowed[1].tcp_ip = { mode: 'none', detail: '' };
+  ctx.sysState.firewall.allowed[1].limit_or = false;
   ctx.openFwManage(443);
   assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
   assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');

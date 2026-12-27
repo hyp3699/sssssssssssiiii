@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -288,6 +289,12 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
 				return
 			}
+			// 同时启用了特定 IP 与地区限制：禁止「两个都满足」，自动改成「满足其一放行」。
+			if w, oerr := autoPersistForcedCombineOr(body.Port); oerr != nil {
+				warning = joinWarnText(warning, "同时启用了特定 IP 与地区限制，已按「满足其一放行」生效，但开关状态保存失败："+oerr.Error())
+			} else if w != "" {
+				warning = joinWarnText(warning, w)
+			}
 			if len(portAllowedProvincesOf(body.Port)) > 0 {
 				if err := reapplyPortCombine(body.Port); err != nil {
 					c.fail(http.StatusOK, "端口已放行，但重算连接限制组合规则失败：%s", safeErrText(err.Error()))
@@ -333,6 +340,12 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
 				return
 			}
+			// 同时启用了特定 IP 与地区限制：禁止「两个都满足」，自动改成「满足其一放行」。
+			if w, oerr := autoPersistForcedCombineOr(body.Port); oerr != nil {
+				warning = joinWarnText(warning, "同时启用了特定 IP 与地区限制，已按「满足其一放行」生效，但开关状态保存失败："+oerr.Error())
+			} else if w != "" {
+				warning = joinWarnText(warning, w)
+			}
 			if len(portAllowedProvincesOf(body.Port)) > 0 {
 				if err := reapplyPortCombine(body.Port); err != nil {
 					c.fail(http.StatusOK, "IP 限制已保存，但重算连接限制组合规则失败：%s", safeErrText(err.Error()))
@@ -360,7 +373,11 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			warning, err := setPortLimitCombine(body.Port, *body.Both)
 			recordOp("端口限制组合", fmt.Sprintf("%d/%s", body.Port, map[bool]string{true: "两个都满足", false: "满足一个"}[*body.Both]), err)
 			if err != nil {
-				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
+				code := http.StatusOK
+				if errors.Is(err, errCombineBothForbidden) {
+					code = http.StatusBadRequest
+				}
+				c.fail(code, "%s", safeErrText(err.Error()))
 				return
 			}
 			resp := map[string]any{"firewall": firewallSnapshot(), "limit_or": portLimitOr(body.Port)}

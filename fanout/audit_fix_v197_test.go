@@ -28,8 +28,8 @@ func TestSNIBackendRecognizedAs443(t *testing.T) {
 	}
 }
 
-// P1-1/P2-6：判定变量设计——可信对端（CF 段/回环）才采信 CF 头，
-// 直连伪造不认；来源判定按原始对端。
+// P1-1/P2-6：判定变量设计——按对端所属厂商（CF / AWS CloudFront / Gcore）
+// 选可信头，直连伪造不认；来源判定按原始对端。
 func TestGeoClientIPTrustDesign(t *testing.T) {
 	geo, _, err := renderNginxProvinceGeo(nil, nil, nil,
 		map[int][]string{443: {"1.2.3.4"}}, nil)
@@ -40,10 +40,17 @@ func TestGeoClientIPTrustDesign(t *testing.T) {
 		"geo $remote_addr $fanout_peer_trusted {",
 		"127.0.0.0/8 1;",
 		"104.16.0.0/13 1;", // CF 官方段
-		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_client_ip {`,
+		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_cf_ip {`,
 		`"~^1:(.+)$" $1;`,
-		"default $remote_addr;",
 		"map $realip_remote_addr $fanout_peer_ip {",
+		"geo $fanout_peer_ip $fanout_peer_aws {",
+		"geo $fanout_peer_ip $fanout_peer_gcore {",
+		`map $http_cloudfront_viewer_address $fanout_cfva_ip {`,
+		`map $http_x_forwarded_for $fanout_xff_last {`,
+		`map "$fanout_peer_aws:$fanout_cfva_ip" $fanout_aws_cfva {`,
+		`map "$fanout_peer_gcore:$http_x_real_ip" $fanout_gcore_xri {`,
+		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_client_ip {`,
+		`"" $remote_addr;`,
 		"geo $fanout_client_ip $fanout_custom_443 {",
 	} {
 		if !strings.Contains(geo, want) {
@@ -142,8 +149,10 @@ func TestMigrateOldCustomIPRule(t *testing.T) {
 		t.Errorf("防火墙不应改成不限制放行: %v", fake.calls)
 	}
 	if !fake.has("nft add rule inet filter script_input ip saddr 1.2.3.4 tcp dport 443 accept") ||
-		!fake.has("nft add rule inet filter script_input ip saddr 104.16.0.0/13 tcp dport 443 accept") {
-		t.Errorf("防火墙应保留特定 IP ∪ CF 段: %v", fake.calls)
+		!fake.has("nft add rule inet filter script_input ip saddr @cf_ipv4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr @gcore_ipv4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr @aws_ipv4 tcp dport 443 accept") {
+		t.Errorf("防火墙应保留特定 IP ∪ 三家 CDN 集合: %v", fake.calls)
 	}
 	blob, _ := os.ReadFile(site)
 	if !strings.Contains(string(blob), "fanout_gate_443") {

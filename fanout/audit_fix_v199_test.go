@@ -264,23 +264,15 @@ func TestMigrateCustomOnlyWithCDNAndOnce(t *testing.T) {
 	}
 }
 
-// 2：nginx 特定 IP 端口的防火墙对成「特定 IP ∪ CF 段」，已对时不动。
+// 2：nginx 特定 IP 端口的防火墙对成「特定 IP ∪ 三家 CDN 集合」，已对时不动。
 func TestNginxCustomFirewallInSync(t *testing.T) {
 	var rules strings.Builder
-	for _, ip := range nginxCustomFirewallIPs([]string{"1.2.3.4"}) {
-		fam := "ip"
-		if strings.Contains(ip, ":") {
-			fam = "ip6"
-		}
-		shown := ip
-		if fam == "ip" {
-			shown = strings.TrimSuffix(ip, "/32") // nft 只把 IPv4 的 /32 显示成单 IP
-		}
-		rules.WriteString("\t\t" + fam + " saddr " + shown + " tcp dport 443 accept comment \"ScriptManaged\"\n")
+	for _, spec := range nginxCustomFirewallSpecs(443, []string{"1.2.3.4"}) {
+		rules.WriteString("\t\t" + spec + " accept comment \"ScriptManaged\"\n")
 	}
 	_, fake := setupFwTest(t, rules.String(), rules.String())
 	if !nginxCustomFirewallInSync(443, []string{"1.2.3.4"}) {
-		t.Fatal("规则已是特定 IP ∪ CF 段应判同步")
+		t.Fatal("规则已是特定 IP ∪ 三家 CDN 集合应判同步")
 	}
 	if nginxCustomFirewallInSync(443, []string{"5.6.7.8"}) {
 		t.Fatal("特定 IP 变了应判不同步")

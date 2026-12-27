@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -214,5 +215,123 @@ func TestSyncNginxProvinceRollback(t *testing.T) {
 	}
 	if _, err := os.Stat(nginxProvinceGeoConfPath()); !os.IsNotExist(err) {
 		t.Fatal("校验失败 geo 文件应回滚删除")
+	}
+}
+
+// v1.10.0：生成的 fanout-province-geo.conf 包含三家 CDN 的 geo/map，
+// 正则合法（剥 :port、IPv6 剥 []、XFF 最右段）。
+func TestRenderNginxGeoThreeCDNBlocks(t *testing.T) {
+	_, _ = setupPanel(t)
+	if err := saveCDNVendorRanges("aws", []string{"52.84.0.0/15"}, []string{"2600:9000::/28"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCDNVendorRanges("gcore", []string{"92.223.84.0/24"}, []string{"2a03:90c0:62::72/128"}); err != nil {
+		t.Fatal(err)
+	}
+	geo, _, err := renderNginxProvinceGeo(nil, nil, nil,
+		map[int][]string{443: {"1.2.3.4"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"geo $remote_addr $fanout_peer_trusted {",
+		"geo $fanout_peer_ip $fanout_peer_aws {",
+		"    52.84.0.0/15 1;",
+		"    2600:9000::/28 1;",
+		"geo $fanout_peer_ip $fanout_peer_gcore {",
+		"    92.223.84.0/24 1;",
+		"    2a03:90c0:62::72/128 1;",
+		`map $http_cloudfront_viewer_address $fanout_cfva_ip {`,
+		`"~^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]+$" $1;`,
+		`"~^\[([0-9a-fA-F:]+)\]:[0-9]+$" $1;`,
+		`map $http_x_forwarded_for $fanout_xff_last {`,
+		`"~([^,\s]+)\s*$" $1;`,
+		`map "$fanout_peer_aws:$fanout_cfva_ip" $fanout_aws_cfva {`,
+		`map "$fanout_aws_cfva:$fanout_xff_last" $fanout_aws_ip {`,
+		`map "$fanout_peer_gcore:$http_x_real_ip" $fanout_gcore_xri {`,
+		`map "$fanout_gcore_xri:$fanout_xff_last" $fanout_gcore_ip {`,
+		`map $fanout_gcore_ip $fanout_cdn_after_gcore {`,
+		`map $fanout_aws_ip $fanout_cdn_after_aws {`,
+		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_client_ip {`,
+		"    default $fanout_cdn_after_aws;",
+	} {
+		if !strings.Contains(geo, want) {
+			t.Errorf("geo 缺 %q:\n%s", want, geo)
+		}
+	}
+	// 确认生成的 map 正则能被正则引擎编译（无语法错误）。
+	for _, pat := range []string{
+		`^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]+$`,
+		`^\[([0-9a-fA-F:]+)\]:[0-9]+$`,
+		`([^,\s]+)\s*$`,
+		`^1:(.+)$`,
+		`^:(.+)$`,
+		`^1:(.+)$`,
+	} {
+		if _, err := regexp.Compile(pat); err != nil {
+			t.Errorf("正则 %q 编译失败: %v", pat, err)
+		}
+	}
+	// 同一文件里不能出现第二个 real_ip_header（server 级片段只有
+	// CF-Connecting-IP，AWS/Gcore 走 map+geo）。
+	if strings.Contains(geo, "real_ip_header") {
+		t.Errorf("geo 文件不应包含 real_ip_header:\n%s", geo)
+	}
+}
+
+// v1.10.0：特定 IP 端口防火墙放行 = 特定 IP ∪ 三家 CDN 集合
+// （Gcore 公开段上千个 /32，用集合而不是逐条展开规则），集合为空时
+// 用当前段（CF 内置快照 / 已同步文件）补上。
+func TestNginxCustomFirewallSpecsThreeCDNs(t *testing.T) {
+	_, fake := setupFwTest(t, "", "")
+	if err := saveCDNVendorRanges("aws", []string{"52.84.0.0/15"}, []string{"2600:9000::/28"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCDNVendorRanges("gcore", []string{"92.223.84.0/24"}, []string{"2a03:90c0:62::72/128"}); err != nil {
+		t.Fatal(err)
+	}
+	specs := nginxCustomFirewallSpecs(443, []string{"1.2.3.4", "1.2.3.4/32", "2001:DB8::1", "2001:db8::1", "垃圾"})
+	got := map[string]bool{}
+	for _, s := range specs {
+		got[nginxCustomFirewallSpecKey(s)] = true
+	}
+	for _, want := range []string{
+		"ip saddr 1.2.3.4 tcp dport 443",
+		"ip6 saddr 2001:db8::1 tcp dport 443",
+		"ip saddr @cf_ipv4 tcp dport 443",
+		"ip6 saddr @cf_ipv6 tcp dport 443",
+		"ip saddr @gcore_ipv4 tcp dport 443",
+		"ip6 saddr @gcore_ipv6 tcp dport 443",
+		"ip saddr @aws_ipv4 tcp dport 443",
+		"ip6 saddr @aws_ipv6 tcp dport 443",
+	} {
+		if !got[want] {
+			t.Errorf("放行规则缺 %q: %v", want, specs)
+		}
+	}
+	if len(specs) != 8 {
+		t.Errorf("特定 IP 去重规范化后应 2 条 + 6 条集合规则，实际 %d: %v", len(specs), specs)
+	}
+	// 集合为空时 ensureNginxCustomCDNSets 用当前段补上。
+	scripts, restore := captureNftApply(t, fake)
+	defer restore()
+	if err := ensureNginxCustomCDNSets(); err != nil {
+		t.Fatal(err)
+	}
+	if len(*scripts) == 0 {
+		t.Fatal("空集合应写 nft 事务补段")
+	}
+	sc := (*scripts)[len(*scripts)-1]
+	for _, want := range []string{
+		"flush set inet filter cf_ipv4",
+		"add element inet filter cf_ipv4 {",
+		"104.16.0.0/13",
+		"flush set inet filter aws_ipv4",
+		"add element inet filter aws_ipv4 { 52.84.0.0/15 }",
+		"add element inet filter gcore_ipv4 { 92.223.84.0/24 }",
+	} {
+		if !strings.Contains(sc, want) {
+			t.Errorf("补集合脚本缺 %q:\n%s", want, sc)
+		}
 	}
 }

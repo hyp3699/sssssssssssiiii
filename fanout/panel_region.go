@@ -1,17 +1,23 @@
 package main
 
-// 面板访问地区限制（v1.9.4）：只允许勾选省份的 IP 打开面板（含登录页）。
+// 面板访问地区限制（v1.9.4；v1.10.0 支持三家 CDN）：只允许勾选省份的 IP 打开面板（含登录页）。
 //
-// 判定在面板层做，不在端口层：面板套 CDN 时端口层看到的是 Cloudflare
-// 边缘 IP，判不了真实地区。真实 IP 还原口径：
+// 判定在面板层做，不在端口层：面板套 CDN 时端口层看到的是 CDN 边缘 IP，
+// 判不了真实地区。真实 IP 还原口径（统一走 cdn_edge.go resolveCDNClientIP，
+// 严格按对端所属厂商选头，直连伪造头一律不认）：
+//   - 对端在 Cloudflare 官方段 → CF-Connecting-IP；
+//   - 对端在 AWS CloudFront 回源段 → CloudFront-Viewer-Address（剥 :port），
+//     没有/无效 → X-Forwarded-For 最右一个合法非边缘 IP；
+//   - 对端在 Gcore 段 → 原始 X-Real-IP（经 nginx 反代时由
+//     X-Fanout-Orig-Real-IP 透传 $http_x_real_ip），没有/无效 → XFF 最右
+//     合法非边缘 IP；
 //   - 经本机 nginx 可信反代（X-Fanout-Proxy 密钥）进来时，nginx 写的
-//     X-Real-IP 是它看到的对端：对端在 Cloudflare 官方段内（套 CDN 回源）
-//     时采信 CF-Connecting-IP 里的真实客户端 IP；对端是回环时只有本机
-//     确有 cloudflared 隧道回源到面板站点端口才采信（v1.9.9，见
-//     tunnel_ports.go），否则按回环豁免；
-//   - 直连 nginx 的对端不在 CF 段也不是回环，CF-Connecting-IP 是客户端
-//     自己带的，一律不认，按 X-Real-IP（真实来源）判定；
-//   - 不经可信反代时用连接来源 IP，对端在 CF 段内才采信 CF 头。
+//     X-Real-IP 是它看到的对端（CF 已由 server 级 real_ip 还原成真实客户端
+//     IP）；对端是回环时只有本机确有 cloudflared 隧道回源到面板站点端口才
+//     采信 CF-Connecting-IP（v1.9.9，见 tunnel_ports.go），否则按回环豁免；
+//   - 直连 nginx 的对端不在任何一家 CDN 段也不是回环，各种头都是客户端
+//     自己带的，一律不认，按 X-Real-IP / 连接来源判定；
+//   - 不经可信反代时用连接来源 IP，对端在任一家 CDN 段内才按该家头还原。
 //
 // 只拦面板管理入口：订阅（/sub-json/、/sub-warp/）不拦，拉订阅的客户端
 // 在哪都能更新；本机令牌（脚本 / 子机转发）不拦；子机反向连接 /_fo/rev
@@ -67,36 +73,83 @@ func panelAllowedProvinces() []string {
 }
 
 // panelRealIP 还原请求背后的真实客户端 IP（口径见文件头）。
+// 三家 CDN 统一走 resolveCDNClientIP：只有对端在对应厂商边沿段内才采信
+// 该家的头，直连（其他对端）伪造 CF-Connecting-IP / CloudFront-Viewer-Address
+// / X-Real-IP / X-Forwarded-For 一律不认。
 func panelRealIP(a *Auth, r *http.Request) string {
-	cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))
-	cfValid := net.ParseIP(cfIP) != nil
 	if a != nil && a.trustedProxy(r) {
 		peer := strings.TrimSpace(r.Header.Get("X-Real-IP"))
 		if net.ParseIP(peer) != nil {
-			if cfValid && (isCloudflareEdgeIP(peer) || (isLoopbackSourceIP(peer) && panelTunnelTrusted())) {
+			// Gcore 的 X-Real-IP 会被 nginx 的 proxy_set_header X-Real-IP
+			// $remote_addr 盖成边缘 IP；只有面板反代确实配了透传
+			// X-Fanout-Orig-Real-IP 时才采信它（否则客户端经 Gcore 原样
+			// 带进来的头会被误当成可信）。
+			origHdr := ""
+			if panelSiteSetsOrigRealIP() {
+				origHdr = "X-Fanout-Orig-Real-IP"
+			}
+			if ip, isCDN := resolveCDNClientIP(peer, r.Header.Get, origHdr); isCDN {
+				if ip != "" {
+					return ip
+				}
+				return peer
+			}
+			// 回环对端：只有本机确有 cloudflared 隧道回源到面板站点端口时
+			// 才采信 CF-Connecting-IP（隧道是 Cloudflare 的）。
+			if cfIP := parseCDNHeaderSingleIP(r.Header.Get("CF-Connecting-IP")); cfIP != "" &&
+				isLoopbackSourceIP(peer) && panelTunnelTrusted() {
 				return cfIP
 			}
 			return peer
 		}
 		// 可信反代没带 X-Real-IP（老配置）：退回 clientIP 的 XFF 口径，
-		// 不采信 CF 头（无从核对对端是不是 CF）。
+		// 不采信任何 CDN 头（无从核对对端是不是 CDN）。
 		return a.clientIP(r)
 	}
 	host := remoteHost(r)
-	if cfValid && isCloudflareEdgeIP(host) {
-		return cfIP
+	if ip, isCDN := resolveCDNClientIP(host, r.Header.Get, "X-Real-IP"); isCDN {
+		if ip != "" {
+			return ip
+		}
+		return host
 	}
 	// 直连面板端口的回环请求：只有本机确有 cloudflared 隧道回源到面板
 	// 端口时才采信 CF 头；其余回环（本机进程、代理用户经 direct 出站）
 	// 不认 CF 头，按回环豁免——伪造头只会把自己从豁免变成按伪造 IP 判，
 	// 拿不到更多权限，面板登录仍是最后一道门。
-	if cfValid && isLoopbackSourceIP(host) && webSettingsCur.Port > 0 && tunnelTargetsAny(webSettingsCur.Port) {
+	if cfIP := parseCDNHeaderSingleIP(r.Header.Get("CF-Connecting-IP")); cfIP != "" &&
+		isLoopbackSourceIP(host) && webSettingsCur.Port > 0 && tunnelTargetsAny(webSettingsCur.Port) {
 		return cfIP
 	}
 	if a != nil {
 		return a.clientIP(r)
 	}
 	return host
+}
+
+// panelSiteSetsOrigRealIP 本机面板反代站点是否都配置了把原始 X-Real-IP
+// 透传到 X-Fanout-Orig-Real-IP（nginx 会用它覆盖客户端自带值）。
+// 没配时该头可能由客户端经 Gcore 原样带进来，不能采信。
+func panelSiteSetsOrigRealIP() bool {
+	found := false
+	for _, path := range panelSiteFiles() {
+		blob, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		re := rePanelProxy()
+		if canonicalNginxPath(path) == canonicalNginxPath(panelNginxConf) {
+			re = reProxyLocal
+		}
+		if !re.Match(blob) {
+			continue
+		}
+		found = true
+		if !strings.Contains(string(blob), "proxy_set_header X-Fanout-Orig-Real-IP") {
+			return false
+		}
+	}
+	return found
 }
 
 // panelTunnelTrusted 经 nginx 反代、对端是回环时能不能采信 CF 头：

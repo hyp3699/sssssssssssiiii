@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -63,12 +65,12 @@ func TestPortLimitCombineNftOrAndToggle(t *testing.T) {
 	installSampleDB(t)
 	scripts, restoreExec := captureNftApply(t, fake)
 	defer restoreExec()
-	// 443 TCP 特定 IP + UDP 不限制
+	// 443 TCP 仅 IPv4 + UDP 不限制（单开来源限制，不受新增禁止规则影响）
 	fake.out["nft list chain inet filter script_input"] =
-		"\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\"\n" +
+		"\t\tmeta nfproto ipv4 tcp dport 443 accept comment \"ScriptManaged\"\n" +
 			"\t\tudp dport 443 accept comment \"ScriptManaged\"\n"
 	fake.out["nft -a list chain inet filter script_input"] =
-		"\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
+		"\t\tmeta nfproto ipv4 tcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
 			"\t\tudp dport 443 accept comment \"ScriptManaged\" # handle 8\n"
 
 	// 老数据缺省 = 与（开关开启）
@@ -96,7 +98,7 @@ func TestPortLimitCombineNftOrAndToggle(t *testing.T) {
 	}
 	sc = (*scripts)[len(*scripts)-1]
 	for _, want := range []string{
-		`add rule inet filter fanout_prov_input iifname != "lo" ip saddr { 1.2.3.4 } tcp dport 443 accept comment "fanout_prov_443"`,
+		`add rule inet filter fanout_prov_input iifname != "lo" meta nfproto ipv4 tcp dport 443 accept comment "fanout_prov_443"`,
 		`add rule inet filter script_input ip saddr @prov_v4_443 tcp dport 443 accept comment "fanout_prov_or_443"`,
 		`add rule inet filter script_input ip6 saddr @prov_v6_443 tcp dport 443 accept comment "fanout_prov_or_443"`,
 		"ip saddr != @prov_v4_443 tcp dport 443 drop",
@@ -116,7 +118,7 @@ func TestPortLimitCombineNftOrAndToggle(t *testing.T) {
 
 	// 开回开关 = 与：地区 accept 被删、来源 accept 不再生成
 	fake.out["nft -a list chain inet filter script_input"] =
-		"\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
+		"\t\tmeta nfproto ipv4 tcp dport 443 accept comment \"ScriptManaged\" # handle 7\n" +
 			"\t\tudp dport 443 accept comment \"ScriptManaged\" # handle 8\n" +
 			"\t\tip saddr @prov_v4_443 tcp dport 443 accept comment \"fanout_prov_or_443\" # handle 21\n" +
 			"\t\tip6 saddr @prov_v6_443 tcp dport 443 accept comment \"fanout_prov_or_443\" # handle 22\n"
@@ -317,5 +319,176 @@ func TestPortLimitCombineAPI(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0600 {
 		t.Errorf("user_limits.json 应 0600，实际 %v", fi.Mode().Perm())
+	}
+}
+
+// ---- v1.10.0：同时启用特定 IP 与地区限制 → 禁止「两个都满足」，强制满足其一 ----
+
+// 先开地区限制 + 已有特定 IP 来源（nft 模式）：保存地区限制时自动切或模式、
+// 响应带提示；渲染不误走与模式；切「两个都满足」被拒；关闭地区后单设不受影响。
+func TestPortLimitCombineCustomProvinceForcedOr(t *testing.T) {
+	_, fake := setupPortProvTest(t)
+	installSampleDB(t)
+	scripts, restoreExec := captureNftApply(t, fake)
+	defer restoreExec()
+	fake.out["nft list chain inet filter script_input"] =
+		"\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\"\n"
+	fake.out["nft -a list chain inet filter script_input"] = fake.out["nft list chain inet filter script_input"]
+	if portLimitOrStored(443) || portLimitOr(443) {
+		t.Fatal("开始前不应是或模式")
+	}
+	warnings, err := setPortProvinces(443, []string{"广东"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(warnings, "；"), "满足其一") {
+		t.Fatalf("应提示已自动改为满足其一放行: %v", warnings)
+	}
+	if !portLimitOrStored(443) || !portLimitOr(443) {
+		t.Fatal("特定 IP + 地区限制应自动落盘为或模式")
+	}
+	sc := (*scripts)[len(*scripts)-1]
+	for _, want := range []string{
+		`fanout_prov_or_443`,
+		`ip saddr { 1.2.3.4 } tcp dport 443 accept comment "fanout_prov_443"`,
+	} {
+		if !strings.Contains(sc, want) {
+			t.Errorf("双设应走或模式规则，缺 %q:\n%s", want, sc)
+		}
+	}
+	// 试图切回「两个都满足」：直接报错，状态不变。
+	if _, err := setPortLimitCombine(443, true); !errors.Is(err, errCombineBothForbidden) {
+		t.Fatalf("双设时切两个都满足应报 errCombineBothForbidden，实际 %v", err)
+	}
+	if !portLimitOrStored(443) || !portLimitOr(443) {
+		t.Fatal("被拒后应保持或模式")
+	}
+	// 关闭地区限制后只剩特定 IP：可以正常切回两个都满足。
+	if _, err := setPortProvinces(443, nil); err != nil {
+		t.Fatal(err)
+	}
+	if portCombineForcedOr(443) {
+		t.Fatal("关闭地区限制后不再强制或模式")
+	}
+	fake.out["nft -a list chain inet filter script_input"] = fake.out["nft list chain inet filter script_input"]
+	if _, err := setPortLimitCombine(443, true); err != nil {
+		t.Fatalf("单开特定 IP 切回两个都满足应允许: %v", err)
+	}
+	if portLimitOrStored(443) || portLimitOr(443) {
+		t.Fatal("单开特定 IP 切回后应为与模式")
+	}
+}
+
+// 先开地区限制（nginx 网页端口）再通过 API 保存特定 IP：自动切 OR 并提示，
+// nginx geo 按或模式渲染；API 切「两个都满足」返回 400；只开一项不受影响。
+func TestPortLimitCombineCustomProvinceNginxAPI(t *testing.T) {
+	lp, fake := setupFwTest(t, "\t\ttcp dport 443 accept comment \"ScriptManaged\"\n",
+		"\t\ttcp dport 443 accept comment \"ScriptManaged\" # handle 7\n")
+	oldMinR, oldMinP, oldShrink := provinceDBMinRanges, provinceDBMinProvinces, provinceDBMaxShrinkPct
+	oldMinF := provinceDBMinForeignRanges
+	oldMinR6, oldMinF6 := provinceDBMinRangesV6, provinceDBMinForeignRangesV6
+	t.Cleanup(func() {
+		provinceDBMinRanges, provinceDBMinProvinces, provinceDBMaxShrinkPct = oldMinR, oldMinP, oldShrink
+		provinceDBMinForeignRanges = oldMinF
+		provinceDBMinRangesV6, provinceDBMinForeignRangesV6 = oldMinR6, oldMinF6
+		invalidateProvinceDBCache()
+	})
+	provinceDBMinRanges, provinceDBMinProvinces, provinceDBMinForeignRanges = 1, 1, 1
+	provinceDBMinRangesV6, provinceDBMinForeignRangesV6 = 1, 1
+	installSampleDB(t)
+	site := filepath.Join(lp.NginxConfDir, "panel.conf")
+	if err := os.WriteFile(site, []byte("server {\n    listen 443 ssl;\n    server_name x;\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fake.out["ss -tlnp"] = "LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:((\"nginx\",pid=1,fd=6))\n"
+	if !nginxListensOnPort(443) {
+		t.Skip("测试环境无法识别 nginx 监听 443")
+	}
+	if _, err := setPortProvinces(443, []string{"广东"}); err != nil {
+		t.Fatal(err)
+	}
+	if portLimitOrStored(443) {
+		t.Fatal("单开地区限制不该是或模式")
+	}
+	mux := newAdminMux()
+	code, out := callAPI(t, mux, http.MethodPost, "/api/firewall",
+		`{"action":"setip","port":443,"proto":"tcp","ip_mode":"custom","ips":"1.2.3.4"}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("setip 失败: %d %+v", code, out)
+	}
+	warn, _ := out["warning"].(string)
+	if !strings.Contains(warn, "满足其一") {
+		t.Fatalf("后开第二项应提示已自动改为满足其一: %q", warn)
+	}
+	if !portLimitOrStored(443) || !portLimitOr(443) {
+		t.Fatal("特定 IP + 地区限制应自动切为或模式")
+	}
+	geo, err := os.ReadFile(nginxProvinceGeoConfPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := string(geo)
+	for _, want := range []string{
+		`map "$fanout_prov_443:$fanout_custom_443" $fanout_allow_443 {`,
+		`map "$fanout_exempt_uri:$fanout_allow_443:1" $fanout_gate_443 {`,
+	} {
+		if !strings.Contains(gs, want) {
+			t.Errorf("双设 nginx geo 应按或模式渲染，缺 %q:\n%s", want, gs)
+		}
+	}
+	if strings.Contains(gs, `map "$fanout_exempt_uri:$fanout_prov_443:$fanout_custom_443" $fanout_gate_443`) {
+		t.Errorf("双设不应出现与模式门变量:\n%s", gs)
+	}
+	// API 再试图切「两个都满足」：400 + 中文提示，状态不变。
+	code, out = callAPI(t, mux, http.MethodPost, "/api/firewall",
+		`{"action":"setcombine","port":443,"both":true}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("双设切两个都满足应返回 400，实际 %d %+v", code, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "两个都满足") || !strings.Contains(msg, "满足其一") {
+		t.Fatalf("应给清晰中文提示: %q", msg)
+	}
+	if !portLimitOrStored(443) {
+		t.Fatal("被拒后应保持或模式")
+	}
+	// 关闭地区限制后只剩特定 IP：允许切回两个都满足。
+	if _, err := setPortProvinces(443, nil); err != nil {
+		t.Fatal(err)
+	}
+	code, out = callAPI(t, mux, http.MethodPost, "/api/firewall",
+		`{"action":"setcombine","port":443,"both":true}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("单开特定 IP 切两个都满足应允许: %d %+v", code, out)
+	}
+	if portLimitOrStored(443) || portLimitOr(443) {
+		t.Fatal("单开特定 IP 切回后应为与模式")
+	}
+}
+
+// 存量旧数据（两项都开但 or=false）按有效或口径渲染；对账补写为 true。
+func TestPortLimitCombineLegacyForcedOrNormalize(t *testing.T) {
+	_, fake := setupPortProvTest(t)
+	installSampleDB(t)
+	fake.out["nft list chain inet filter script_input"] =
+		"\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\"\n"
+	fake.out["nft -a list chain inet filter script_input"] = fake.out["nft list chain inet filter script_input"]
+	st := loadUserLimits()
+	st.PortProvinces = map[string][]string{"443": {"广东"}}
+	st.PortLimitOr = nil // 旧数据缺省 = 与
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if portLimitOrStored(443) {
+		t.Fatal("准备状态应无 port_limit_or")
+	}
+	if !portCombineForcedOr(443) || !portLimitOr(443) {
+		t.Fatal("存量双设应直接按有效或口径")
+	}
+	if got := orActiveProtos(443); len(got) != 1 || got[0] != "tcp" {
+		t.Fatalf("存量双设应按或协议渲染: %v", got)
+	}
+	normalizeForcedPortLimitOr()
+	if !portLimitOrStored(443) {
+		t.Fatal("对账应把存量双设补写为或模式")
 	}
 }

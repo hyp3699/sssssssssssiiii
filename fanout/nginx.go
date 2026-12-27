@@ -828,6 +828,10 @@ func nginxBlockFlags(lines []string, re *regexp.Regexp) (hasUpgrade, hasHost map
 // ensurePanelProxyKey 保证面板反代配置里带上 X-Fanout-Proxy 密钥（S3）：
 // 面板只采信 nginx 加上的这个头，客户端自带的 X-Forwarded-* 一律忽略。
 // 密钥每次启动换一个，这里把新密钥写进配置并重载 nginx。
+// 同时补上 X-Fanout-Orig-Real-IP $http_x_real_ip：nginx 的
+// proxy_set_header X-Real-IP $remote_addr 会把 Gcore CDN 原来的
+// X-Real-IP（真实客户端 IP）盖成边缘 IP，由这个内部头透传原始值，
+// 面板按 Gcore 段对端时读它（v1.10.0，见 panel_region.go）。
 // 没配面板反代就不动；密钥还没生成（Auth 未建好）也不动。
 // 扫描全部站点文件（见 panelSiteFiles），不只 fanout-panel.conf。
 func ensurePanelProxyKey() error {
@@ -836,19 +840,28 @@ func ensurePanelProxyKey() error {
 		return nil
 	}
 	want := "proxy_set_header X-Fanout-Proxy " + key + ";"
+	wantOrig := "proxy_set_header X-Fanout-Orig-Real-IP $http_x_real_ip;"
 	return patchPanelSiteFiles(func(blob []byte, re *regexp.Regexp) []byte {
-		if strings.Contains(string(blob), want) {
+		text := string(blob)
+		needKey := !strings.Contains(text, want)
+		needOrig := !strings.Contains(text, "X-Fanout-Orig-Real-IP")
+		if !needKey && !needOrig {
 			return nil
 		}
-		// 删掉旧密钥行（上次启动的），再在每个 proxy_pass 前插新密钥。
+		// 删掉旧密钥行（上次启动的），再在每个 proxy_pass 前插新密钥与透传头。
 		var out []string
-		for _, ln := range strings.Split(string(blob), "\n") {
-			if strings.Contains(ln, "X-Fanout-Proxy") {
+		for _, ln := range strings.Split(text, "\n") {
+			if needKey && strings.Contains(ln, "X-Fanout-Proxy") {
 				continue
 			}
 			if re.MatchString(ln) {
 				indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-				out = append(out, indent+want)
+				if needKey {
+					out = append(out, indent+want)
+				}
+				if needOrig {
+					out = append(out, indent+wantOrig)
+				}
 			}
 			out = append(out, ln)
 		}

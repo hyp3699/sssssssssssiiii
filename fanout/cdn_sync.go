@@ -230,18 +230,23 @@ func syncCDNIPs() *cdnSyncResult {
 	wg.Wait()
 	close(ch)
 	ok := map[string]cdnFetched{}
+	savedRanges := false
 	for f := range ch {
 		if f.err != nil {
 			res.Failed[f.key] = f.err.Error()
 		} else {
 			ok[f.key] = f
-			if f.key == "cloudflare" {
-				// 拉到的官方段顺手落盘，CDN 节点 trusted_source_peers
-				// 复用这份（见 cloudflareTrustedPeers）；nft 应用成败
-				// 不影响这份数据本身的对错，校验已在解析时做过。
-				_ = saveCloudflareRanges(f.v4, f.v6)
+			// 拉到的官方段顺手落盘：CF 段给 CDN 节点 trusted_source_peers
+			// 与面板/nginx 层真实 IP 还原，AWS/Gcore 段给面板/nginx 层
+			// 真实 IP 还原（见 cdn_edge.go）。nft 应用成败不影响这份数据
+			// 本身的对错，校验已在解析时做过。
+			if err := saveCDNVendorRanges(f.key, f.v4, f.v6); err == nil {
+				savedRanges = true
 			}
 		}
+	}
+	if savedRanges {
+		refreshNginxAfterCDNRanges()
 	}
 	if len(ok) > 0 {
 		if err := applyCDNSets(ok); err != nil {
@@ -375,48 +380,49 @@ func cloudflareRangesPath() string {
 	return filepath.Join(filepath.Dir(lp.CDNCountsFile), "cf-ip-ranges.json")
 }
 
-// saveCloudflareRanges 把拉到的官方段落盘（先严格校验，垃圾不落）。
+// saveCloudflareRanges 把拉到的 CF 官方段落盘（先严格校验，垃圾不落）
+// 并异步刷新 nginx 真实 IP 还原 / 判定 / 特定 IP 端口防火墙。
 func saveCloudflareRanges(v4, v6 []string) error {
-	cv4, err := validateCIDRs(v4, false)
-	if err != nil {
+	if err := saveCDNVendorRanges("cloudflare", v4, v6); err != nil {
 		return err
 	}
-	cv6, err := validateCIDRs(v6, true)
-	if err != nil {
-		return err
-	}
-	blob, err := json.MarshalIndent(cloudflareRangesFile{
-		FetchedAt: time.Now().Format(time.RFC3339),
-		IPv4:      cv4,
-		IPv6:      cv6,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := cloudflareRangesPath()
-	_ = os.MkdirAll(filepath.Dir(path), 0755)
-	if err := writeFileAtomic(path, append(blob, '\n'), 0644); err != nil {
-		return err
-	}
-	// CF 段更新了，nginx 真实 IP 还原配置跟着刷新
-	go func() {
-		if err := ensureNginxRealIP(); err != nil {
-			log.Printf("CF 段更新后刷新 nginx 真实 IP 还原配置失败: %v", err)
-		}
-		// 判定 geo 的可信对端段、stream/http 来源段、特定 IP 端口防火墙
-		// 「特定 IP ∪ CF 段」都跟着刷新。
-		if len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0 {
-			if err := syncNginxProvince(); err != nil {
-				log.Printf("CF 段更新后重建 nginx 层判定失败: %v", err)
-			}
-		}
-		for port, ips := range nginxCustomPorts() {
-			if err := ensureNginxCustomFirewall(port, ips); err != nil {
-				log.Printf("CF 段更新后刷新端口 %d 防火墙放行失败: %v", port, err)
-			}
-		}
-	}()
+	refreshNginxAfterCDNRanges()
 	return nil
+}
+
+// cdnRangeRefreshAfterSave CDN 段文件更新后是否后台刷新 nginx 配置。
+// 单测关掉（TestMain）：后台协程会在 TempDir 清理时写 nginx 目录。
+var cdnRangeRefreshAfterSave = true
+
+// refreshNginxAfterCDNRanges 三家任一家的段文件更新后，异步刷新 nginx
+// 真实 IP 还原片段、geo 判定（含 AWS/Gcore 段）、stream/http 来源段与
+// 特定 IP 端口防火墙「特定 IP ∪ 三家 CDN 段」。
+func refreshNginxAfterCDNRanges() {
+	if !cdnRangeRefreshAfterSave {
+		return
+	}
+	go refreshNginxAfterCDNRangesSync()
+}
+
+func refreshNginxAfterCDNRangesSync() {
+	if err := ensureNginxRealIP(); err != nil {
+		log.Printf("CDN 段更新后刷新 nginx 真实 IP 还原配置失败: %v", err)
+	}
+	if len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0 {
+		if err := syncNginxProvince(); err != nil {
+			log.Printf("CDN 段更新后重建 nginx 层判定失败: %v", err)
+		}
+	}
+	if len(nginxCustomPorts()) > 0 && haveCmd("nft") {
+		if err := ensureNginxCustomCDNSets(); err != nil {
+			log.Printf("CDN 段更新后补齐 nginx 特定 IP 端口 CDN 集合失败: %v", err)
+		}
+	}
+	for port, ips := range nginxCustomPorts() {
+		if err := ensureNginxCustomFirewall(port, ips); err != nil {
+			log.Printf("CDN 段更新后刷新端口 %d 防火墙放行失败: %v", port, err)
+		}
+	}
 }
 
 // loadCloudflareRanges 读落盘缓存；没有/坏了/比内置快照还旧都
@@ -446,12 +452,10 @@ func loadCloudflareRanges() (v4, v6 []string, fetchedAt time.Time, ok bool) {
 }
 
 // cloudflareTrustedPeers 返回 CDN 节点要下发的 peers（v4+v6）。
+// 统一走 cdn_edge.go 的段缓存（文件 mtime/size 缓存，坏缓存/比内置快照旧
+// 回退内置快照）。
 func cloudflareTrustedPeers() []string {
-	if v4, v6, _, ok := loadCloudflareRanges(); ok {
-		return append(v4, v6...)
-	}
-	out := append([]string{}, cloudflareRangesBuiltinV4...)
-	return append(out, cloudflareRangesBuiltinV6...)
+	return currentCFEdgeCIDRs()
 }
 
 // cloudflareRangesStale 缓存是否该刷新：没有可用缓存，或拉取
@@ -468,6 +472,81 @@ var cloudflareRefreshGate struct {
 	sync.Mutex
 	running     bool
 	lastAttempt time.Time
+}
+
+// cdnAuxRangesRefreshOnReconcile 分钟对账里是否后台刷新 AWS/Gcore 段
+// 文件。单测关掉（TestMain），避免后台协程干扰。
+var cdnAuxRangesRefreshOnReconcile = true
+
+// cdnAuxRangesInUse 有没有功能在用 AWS/Gcore 段（nginx 层判定、面板
+// 访问地区）。只开防火墙 CDN 集合限制不需要这份文件（nft 集合自己判）。
+func cdnAuxRangesInUse() bool {
+	if len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0 {
+		return true
+	}
+	return len(cleanProvinceNames(loadUserLimits().PanelProvinces)) > 0
+}
+
+// cdnAuxRangesStale AWS 或 Gcore 段文件还没有，或超过 24 小时没更新。
+func cdnAuxRangesStale(now time.Time) bool {
+	for _, key := range []string{"aws", "gcore"} {
+		e := cdnRangeFileCached(key)
+		if !e.ok || e.fetchedAt.IsZero() || now.Sub(e.fetchedAt) > 24*time.Hour {
+			return true
+		}
+	}
+	return false
+}
+
+var cdnAuxRefreshGate struct {
+	sync.Mutex
+	running     bool
+	lastAttempt time.Time
+}
+
+// maybeRefreshAuxCDNRanges AWS/Gcore 段文件缺失或过期时后台异步重拉
+// （复用 syncCDNIPs 同一套 fetchCDNVendor 数据源与严格校验）。单飞 + 失败
+// 后 1 小时内不重试，绝不挡对账本身；只在真有功能用得到时触发。
+func maybeRefreshAuxCDNRanges() {
+	if !cdnAuxRangesRefreshOnReconcile || !cdnAuxRangesInUse() {
+		return
+	}
+	now := time.Now()
+	if !cdnAuxRangesStale(now) {
+		return
+	}
+	cdnAuxRefreshGate.Lock()
+	if cdnAuxRefreshGate.running || now.Sub(cdnAuxRefreshGate.lastAttempt) < time.Hour {
+		cdnAuxRefreshGate.Unlock()
+		return
+	}
+	cdnAuxRefreshGate.running = true
+	cdnAuxRefreshGate.lastAttempt = now
+	cdnAuxRefreshGate.Unlock()
+	go func() {
+		defer func() {
+			cdnAuxRefreshGate.Lock()
+			cdnAuxRefreshGate.running = false
+			cdnAuxRefreshGate.Unlock()
+		}()
+		changed := false
+		for _, key := range []string{"aws", "gcore"} {
+			e := cdnRangeFileCached(key)
+			if e.ok && !e.fetchedAt.IsZero() && now.Sub(e.fetchedAt) <= 24*time.Hour {
+				continue
+			}
+			v4, v6, err := fetchCDNVendor(key)
+			if err != nil {
+				continue
+			}
+			if err := saveCDNVendorRanges(key, v4, v6); err == nil {
+				changed = true
+			}
+		}
+		if changed {
+			refreshNginxAfterCDNRanges()
+		}
+	}()
 }
 
 // maybeRefreshCloudflareRanges 缓存过期时后台异步重拉官方段。

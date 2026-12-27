@@ -211,3 +211,157 @@ func TestPanelRegionTunnelLoopbackTrust(t *testing.T) {
 		t.Fatalf("隧道回源广东应放行，实际 %d", rec.Code)
 	}
 }
+
+// ---- v1.10.0：三家 CDN 真实 IP 还原（面板层）----
+
+// 写入 AWS CloudFront / Gcore 测试段（CF 用内置快照）。
+func savePanelThreeCDNRanges(t *testing.T) {
+	t.Helper()
+	if err := saveCDNVendorRanges("aws", []string{"52.84.0.0/15"}, []string{"2600:9000::/28"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCDNVendorRanges("gcore", []string{"92.223.84.0/24"}, []string{"2a03:90c0:62::/72"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 造一个面板反代站点（决定是否配置 X-Fanout-Orig-Real-IP 透传头）。
+func withPanelOrigRealIPSite(t *testing.T, present bool) {
+	t.Helper()
+	dir := t.TempDir()
+	old := panelNginxConf
+	panelNginxConf = dir + "/fanout-panel.conf"
+	t.Cleanup(func() { panelNginxConf = old })
+	line := ""
+	if present {
+		line = "        proxy_set_header X-Fanout-Orig-Real-IP $http_x_real_ip;\n"
+	}
+	conf := "server {\n    listen 443 ssl;\n    location / {\n        proxy_pass http://127.0.0.1:8899;\n" + line + "    }\n}\n"
+	if err := os.WriteFile(panelNginxConf, []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// panelProxyReq 模拟经本机 nginx 可信反代（X-Fanout-Proxy 密钥 + nginx 写的
+// X-Real-IP = 对端）转给面板的请求。
+func panelProxyReq(a *Auth, peer string, extra map[string]string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:1000"
+	req.Header.Set("X-Fanout-Proxy", "test-proxy-key")
+	req.Header.Set("X-Real-IP", peer)
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	return req
+}
+
+func TestPanelRealIPThreeCDNs(t *testing.T) {
+	a := setupPanelRegionTest(t)
+	savePanelThreeCDNRanges(t)
+	cases := []struct {
+		name    string
+		peer    string
+		headers map[string]string
+		want    string
+	}{
+		{"CF 回源取 CF-Connecting-IP", "104.16.0.1", map[string]string{"CF-Connecting-IP": "1.0.0.5"}, "1.0.0.5"},
+		{"AWS 回源取 CloudFront-Viewer-Address（剥端口）", "52.84.0.1", map[string]string{"CloudFront-Viewer-Address": "1.0.0.5:56789"}, "1.0.0.5"},
+		{"AWS 回源 IPv6 Viewer-Address（剥端口）", "2600:9000::1", map[string]string{"CloudFront-Viewer-Address": "[240e:1::5]:443"}, "240e:1::5"},
+		{"AWS 回源无 Viewer-Address 取 XFF 最右非边缘", "52.84.0.1", map[string]string{"X-Forwarded-For": "2.0.0.9, 1.0.0.9, 52.84.0.1"}, "1.0.0.9"},
+		{"AWS 回源 Viewer-Address 垃圾值退回 XFF", "52.84.0.1", map[string]string{"CloudFront-Viewer-Address": "garbage", "X-Forwarded-For": "1.0.0.8, 52.84.0.1"}, "1.0.0.8"},
+		{"AWS 回源伪造 CF 头不认", "52.84.0.1", map[string]string{"CF-Connecting-IP": "1.0.0.5", "X-Forwarded-For": "5.0.0.9, 52.84.0.1"}, "5.0.0.9"},
+		{"Gcore 回源取透传的原始 X-Real-IP", "92.223.84.9", map[string]string{"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.6"}, "1.0.0.6"},
+		{"Gcore 回源无原始 X-Real-IP 取 XFF 最右非边缘", "92.223.84.9", map[string]string{"X-Real-IP": "92.223.84.9", "X-Forwarded-For": "1.0.0.7, 92.223.84.9"}, "1.0.0.7"},
+		{"Gcore 回源伪造 CF/Viewer 头不认", "92.223.84.9", map[string]string{"X-Real-IP": "92.223.84.9", "CF-Connecting-IP": "1.0.0.5", "CloudFront-Viewer-Address": "1.0.0.5:1", "X-Forwarded-For": "5.0.0.7, 92.223.84.9"}, "5.0.0.7"},
+		{"普通对端伪造其他所有头不认", "8.8.8.8", map[string]string{"CF-Connecting-IP": "1.0.0.5", "CloudFront-Viewer-Address": "1.0.0.5:1", "X-Fanout-Orig-Real-IP": "1.0.0.5", "X-Forwarded-For": "1.0.0.5"}, "8.8.8.8"},
+	}
+	withPanelOrigRealIPSite(t, true)
+	for _, c := range cases {
+		if got := panelRealIP(a, panelProxyReq(a, c.peer, c.headers)); got != c.want {
+			t.Errorf("%s: 得到 %q，期望 %q", c.name, got, c.want)
+		}
+	}
+}
+
+// 面板反代没配 X-Fanout-Orig-Real-IP 时，客户端经 Gcore 原样带进来的这个头不认。
+func TestPanelRealIPGcoreOrigHeaderRequiresNginxConfig(t *testing.T) {
+	a := setupPanelRegionTest(t)
+	savePanelThreeCDNRanges(t)
+	withPanelOrigRealIPSite(t, false)
+	// 没配透传头：伪造的 X-Fanout-Orig-Real-IP 不认，退回 XFF（境外）。
+	got := panelRealIP(a, panelProxyReq(a, "92.223.84.9", map[string]string{
+		"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.5", "X-Forwarded-For": "5.0.0.8, 92.223.84.9",
+	}))
+	if got != "5.0.0.8" {
+		t.Fatalf("未配透传头时不该采信 X-Fanout-Orig-Real-IP，得到 %q", got)
+	}
+	withPanelOrigRealIPSite(t, true)
+	got = panelRealIP(a, panelProxyReq(a, "92.223.84.9", map[string]string{
+		"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.5", "X-Forwarded-For": "5.0.0.8, 92.223.84.9",
+	}))
+	if got != "1.0.0.5" {
+		t.Fatalf("配了透传头应优先用原始 X-Real-IP，得到 %q", got)
+	}
+}
+
+// 直连面板（无 X-Fanout-Proxy 密钥）：伪造全部头不认，按连接对端（北京→403）。
+// 对端本文就是在 CDN 边缘段的直连请求（不经 nginx）：按该家头还原。
+func TestPanelRegionGateDirectSpoofAndDirectCDNEdge(t *testing.T) {
+	a := setupPanelRegionTest(t)
+	savePanelThreeCDNRanges(t)
+	spoof := map[string]string{
+		"CF-Connecting-IP": "1.0.0.5", "CloudFront-Viewer-Address": "1.0.0.5:1",
+		"X-Real-IP": "1.0.0.5", "X-Forwarded-For": "1.0.0.5", "X-Fanout-Orig-Real-IP": "1.0.0.5",
+	}
+	if rec := panelRegionReq(a, "/", "2.0.0.5:1000", spoof); rec.Code != 403 {
+		t.Fatalf("直连伪造全部 CDN 头必须仍按真实来源拒绝，实际 %d", rec.Code)
+	}
+	if rec := panelRegionReq(a, "/", "52.84.0.1:1000", map[string]string{"CloudFront-Viewer-Address": "1.0.0.5:1"}); rec.Code != 200 {
+		t.Fatalf("直连 AWS 边缘来源应按 Viewer-Address 还原（广东放行），实际 %d", rec.Code)
+	}
+	if rec := panelRegionReq(a, "/", "52.84.0.1:1000", map[string]string{"CloudFront-Viewer-Address": "2.0.0.5:1"}); rec.Code != 403 {
+		t.Fatalf("直连 AWS 边缘来源 Viewer-Address 北京应拒绝，实际 %d", rec.Code)
+	}
+	if rec := panelRegionReq(a, "/", "92.223.84.9:1000", map[string]string{"X-Real-IP": "1.0.0.6"}); rec.Code != 200 {
+		t.Fatalf("直连 Gcore 边缘来源应按 X-Real-IP 还原（广东放行），实际 %d", rec.Code)
+	}
+	if rec := panelRegionReq(a, "/", "92.223.84.9:1000", map[string]string{"X-Real-IP": "2.0.0.6"}); rec.Code != 403 {
+		t.Fatalf("直连 Gcore 边缘来源 X-Real-IP 北京应拒绝，实际 %d", rec.Code)
+	}
+}
+
+// 经 nginx 反代的三家 CDN 端到端：广东放行 / 北京境外拒绝。
+func TestPanelRegionGateThreeCDNsViaNginx(t *testing.T) {
+	a := setupPanelRegionTest(t)
+	savePanelThreeCDNRanges(t)
+	withPanelOrigRealIPSite(t, true)
+	via := func(peer string, extra map[string]string) map[string]string {
+		h := map[string]string{"X-Fanout-Proxy": "test-proxy-key", "X-Real-IP": peer}
+		for k, v := range extra {
+			h[k] = v
+		}
+		return h
+	}
+	cases := []struct {
+		name string
+		peer string
+		hdr  map[string]string
+		want int
+	}{
+		{"AWS 广东放行", "52.84.0.1", via("52.84.0.1", map[string]string{"CloudFront-Viewer-Address": "1.0.0.5:56789"}), 200},
+		{"AWS 北京拒绝", "52.84.0.1", via("52.84.0.1", map[string]string{"CloudFront-Viewer-Address": "2.0.0.5:56789"}), 403},
+		{"AWS IPv6 广东放行", "2600:9000::1", via("2600:9000::1", map[string]string{"CloudFront-Viewer-Address": "[240e:1::5]:443"}), 200},
+		{"AWS XFF 兑底广东放行", "52.84.0.1", via("52.84.0.1", map[string]string{"X-Forwarded-For": "2.0.0.9, 1.0.0.9, 52.84.0.1"}), 200},
+		{"AWS XFF 兑底境外拒绝", "52.84.0.1", via("52.84.0.1", map[string]string{"X-Forwarded-For": "5.0.0.9, 52.84.0.1"}), 403},
+		{"Gcore 透传原始 X-Real-IP 广东放行", "92.223.84.9", via("92.223.84.9", map[string]string{"X-Fanout-Orig-Real-IP": "1.0.0.6"}), 200},
+		{"Gcore 透传原始 X-Real-IP 北京拒绝", "92.223.84.9", via("92.223.84.9", map[string]string{"X-Fanout-Orig-Real-IP": "2.0.0.6"}), 403},
+		{"Gcore XFF 兑底广东放行", "92.223.84.9", via("92.223.84.9", map[string]string{"X-Forwarded-For": "1.0.0.7, 92.223.84.9"}), 200},
+		{"Gcore 伪造 CF 头不认", "92.223.84.9", via("92.223.84.9", map[string]string{"CF-Connecting-IP": "1.0.0.5", "X-Forwarded-For": "5.0.0.7, 92.223.84.9"}), 403},
+	}
+	for _, c := range cases {
+		if rec := panelRegionReq(a, "/", "127.0.0.1:1000", c.hdr); rec.Code != c.want {
+			t.Errorf("%s: 状态 %d，期望 %d", c.name, rec.Code, c.want)
+		}
+	}
+	_ = via
+}

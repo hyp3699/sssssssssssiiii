@@ -65,10 +65,12 @@ func TestSetCustomIPNginxPort(t *testing.T) {
 	if got := portCustomIPsOf(443); len(got) != 1 || got[0] != "1.2.3.4" {
 		t.Errorf("状态未落盘: %v", got)
 	}
-	// v1.9.9：防火墙只放「特定 IP ∪ CF 段」，不再改成不限制放行
+	// v1.9.9：防火墙只放「特定 IP ∪ CDN 回源段」（v1.10.0 起三家用 nft 集合），不再改成不限制放行
 	if !fake.has("nft add rule inet filter script_input ip saddr 1.2.3.4 tcp dport 443 accept") ||
-		!fake.has("nft add rule inet filter script_input ip saddr 104.16.0.0/13 tcp dport 443 accept") {
-		t.Errorf("nginx 端口防火墙应写特定 IP ∪ CF 段: %v", fake.calls)
+		!fake.has("nft add rule inet filter script_input ip saddr @cf_ipv4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr @aws_ipv4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr @gcore_ipv4 tcp dport 443 accept") {
+		t.Errorf("nginx 端口防火墙应写特定 IP ∪ 三家 CDN 集合: %v", fake.calls)
 	}
 	if fake.has("nft add rule inet filter script_input tcp dport 443 accept") {
 		t.Errorf("nginx 端口防火墙不应改成不限制放行: %v", fake.calls)

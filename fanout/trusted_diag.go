@@ -24,34 +24,13 @@ import (
 )
 
 const (
-	connLogCFEdgeHint   = "⚠ 来源是 Cloudflare 边缘 IP，真实 IP 未还原（节点未下发 CF-Connecting-IP 还原或内核不支持）"
-	connLogLoopbackHint = "⚠ 来源是本机回环地址，真实 IP 未还原（节点前面有本机反代 / 隧道但未识别为隧道节点，面板不对非隧道节点采信回环转来的头）"
+	connLogCFEdgeHint    = "⚠ 来源是 Cloudflare 边缘 IP，真实 IP 未还原（节点未下发 CF-Connecting-IP 还原或内核不支持）"
+	connLogAWSEdgeHint   = "⚠ 来源是 AWS CloudFront 边缘 IP，真实 IP 未还原（当前 sing-box 内核单头模式不解析带端口的 CloudFront-Viewer-Address，节点只能认 Cloudflare 的 CF-Connecting-IP）"
+	connLogGcoreEdgeHint = "⚠ 来源是 Gcore 边缘 IP，真实 IP 未还原（当前 sing-box 内核单头模式只认 CF-Connecting-IP，节点侧暂不能按 Gcore 的 X-Real-IP 还原）"
+	connLogLoopbackHint  = "⚠ 来源是本机回环地址，真实 IP 未还原（节点前面有本机反代 / 隧道但未识别为隧道节点，面板不对非隧道节点采信回环转来的头）"
 	// proxyEdgeSeenWindow 边缘来源证据保留多久。
 	proxyEdgeSeenWindow = time.Hour
 )
-
-var cfEdgeCache struct {
-	sync.Mutex
-	at       time.Time
-	prefixes []netip.Prefix
-}
-
-// cfEdgePrefixes 解析好的 Cloudflare 官方段，10 分钟重读一次缓存文件。
-func cfEdgePrefixes() []netip.Prefix {
-	cfEdgeCache.Lock()
-	defer cfEdgeCache.Unlock()
-	if cfEdgeCache.prefixes != nil && time.Since(cfEdgeCache.at) < 10*time.Minute {
-		return cfEdgeCache.prefixes
-	}
-	var out []netip.Prefix
-	for _, s := range cloudflareTrustedPeers() {
-		if p, err := netip.ParsePrefix(strings.TrimSpace(s)); err == nil {
-			out = append(out, p.Masked())
-		}
-	}
-	cfEdgeCache.prefixes, cfEdgeCache.at = out, time.Now()
-	return out
-}
 
 // parseSourceIP 认日志/clash_api 里的来源（可带 [] 或 IPv4 映射）。
 func parseSourceIP(ip string) (netip.Addr, bool) {
@@ -66,19 +45,8 @@ func parseSourceIP(ip string) (netip.Addr, bool) {
 	return a.Unmap(), true
 }
 
-// isCloudflareEdgeIP 来源是不是 Cloudflare 官方段内的边缘地址。
-func isCloudflareEdgeIP(ip string) bool {
-	a, ok := parseSourceIP(ip)
-	if !ok {
-		return false
-	}
-	for _, p := range cfEdgePrefixes() {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
-}
+// （isCloudflareEdgeIP / isCloudFrontEdgeIP / isGcoreEdgeIP / isAnyCDNEdgeIP
+// 统一在 cdn_edge.go，三家段都走同一份 mtime/size 缓存。）
 
 func isLoopbackSourceIP(ip string) bool {
 	a, ok := parseSourceIP(ip)
@@ -122,8 +90,13 @@ func connLogTunnelCached(file string, now time.Time) bool {
 // connLogSourceHint 来源 IP 说明真实 IP 没还原时给日志行追加的提示（空 = 不提示）。
 // file 是该节点入站文件名（判是不是隧道节点用）。
 func connLogSourceHint(ip, file string, now time.Time) string {
-	if isCloudflareEdgeIP(ip) {
+	switch cdnEdgeVendorOf(ip) {
+	case "cloudflare":
 		return " " + connLogCFEdgeHint
+	case "aws":
+		return " " + connLogAWSEdgeHint
+	case "gcore":
+		return " " + connLogGcoreEdgeHint
 	}
 	if isLoopbackSourceIP(ip) && file != "" && !connLogTunnelCached(file, now) {
 		return " " + connLogLoopbackHint
@@ -135,12 +108,12 @@ func connLogSourceHint(ip, file string, now time.Time) string {
 
 var proxyEdgeSeen struct {
 	sync.Mutex
-	m map[string]time.Time // 入站 tag → 最近一次见到 Cloudflare 边缘来源
+	m map[string]time.Time // 入站 tag → 最近一次见到 CDN 边缘来源
 }
 
-// noteProxyEdgeSource 记一条来源（不是 CF 边缘就什么都不做）。
+// noteProxyEdgeSource 记一条来源（三家 CDN 边缘都不是就什么都不做）。
 func noteProxyEdgeSource(tag, ip string, now time.Time) {
-	if tag == "" || !isCloudflareEdgeIP(ip) {
+	if tag == "" || !isAnyCDNEdgeIP(ip) {
 		return
 	}
 	proxyEdgeSeen.Lock()

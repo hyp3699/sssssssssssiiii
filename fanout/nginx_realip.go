@@ -8,9 +8,20 @@ package main
 //
 // nginx 层判定：端口上是 nginx http 站点时，地区/特定 IP 限制走 nginx
 // 判定（geo 按真实客户端 IP 查省份 CIDR / 特定 IP），套 CDN 也能判；
-// 非 nginx 端口保持 nftables 判定。真实客户端 IP 只在原始对端是 CF
-// 官方段时采信 CF-Connecting-IP；回环对端只对本机确有 cloudflared
-// 隧道回源的端口采信（tunnel_ports.go），其余回环按豁免段处理。
+// 非 nginx 端口保持 nftables 判定。真实客户端 IP 按对端所属厂商还原
+// （v1.10.0 起支持三家 CDN，统一口径见 cdn_edge.go）：
+//   - 对端在 Cloudflare 官方段 → CF-Connecting-IP；
+//   - 对端在 AWS CloudFront 回源段 → CloudFront-Viewer-Address 剥 :port，
+//     没有/无效 → X-Forwarded-For 最右一个合法非边缘 IP；
+//   - 对端在 Gcore 段 → X-Real-IP，没有/无效 → XFF 最右合法非边缘 IP；
+//   - 其余对端（直连）→ $remote_addr，各种头一概不采信；
+//   - 回环对端只对本机确有 cloudflared 隧道回源的端口采信 CF-Connecting-IP
+//     （tunnel_ports.go），其余回环按豁免段处理。
+// 对端归属按原始对端 $fanout_peer_ip（真实连接对端 / SNI 后端 PROXY 源）
+// 判定，所以 server 级 real_ip 已把 CF 的 $remote_addr 还原成客户端 IP
+// 时也不会误判厂商。server 级 fanout-real-ip-cf.conf 只信任 CF 段
+// （nginx 单 server 块只能有一个 real_ip_header），AWS/Gcore 的还原由
+// 这里的 map + geo 完成，绝不写第二个 real_ip_header。
 // 每个端口合成一个门变量 $fanout_gate_<端口>（与/或组合、判定豁免
 // 路径 /_fo/rev、/sub-json/、/sub-warp/、/.well-known/acme-challenge/
 // 都在 geo 文件里算好），判定行只有一句 if。443 SNI 分流时不经 http
@@ -266,7 +277,7 @@ func customGeoVar(port int) string   { return "fanout_custom_" + strconv.Itoa(po
 
 // nginxCustomPorts nginx 网页端口的「特定 IP」限制（状态
 // port_custom_ips）：套 CDN 时防火墙看到边缘 IP，特定 IP 只能在
-// nginx 层按还原的真实 IP 判定，防火墙只放「特定 IP ∪ CF 段」（v1.9.9）。
+// nginx 层按还原的真实 IP 判定，防火墙只放「特定 IP ∪ 三家 CDN 段」（v1.9.9 起 CF，v1.10.0 三家）。
 func nginxCustomPorts() map[int][]string {
 	out := map[int][]string{}
 	for ps, ips := range loadUserLimits().PortCustomIPs {
@@ -465,16 +476,20 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 	}
 	var b strings.Builder
 	b.WriteString("# fanout 生成：端口地区限制（nginx 判定），按还原后的真实 IP 查省份。勿手改。\n")
-	// 判定用真实客户端 IP $fanout_client_ip：对端在 CF 官方段（直连
-	// CF 回源、SNI 后端经 PROXY 头还原出的边缘 IP）时采信
-	// CF-Connecting-IP，其余用 $remote_addr。直连伪造 CF 头对端不在
-	// 可信段，不认。回环对端只在本机确有 cloudflared 隧道回源到该端口
-	// 时采信（$fanout_client_ip_tun），否则按回环本身（豁免段）处理：
-	// 本机进程/代理用户经 direct 出站连回环带的 CF 头不认。
+	// 判定用真实客户端 IP $fanout_client_ip（三家 CDN 统一口径，严格按对端
+	// 所属厂商选头）：
+	//   - $fanout_peer_trusted：$remote_addr 在 CF 段（直连 CF 回源、SNI 后端
+	//     经 PROXY 头还原出的边缘 IP）→ 采信 CF-Connecting-IP；
+	//   - $fanout_peer_aws / $fanout_peer_gcore：原始对端 $fanout_peer_ip 在
+	//     AWS CloudFront / Gcore 段 → 按 CloudFront-Viewer-Address（剥端口，
+	//     XFF 兜底）/ X-Real-IP（XFF 兜底）还原；
+	//   - 其余直连对端一律用 $remote_addr（伪造头不认）。
+	// 回环对端只在本机确有 cloudflared 隧道回源到该端口时采信 CF 头
+	// （$fanout_client_ip_tun），否则按回环本身（豁免段）处理。
 	// 来源判定用原始对端 $fanout_peer_ip。
 	b.WriteString("geo $remote_addr $fanout_peer_trusted {\n    default 0;\n")
 	seenCF := map[string]bool{}
-	for _, cidr := range cloudflareTrustedPeers() {
+	for _, cidr := range currentCFEdgeCIDRs() {
 		if seenCF[cidr] || !validIPOrCIDR(cidr) {
 			continue
 		}
@@ -482,12 +497,47 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		fmt.Fprintf(&b, "    %s 1;\n", cidr)
 	}
 	b.WriteString("}\n")
-	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $remote_addr;\n}\n")
+	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_cf_ip {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
 	if anyTunnel {
 		b.WriteString("geo $remote_addr $fanout_peer_lo {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n}\n")
 		b.WriteString("map \"$fanout_peer_trusted$fanout_peer_lo:$http_cf_connecting_ip\" $fanout_client_ip_tun {\n    \"~^(10|01):(.+)$\" $2;\n    default $remote_addr;\n}\n")
 	}
 	b.WriteString("map $realip_remote_addr $fanout_peer_ip {\n    \"\" $remote_addr;\n    \"~^127\\.\" $remote_addr;\n    \"~^::1$\" $remote_addr;\n    default $realip_remote_addr;\n}\n")
+	// AWS CloudFront：原始对端在 AWS 段 → CloudFront-Viewer-Address（剥
+	// :port / [IPv6]:port）→ 否则 XFF 最右一个合法非边缘 IP。
+	b.WriteString("geo $fanout_peer_ip $fanout_peer_aws {\n    default 0;\n")
+	seenAWS := map[string]bool{}
+	for _, cidr := range currentAWSEdgeCIDRs() {
+		if seenAWS[cidr] || !validIPOrCIDR(cidr) {
+			continue
+		}
+		seenAWS[cidr] = true
+		fmt.Fprintf(&b, "    %s 1;\n", cidr)
+	}
+	b.WriteString("}\n")
+	// Gcore：原始对端在 Gcore 段 → X-Real-IP → 否则 XFF 最右合法非边缘 IP。
+	b.WriteString("geo $fanout_peer_ip $fanout_peer_gcore {\n    default 0;\n")
+	seenGcore := map[string]bool{}
+	for _, cidr := range currentGcoreEdgeCIDRs() {
+		if seenGcore[cidr] || !validIPOrCIDR(cidr) {
+			continue
+		}
+		seenGcore[cidr] = true
+		fmt.Fprintf(&b, "    %s 1;\n", cidr)
+	}
+	b.WriteString("}\n")
+	b.WriteString("map $http_cloudfront_viewer_address $fanout_cfva_ip {\n" +
+		"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3}):[0-9]+$\" $1;\n" +
+		"    \"~^\\[([0-9a-fA-F:]+)\\]:[0-9]+$\" $1;\n" +
+		"    default \"\";\n}\n")
+	b.WriteString("map $http_x_forwarded_for $fanout_xff_last {\n    \"~([^,\\s]+)\\s*$\" $1;\n    default \"\";\n}\n")
+	b.WriteString("map \"$fanout_peer_aws:$fanout_cfva_ip\" $fanout_aws_cfva {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
+	b.WriteString("map \"$fanout_aws_cfva:$fanout_xff_last\" $fanout_aws_ip {\n    \"~^:(.+)$\" $1;\n    default $fanout_aws_cfva;\n}\n")
+	b.WriteString("map \"$fanout_peer_gcore:$http_x_real_ip\" $fanout_gcore_xri {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
+	b.WriteString("map \"$fanout_gcore_xri:$fanout_xff_last\" $fanout_gcore_ip {\n    \"~^:(.+)$\" $1;\n    default $fanout_gcore_xri;\n}\n")
+	b.WriteString("map $fanout_gcore_ip $fanout_cdn_after_gcore {\n    \"\" $remote_addr;\n    default $fanout_gcore_ip;\n}\n")
+	b.WriteString("map $fanout_aws_ip $fanout_cdn_after_aws {\n    \"\" $fanout_cdn_after_gcore;\n    default $fanout_aws_ip;\n}\n")
+	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $fanout_cdn_after_aws;\n}\n")
 	b.WriteString("map $uri $fanout_exempt_uri {\n    default 0;\n")
 	for _, re := range nginxJudgeExemptURIs {
 		fmt.Fprintf(&b, "    \"%s\" 1;\n", re)
@@ -710,7 +760,7 @@ func syncNginxProvinceLocked() ([]string, error) {
 		}
 	}
 	if (len(ports) > 0 || len(custom) > 0) && nginxHasForeignRealIPHeader() {
-		warnings = append(warnings, "nginx 主配置或站点里有别的 real_ip_header：fanout 判定按原始对端是否在 CF 段采信 CF-Connecting-IP，那份配置若把来源改成别的头，判定可能不准，请检查")
+		warnings = append(warnings, "nginx 主配置或站点里有别的 real_ip_header：fanout 判定按原始对端是否在 Cloudflare / AWS CloudFront / Gcore 段采信对应厂商的头，那份配置若把来源改成别的头，判定可能不准，请检查")
 	}
 	type change struct {
 		path string
@@ -842,24 +892,6 @@ func portCustomRuleScriptManaged(port int) bool {
 	return false
 }
 
-// nginxCustomFirewallIPs nginx 网页端口特定 IP 限制的防火墙 TCP 放行
-// 来源：特定 IP ∪ Cloudflare 官方回源段（v1.9.9；以前改成不限制放行，
-// 443 对全网开放，SNI 分流时 Reality/无 SNI 直连完全不受限）。CF 段
-// 进来的回源由 nginx 层按 CF-Connecting-IP 判，其余来源防火墙先挡。
-func nginxCustomFirewallIPs(ips []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, ip := range append(append([]string{}, ips...), cloudflareTrustedPeers()...) {
-		ip = strings.TrimSpace(ip)
-		if ip == "" || seen[ip] || !validIPOrCIDR(ip) {
-			continue
-		}
-		seen[ip] = true
-		out = append(out, ip)
-	}
-	return out
-}
-
 // nftAddrKey 把 IP/CIDR 规范成 nft 列规则时的写法（小写、压缩 IPv6、
 // 网络地址、/32 与 /128 省略），用来比对状态与内核规则。用户填的
 // 「2001:DB8::1」「1.2.3.4/32」「10.0.0.5/24」nft 显示成
@@ -880,38 +912,145 @@ func nftAddrKey(s string) string {
 	return strings.ToLower(s)
 }
 
-// nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好「特定 IP ∪ CF 段」。
-func nginxCustomFirewallInSync(port int, ips []string) bool {
-	want := map[string]bool{}
-	for _, ip := range nginxCustomFirewallIPs(ips) {
-		want[nftAddrKey(ip)] = true
-	}
-	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
-		if ap.Port != port || !ap.TCP {
+// nginxCustomFirewallSpecs nginx 网页端口特定 IP 限制的防火墙 TCP 放行
+// 规则原文：特定 IP 逐个写 ip/ip6 saddr，三家 CDN 回源段（Cloudflare /
+// AWS CloudFront / Gcore）用 nft 集合引用（@cf_ipv4 等 6 个集合）。
+// Gcore 公开段是上千个 /32，逐个展开成规则会把 nft 规则数打爆（每条规则
+// 逐包线性匹配），必须走集合；集合内容由 syncCDNIPs / 后台刷新同步。
+func nginxCustomFirewallSpecs(port int, ips []string) []string {
+	base := "tcp dport " + strconv.Itoa(port)
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" || !validIPOrCIDR(ip) {
 			continue
 		}
-		if ap.TCPIP.Mode != ipModeCustom {
-			return false
+		canon := nftAddrKey(ip)
+		if seen[canon] {
+			continue
 		}
-		got := map[string]bool{}
-		for _, ip := range strings.Fields(ap.TCPIP.Detail) {
-			got[nftAddrKey(ip)] = true
+		seen[canon] = true
+		if strings.Contains(canon, ":") {
+			out = append(out, "ip6 saddr "+canon+" "+base)
+		} else {
+			out = append(out, "ip saddr "+canon+" "+base)
 		}
-		if len(got) != len(want) {
-			return false
-		}
-		for ip := range want {
-			if !got[ip] {
-				return false
-			}
-		}
-		return true
 	}
-	return false
+	for _, v := range cdnVendors {
+		out = append(out, "ip saddr @"+v.set4+" "+base)
+		out = append(out, "ip6 saddr @"+v.set6+" "+base)
+	}
+	return out
+}
+
+// cdnVendorCIDRsByFamily 某家厂商当前边沿段按族拆开（v4/v6）。
+func cdnVendorCIDRsByFamily(key string) [2][]string {
+	cidrs, _ := cdnVendorEdgeRanges(key)
+	var out [2][]string
+	for _, c := range cidrs {
+		if strings.Contains(c, ":") {
+			out[1] = append(out[1], c)
+		} else {
+			out[0] = append(out[0], c)
+		}
+	}
+	return out
+}
+
+// ensureNginxCustomCDNSets 确保 6 个 CDN nft 集合存在；某个厂商的集合还是空
+// 的（还没点过「仅 CDN IP」同步）时用当前段（CF 内置快照 / 已同步文件）
+// 补上，保证特定 IP 端口的「特定 IP ∪ 三家 CDN 段」防火墙放行可用。
+func ensureNginxCustomCDNSets() error {
+	if err := ensureCDNSets(); err != nil {
+		return err
+	}
+	ok := map[string]cdnFetched{}
+	for _, v := range cdnVendors {
+		if len(cdnSetElements(v.set4)) > 0 && len(cdnSetElements(v.set6)) > 0 {
+			continue
+		}
+		fams := cdnVendorCIDRsByFamily(v.key)
+		if len(fams[0]) == 0 || len(fams[1]) == 0 {
+			continue
+		}
+		ok[v.key] = cdnFetched{key: v.key, v4: fams[0], v6: fams[1]}
+	}
+	if len(ok) == 0 {
+		return nil
+	}
+	return applyCDNSets(ok)
+}
+
+// nginxCustomFirewallSpecKey 规则原文归一化空白（比较用）。
+func nginxCustomFirewallSpecKey(spec string) string {
+	return strings.Join(strings.Fields(spec), " ")
+}
+
+// nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好「特定 IP ∪ 三家 CDN 集合」。
+func nginxCustomFirewallInSync(port int, ips []string) bool {
+	want := map[string]bool{}
+	for _, s := range nginxCustomFirewallSpecs(port, ips) {
+		want[nginxCustomFirewallSpecKey(s)] = true
+	}
+	got := map[string]bool{}
+	for _, line := range strings.Split(nftChain("inet filter script_input"), "\n") {
+		p, proto, _, spec, ok := parseAcceptRule(line)
+		if !ok || p != port || proto != "tcp" {
+			continue
+		}
+		got[nginxCustomFirewallSpecKey(spec)] = true
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	for s := range want {
+		if !got[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// applyNginxCustomFirewall 把端口 TCP 放行规则重写成「特定 IP ∪ 三家 CDN
+// 集合」（先删旧规则再写，失败回滚到操作前）。
+func applyNginxCustomFirewall(port int, ips []string) error {
+	if !haveCmd("nft") {
+		return fmt.Errorf("没有 nft 命令，无法放行端口")
+	}
+	if err := ensureNftBase(); err != nil {
+		return err
+	}
+	if err := ensureNginxCustomCDNSets(); err != nil {
+		return err
+	}
+	specs := nginxCustomFirewallSpecs(port, ips)
+	prev, err := deletePortProtoRules(port, "tcp")
+	if err != nil {
+		restoreSpecs(prev)
+		_ = saveNftRules()
+		return err
+	}
+	rollback := func() {
+		_, _ = deletePortProtoRules(port, "tcp")
+		restoreSpecs(prev)
+		_ = saveNftRules()
+	}
+	for _, spec := range specs {
+		if err := nftAddSpec(spec); err != nil {
+			rollback()
+			return err
+		}
+	}
+	if err := saveNftRules(); err != nil {
+		rollback()
+		return fmt.Errorf("保存 nft 规则失败，已回滚: %w", err)
+	}
+	return nil
 }
 
 // ensureNginxCustomFirewall 把 nginx 特定 IP 端口的防火墙 TCP 放行对成
-// 「特定 IP ∪ CF 段」（放行被外部删掉时补回、CF 段刷新后跟上）。
+// 「特定 IP ∪ 三家 CDN 集合」（放行被外部删掉时补回、CDN 段刷新后跟上）。
 // 对账在保存锁外跑：动手前再读一次状态，用户刚改/清了该端口特定 IP
 // 就不拿旧列表覆盖（否则清除后防火墙被写回旧白名单、状态已空没人再对）。
 func ensureNginxCustomFirewall(port int, ips []string) error {
@@ -921,8 +1060,7 @@ func ensureNginxCustomFirewall(port int, ips []string) error {
 	if cur := portCustomIPsOf(port); !sameStringSet(cur, ips) {
 		return nil
 	}
-	_, err := allowPortIPSync(port, "tcp", ipModeCustom, nginxCustomFirewallIPs(ips), nil)
-	return err
+	return applyNginxCustomFirewall(port, ips)
 }
 
 func sameStringSet(a, b []string) bool {
@@ -1012,7 +1150,7 @@ func portHasCDNSources(port int) bool {
 	}
 	for _, n := range names {
 		for _, ip := range lookupHostIPs(n) {
-			if a, err := netip.ParseAddr(ip); err == nil && isCloudflareEdgeIP(a.Unmap().String()) {
+			if a, err := netip.ParseAddr(ip); err == nil && isAnyCDNEdgeIP(a.Unmap().String()) {
 				return true
 			}
 		}
@@ -1066,7 +1204,7 @@ func migrateNginxPortLimits() {
 
 // migrateNginxCustomIPsOnce 旧 nft 特定 IP 白名单一次性迁移：只迁
 // 面板/脚本写的（ScriptManaged）、端口确有 CDN 回源的；迁移后防火墙
-// 保持「特定 IP ∪ CF 段」，不再改成不限制。做完写标记，以后脚本再写
+// 保持「特定 IP ∪ 三家 CDN 段」，不再改成不限制。做完写标记，以后脚本再写
 // 的白名单不动（尊重用户在 SSH 菜单里的选择）。有端口因 443 stream
 // 判定未就绪或迁移失败而推迟时不写标记，下次对账再试。调用方持
 // portProvMu。
@@ -1111,10 +1249,10 @@ func migrateNginxCustomIPsOnce(streamOK bool) {
 		if err := ensureNginxCustomFirewall(port, ips); err != nil {
 			// 状态与 nginx 判定已生效，旧 saddr 规则还在（CF 回源暂被挡，
 			// fail-closed 不放大放行面）；分钟对账 ensureNginxCustomFirewall 再试。
-			log.Printf("端口 %d 特定 IP 已迁移 nginx 判定，但防火墙改「特定 IP ∪ CF 段」失败: %v", port, err)
+			log.Printf("端口 %d 特定 IP 已迁移 nginx 判定，但防火墙改「特定 IP ∪ 三家 CDN 段」失败: %v", port, err)
 			continue
 		}
-		log.Printf("端口 %d 特定 IP 已迁移为 nginx 层判定（防火墙保留特定 IP ∪ CF 段）", port)
+		log.Printf("端口 %d 特定 IP 已迁移为 nginx 层判定（防火墙保留特定 IP ∪ 三家 CDN 段）", port)
 	}
 	if !deferred {
 		_ = os.MkdirAll(filepath.Dir(nginxCustomMigratedMarker()), 0755)

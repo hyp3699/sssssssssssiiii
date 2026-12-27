@@ -15,18 +15,8 @@ func TestNginxCustomFirewallInSyncNormalizes(t *testing.T) {
 	state := []string{"2001:DB8::1", "1.2.3.4/32", "10.0.0.5/24", "2001:0db8:0:1::/64"}
 	shown := []string{"2001:db8::1", "1.2.3.4", "10.0.0.0/24", "2001:db8:0:1::/64"}
 	var rules strings.Builder
-	write := func(ip string) {
-		fam := "ip"
-		if strings.Contains(ip, ":") {
-			fam = "ip6"
-		}
-		rules.WriteString("\t\t" + fam + " saddr " + ip + " tcp dport 443 accept comment \"ScriptManaged\"\n")
-	}
-	for _, ip := range shown {
-		write(ip)
-	}
-	for _, ip := range cloudflareTrustedPeers() {
-		write(nftAddrKey(ip))
+	for _, spec := range nginxCustomFirewallSpecs(443, shown) {
+		rules.WriteString("\t\t" + spec + " accept comment \"ScriptManaged\"\n")
 	}
 	_, fake := setupFwTest(t, rules.String(), rules.String())
 	if !nginxCustomFirewallInSync(443, state) {

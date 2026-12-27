@@ -9,6 +9,26 @@ package main
 // trusted_source_peers=[对端网段]：只有对端落在 peers 内才采信
 // 头值。
 //
+// 内核兼容结论（v1.10.0 复查 trusted-xff/source/common/trustedsource）：
+// 已发布内核的 trusted_source_header 只能写一个头名，且头值必须是单个纯
+// IP（netip.ParseAddr）：带列表、带端口的写法一律回退到 TCP 对端；
+// header 模式下 X-Forwarded-For 完全不看；trusted_source_peers 只决定
+// 哪些对端可以声称这个头。所以节点层（sing-box 带宽限制的省份/设备
+// 门控）当前只能这样分配：
+//   - Cloudflare：CF-Connecting-IP 是单 IP，现有下发完全可用；
+//   - Gcore：X-Real-IP 也是单 IP，但同一节点/同一个头字段只能填一个
+//     头名，面板无法对未知节点自动判定它到底套了哪家 CDN，保持现有
+//     CF-Connecting-IP 不变（不盲目改头名，不会把 Gcore 节点搞坏）；
+//   - AWS CloudFront：CloudFront-Viewer-Address 是 "IP:port" /
+//     "[IPv6]:port"，当前内核 ParseAddr 解析失败会直接回退到边缘对端，
+//     单头模式也不看 X-Forwarded-For，因此现有内核无法在节点层还原；
+//     需后续重编内核（支持剥端口或第二可信头）才能支持。
+// 绝不能把 AWS/Gcore 段加进 CF-Connecting-IP 的 peers：CloudFront /
+// Gcore 回源会把客户端自带的 CF-Connecting-IP 原样转进来，加进去就等于
+// 直连伪造有效。面板访问地区、nginx 层端口判定与防火墙已在 v1.10.0
+// 支持三家 CDN 真实 IP 还原（见 cdn_edge.go / panel_region.go /
+// nginx_realip.go）。
+//
 // v1.8.9 起新内核下 peers=Cloudflare 官方段（cloudflareTrustedPeers）
 // 发给「每一个」传输带得了字段的节点（http/ws/grpc/httpupgrade/
 // xhttp transport 与 naive，nodeTrustedSourceCapable），不再只认
@@ -113,6 +133,9 @@ var trustedLoopbackPeers = []string{"127.0.0.1/32", "::1/128"}
 // Cloudflare 官方段（不看 CDN 识别，见文件头），识别为隧道的
 // 再并上回环。传输带不带得了由 applyTrustedSource 按入站文档逐个
 // 判（tcp/reality 等入站上什么都不写）。
+// 不并 AWS/Gcore 段：单头模式头名固定是 CF-Connecting-IP，CloudFront /
+// Gcore 转发客户端自带的 CF-Connecting-IP 时会被直接采信（伪造漏洞）；
+// 节点层三家支持限制见文件头。
 func nodeTrustedPeers(n *node) []string {
 	var peers []string
 	seen := map[string]bool{}

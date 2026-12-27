@@ -26,18 +26,59 @@ package main
 // 规则；SSH 菜单清除限制时开关状态与或规则一并清掉。
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// portLimitOr 该端口是否或模式（开关「两个都满足」关闭）。
-func portLimitOr(port int) bool {
+// errCombineBothForbidden 同时启用特定 IP 与地区限制时不允许「两个都满足」
+// （与模式）。用户明确要求：这种组合只允许「满足其一放行」（或模式）。
+var errCombineBothForbidden = errors.New("同时开启特定 IP 与地区限制时，不能启用「两个都满足」，请改为满足其一或先关闭其中一项")
+
+// combineAutoOrWarnText 后开启第二项限制时自动切回或模式的提示文案。
+const combineAutoOrWarnText = "该端口同时启用了特定 IP 与地区限制，不能用「两个都满足」，已自动改为「满足其一放行」"
+
+// portLimitOrStored 状态文件里实际存的开关（true = 或模式）。
+func portLimitOrStored(port int) bool {
 	if !validPort(port) {
 		return false
 	}
 	return loadUserLimits().PortLimitOr[strconv.Itoa(port)]
+}
+
+// portHasCustomIPLimit 该端口是否启用了「特定 IP」限制：nginx 网页端口的
+// port_custom_ips，或防火墙来源模式为 custom。
+func portHasCustomIPLimit(port int) bool {
+	if len(portCustomIPsOf(port)) > 0 {
+		return true
+	}
+	tcp, udp, _, _ := portSourceRestricts(port)
+	return tcp.Mode == ipModeCustom || udp.Mode == ipModeCustom
+}
+
+// portCombineForcedOr 该端口是否「特定 IP + 地区限制」同时启用（强制或模式、
+// 禁止「两个都满足」）。
+func portCombineForcedOr(port int) bool {
+	if len(portAllowedProvincesOf(port)) == 0 {
+		return false
+	}
+	return portHasCustomIPLimit(port)
+}
+
+// portLimitOr 该端口实际生效是否或模式（开关「两个都满足」关闭）：状态里
+// 记为或，或同时启用了特定 IP 与地区限制（强制按或口径，存量数据也不会
+// 因 or=false 而锁死）。
+func portLimitOr(port int) bool {
+	if !validPort(port) {
+		return false
+	}
+	if loadUserLimits().PortLimitOr[strconv.Itoa(port)] {
+		return true
+	}
+	return portCombineForcedOr(port)
 }
 
 // setPortLimitOrState 写开关状态（false = 删除该项，恢复默认与）。
@@ -55,6 +96,52 @@ func setPortLimitOrState(port int, or bool) error {
 		delete(st.PortLimitOr, key)
 	}
 	return saveUserLimits(st)
+}
+
+// autoPersistForcedCombineOr 同时启用了特定 IP 与地区限制、或开关还没
+// 落盘时补写 port_limit_or=true，返回要告诉用户的提示（不需要时为空）。
+func autoPersistForcedCombineOr(port int) (string, error) {
+	if !portCombineForcedOr(port) || portLimitOrStored(port) {
+		return "", nil
+	}
+	if err := setPortLimitOrState(port, true); err != nil {
+		return "", err
+	}
+	return combineAutoOrWarnText, nil
+}
+
+// joinWarnText 把两段提示拼成一段（空串跳过）。
+func joinWarnText(a, b string) string {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "；" + b
+	}
+}
+
+// normalizeForcedPortLimitOr 分钟对账：同时启用特定 IP 与地区限制的端口
+// 把存量 or=false 补写成 true（渲染/判定已按有效或口径，这里让状态一致）。
+func normalizeForcedPortLimitOr() {
+	for ps := range portAllowedProvinces() {
+		port, err := strconv.Atoi(ps)
+		if err != nil || !validPort(port) {
+			continue
+		}
+		if !portCombineForcedOr(port) || portLimitOrStored(port) {
+			continue
+		}
+		if err := setPortLimitOrState(port, true); err != nil {
+			log.Printf("端口 %d 同时启用特定 IP 与地区限制，自动切或模式状态保存失败: %v", port, err)
+			continue
+		}
+		if err := reapplyPortCombine(port); err != nil {
+			log.Printf("端口 %d 自动切或模式后重算规则失败: %v", port, err)
+		}
+	}
 }
 
 // portSourceRestricts 读某端口当前 IP 来源限制（解析 script_input 的
@@ -77,8 +164,10 @@ func portSourceRestricts(port int) (tcp, udp ipRestrict, tcpOn, udpOn bool) {
 
 // orActiveProtos 或模式下真正双设的协议（地区已设 + 该协议来源受限）。
 // 与模式或地区未设返回空。nginx 判定只涉及 tcp。
+// 同时启用了特定 IP 与地区限制时 portLimitOr 恒为真（强制或口径），
+// 渲染时不会误走与模式。
 func orActiveProtos(port int) []string {
-	if !portLimitOr(port) || len(portAllowedProvincesOf(port)) == 0 {
+	if len(portAllowedProvincesOf(port)) == 0 || !portLimitOr(port) {
 		return nil
 	}
 	tcp, udp, tcpOn, udpOn := portSourceRestricts(port)
@@ -448,16 +537,27 @@ func orCDNNodeOK(port int) bool {
 
 // setPortLimitCombine 设置组合方式开关：both=true 两个都满足（与，
 // 默认），both=false 满足一个（或）。返回需要明说的警告。
+// 同时启用了特定 IP 与地区限制时禁止「两个都满足」：both=true 直接报
+// errCombineBothForbidden；要求或模式时把状态落盘为 true。
 func setPortLimitCombine(port int, both bool) (string, error) {
 	if !validPort(port) {
 		return "", fmt.Errorf("端口无效: %d", port)
 	}
 	portProvMu.Lock()
 	defer portProvMu.Unlock()
+	if both && portCombineForcedOr(port) {
+		return "", errCombineBothForbidden
+	}
 	oldOr := portLimitOr(port)
 	newOr := !both
 	if oldOr == newOr {
-		// 同值也重算一遍自愈（规则被外部改过时点开关能修复）
+		// 同值也重算一遍自愈（规则被外部改过时点开关能修复）；
+		// 强制或模式还没落盘时顺手补写。
+		if newOr && !portLimitOrStored(port) {
+			if err := setPortLimitOrState(port, true); err != nil {
+				return "", err
+			}
+		}
 		if err := reapplyPortCombineLocked(port); err != nil {
 			return "", err
 		}

@@ -1773,6 +1773,7 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
     + '</div></div>'
+    + '<div class="hintline">节点层真实 IP 还原（sing-box 内核单头模式）：当前内核只支持 Cloudflare 的 CF-Connecting-IP；套 AWS CloudFront（CloudFront-Viewer-Address 带端口）或 Gcore 的节点暂不能在节点层还原，需等内核更新。面板与 nginx 网页端口的地区限制已支持三家 CDN。</div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
@@ -1931,10 +1932,14 @@ function bindNodeProvFooter(){
         // 先就地更新本地 sysState 并刷新 #fwmanage 里的状态，再拉一次系统页数据对齐服务端。
         if(typeof sysState !== 'undefined' && sysState && sysState.firewall && Array.isArray(sysState.firewall.allowed)){
           const ap = sysState.firewall.allowed.find(x => Number(x.port) === Number(port));
-          if(ap) ap.allowed_provinces = list;
+          if(ap){
+            ap.allowed_provinces = list;
+            if(r.limit_or !== undefined) ap.limit_or = !!r.limit_or;
+          }
         }
         closeModal('nodeprov');
         renderFwProvSection(port);
+        syncFwBothSwitch(port);
         loadSystem(true);
         return;
       }
@@ -5239,6 +5244,38 @@ function renderFwProvSection(port){
   bindFwProvOpen(port);
 }
 
+// 端口同时启用了特定 IP 限制（任协议）与地区限制时，禁止「两个都满足」，
+// 后端强制按或模式（满足其一放行）。
+function fwCombineLocked(p){
+  if(!p) return false;
+  const custom = !!((p.tcp_ip && p.tcp_ip.mode === 'custom') || (p.udp_ip && p.udp_ip.mode === 'custom'));
+  const prov = (p.allowed_provinces || []).length > 0;
+  return custom && prov;
+}
+function fwBothLockHint(){ return '同时启用特定 IP 与地区限制时不可用，当前为满足其一放行'; }
+function fwBothCheckboxHTML(p){
+  const locked = fwCombineLocked(p);
+  return '<label class="chk"><input type="checkbox" id="fwmBoth"' + (locked ? ' disabled' : (p && p.limit_or ? '' : ' checked')) + '> 两个都满足</label>';
+}
+function fwBothHintHTML(p){
+  const locked = fwCombineLocked(p);
+  return '<div class="hintline" id="fwmBothHint"' + (locked ? '' : ' hidden') + '>' + (locked ? fwBothLockHint() : '') + '</div>';
+}
+// 端口地区限制保存后同步「两个都满足」开关的禁用/回显状态。
+function syncFwBothSwitch(port){
+  const e = fwAllowedEntry(port) || {};
+  const box = $('#fwmBoth');
+  if(!box) return;
+  const locked = fwCombineLocked(e);
+  box.disabled = locked;
+  box.checked = locked ? false : !e.limit_or;
+  const hint = $('#fwmBothHint');
+  if(hint){
+    hint.textContent = locked ? fwBothLockHint() : '';
+    hint.hidden = !locked;
+  }
+}
+
 // 管理已放行端口：关闭 TCP/UDP、改 IP 限制。
 function openFwManage(port){
   const fw = sysState.firewall || {};
@@ -5261,7 +5298,8 @@ function openFwManage(port){
     + '<div class="sec"><h3>允许连接的 IP</h3>'
     + fwAllowFormHTML('fwm', p.tcp && p.udp ? 'both' : (p.tcp ? 'tcp' : 'udp'), curIP.mode || 'none', curIP.mode === 'custom' ? (curIP.detail || '') : '', curIP.mode === 'cdn' ? fwCDNVendorsFromDetail(curIP.detail) : ['cloudflare', 'gcore', 'aws'])
     + '<div class="rowbtn"><button class="primary" id="fwmSave">保存 IP 限制</button><span class="spacer"></span>'
-    + '<label class="chk"><input type="checkbox" id="fwmBoth"' + (p.limit_or ? '' : ' checked') + '> 两个都满足</label></div></div>'
+    + fwBothCheckboxHTML(p) + '</div>'
+    + fwBothHintHTML(p) + '</div>'
     + '<div id="fwmProvWrap">' + fwProvSectionHTML(port) + '</div>';
   fwBindIPModeForm('fwm');
   fwSetCDNWarn('fwm', cdn);
@@ -5287,19 +5325,31 @@ function openFwManage(port){
     loadSystem();
   };
   // 组合方式开关：默认开启 = 两个都满足（与）；关闭 = 满足一个（或）。
-  // 切换立即生效，不等保存 IP 限制；失败拨回原位。
-  $('#fwmBoth').onchange = async e => {
-    const box = e.currentTarget;
-    const both = !!box.checked;
-    box.disabled = true;
-    const d = await postJSON('/api/firewall', {action: 'setcombine', port, both});
-    box.disabled = false;
-    if(d.error){ box.checked = !both; return toast(d.error, true); }
-    p.limit_or = !both;
-    toast(both ? '已设为两个都满足才放行' : '已设为满足一个就放行');
-    if(d.warning) toast(d.warning, true);
-    renderFwProvSection(port);
+  // 同时启用特定 IP 与地区限制时禁用（后端也强制或模式）；切换立即生效，
+  // 不等保存 IP 限制；失败拨回原位。
+  const bindFwBoth = () => {
+    const box = $('#fwmBoth');
+    if(!box) return;
+    box.onchange = async e => {
+      const el = (e && e.currentTarget) || box;
+      const cur = fwAllowedEntry(port) || p;
+      if(fwCombineLocked(cur)){
+        el.checked = false;
+        el.disabled = true;
+        return toast(fwBothLockHint(), true);
+      }
+      const both = !!el.checked;
+      el.disabled = true;
+      const d = await postJSON('/api/firewall', {action: 'setcombine', port, both});
+      el.disabled = false;
+      if(d.error){ el.checked = !both; return toast(d.error, true); }
+      p.limit_or = !both;
+      toast(both ? '已设为两个都满足才放行' : '已设为满足一个就放行');
+      if(d.warning) toast(d.warning, true);
+      renderFwProvSection(port);
+    };
   };
+  bindFwBoth();
   $('#fwmSave').onclick = async e => {
     const f = fwReadIPModeForm('fwm');
     // v1.5.23：选“特定 IP”却一个 IP 都不填等于放行全网，前端先拦住。

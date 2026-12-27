@@ -9,6 +9,11 @@ package main
 //   - 指令放在 nginx 主配置目录下的片段 fanout-real-ip-cf.conf（不在
 //     conf.d 里，不会被 http 级 include 自动带上），只信任 CF 官方段、
 //     real_ip_header CF-Connecting-IP；
+//     nginx 单 server 块只能有一个 real_ip_header，所以这里只做 Cloudflare
+//     的 $remote_addr 还原；AWS CloudFront / Gcore 的真实 IP 由
+//     conf.d/fanout-province-geo.conf 的 map + geo（$fanout_client_ip）
+//     按对端所属厂商判定，不会触发 real_ip_header 重复报错；面板层
+//     地区限制由 Go panelRealIP 按同一口径还原；
 //   - 只给 fanout 生成的站点文件（面板站 fanout-panel.conf、订阅站
 //     singbox_sub.conf、文件头是「# fanout」的伪装站/WARP 订阅站/
 //     面板建的反代站）的 server 块按标记注入一行 include；块里已有
@@ -17,8 +22,10 @@ package main
 //     proxy_protocol）的不注入，免得重复指令 nginx 起不来；只听回环
 //     的块（伪装站）不注入；
 //   - 用户自己的站点一概不动；我们写过的旧 http 级文件启动时删掉。
-// nginx 层判定（geo）不依赖这里：$fanout_peer_trusted 按原始对端是否
-// 在 CF 段决定采信 CF-Connecting-IP，还原没写进去也判得准，所以本步
+// nginx 层判定（geo）不依赖这里：$fanout_peer_trusted / $fanout_peer_aws /
+// $fanout_peer_gcore 按原始对端属于哪家 CDN 段决定采信哪家的头（CF 用
+// CF-Connecting-IP，AWS CloudFront 用 CloudFront-Viewer-Address（剥端口）
+// 或 XFF，Gcore 用 X-Real-IP 或 XFF），还原没写进去也判得准，所以本步
 // 失败只记警告，不挡判定同步。
 
 import (
@@ -46,7 +53,9 @@ func nginxRealIPSnippetPath() string {
 func renderNginxRealIPConf(ranges []string) string {
 	var b strings.Builder
 	b.WriteString(realIPLegacyHead + "片段（server 级 include），只信任 CF 官方段来源。\n")
-	b.WriteString("# 直连伪造 CF-Connecting-IP 不认。段随面板 CF 段同步刷新，勿手改。\n")
+	b.WriteString("# 直连伪造 CF-Connecting-IP 不认。AWS CloudFront / Gcore 真实 IP 由\n")
+	b.WriteString("# fanout-province-geo.conf 的 map+geo 还原（单 server 块只能有一个 real_ip_header）。\n")
+	b.WriteString("# 段随面板 CF 段同步刷新，勿手改。\n")
 	seen := map[string]bool{}
 	for _, s := range ranges {
 		s = strings.TrimSpace(s)
