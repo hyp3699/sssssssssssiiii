@@ -28,6 +28,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,6 +149,11 @@ func nginxSiteFilesAll() []string {
 			continue
 		}
 		for _, e := range entries {
+			// 只认 .conf：.bak 等残留文件 nginx 不加载，认了会误判
+			// 端口/注入写进残留文件、foreign real_ip 误触发跳过。
+			if !strings.HasSuffix(e.Name(), ".conf") {
+				continue
+			}
 			add(filepath.Join(dir, e.Name()))
 		}
 	}
@@ -156,15 +162,54 @@ func nginxSiteFilesAll() []string {
 	return out
 }
 
+// nginxListen 一条 listen 指令。
+type nginxListen struct {
+	host       string
+	port       int
+	proxyProto bool
+	ssl        bool
+}
+
 // nginxServerBlock 一个 http server 块在文件中的行范围与监听端口。
 type nginxServerBlock struct {
 	start, end int // 行号（含 server { 行与配对 } 行）
 	ports      []int
-	proxyProto bool // listen 带 proxy_protocol（SNI 后端，不注入）
+	listens    []nginxListen
+	proxyProto bool // 有 listen 带 proxy_protocol
 }
 
+// effectivePorts 该块对外服务的端口：普通 listen 是端口本身；SNI 分流
+// 后端（回环 ssl proxy_protocol）对外是 443，判定注入要进后端块、
+// 按 443 的限制判（v1.9.6 只认直接监听，SNI 形态落回 nft 挡 CF 回源）。
+func (b nginxServerBlock) effectivePorts() []int {
+	seen := map[int]bool{}
+	var out []int
+	add := func(p int) {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, l := range b.listens {
+		if l.proxyProto {
+			if l.ssl && l.port != 443 && (l.host == "127.0.0.1" || l.host == "[::1]" || l.host == "::1") {
+				add(443)
+			}
+			continue
+		}
+		add(l.port)
+	}
+	return out
+}
+
+var (
+	nginxServerOpenRe = regexp.MustCompile(`^server\s*\{`)
+	nginxListenRe     = regexp.MustCompile(`(?:^|[;{]\s*)listen\s+([^;]+);`)
+)
+
 // nginxServerBlocks 按行扫描 server 块（面板生成的配置格式规整；
-// 手写配置只要大括号配平也能认）。
+// 手写配置只要大括号配平也能认，含多空格 server  { 与单行
+// server { listen ...; } 写法）。
 func nginxServerBlocks(lines []string) []nginxServerBlock {
 	var out []nginxServerBlock
 	depth := 0
@@ -172,23 +217,37 @@ func nginxServerBlocks(lines []string) []nginxServerBlock {
 	curDepth := 0
 	for i, ln := range lines {
 		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
 		opens := strings.Count(t, "{")
 		closes := strings.Count(t, "}")
-		if cur == nil && depth == 0 && (t == "server {" || strings.HasPrefix(t, "server {")) {
+		if cur == nil && depth == 0 && nginxServerOpenRe.MatchString(t) {
 			cur = &nginxServerBlock{start: i}
 			curDepth = depth
 		}
-		if cur != nil && depth == curDepth+1 && strings.HasPrefix(t, "listen ") {
-			fields := strings.Fields(strings.TrimSuffix(t, ";"))
-			if len(fields) >= 2 {
-				if _, port, ok := parseNginxListenAddress(fields[1]); ok {
-					cur.ports = append(cur.ports, port)
+		if cur != nil && depth <= curDepth+1 {
+			for _, m := range nginxListenRe.FindAllStringSubmatch(t, -1) {
+				fields := strings.Fields(m[1])
+				if len(fields) == 0 {
+					continue
 				}
-				for _, f := range fields[2:] {
-					if f == "proxy_protocol" {
+				host, port, ok := parseNginxListenAddress(fields[0])
+				if !ok {
+					continue
+				}
+				l := nginxListen{host: host, port: port}
+				for _, f := range fields[1:] {
+					switch f {
+					case "proxy_protocol":
+						l.proxyProto = true
 						cur.proxyProto = true
+					case "ssl":
+						l.ssl = true
 					}
 				}
+				cur.listens = append(cur.listens, l)
+				cur.ports = append(cur.ports, port)
 			}
 		}
 		depth += opens - closes
@@ -207,7 +266,7 @@ var nginxPortsCache struct {
 	ports map[int]bool
 }
 
-// nginxHTTPPorts 全部 nginx http 站点监听的端口（不含 proxy_protocol 后端）。
+// nginxHTTPPorts 全部 nginx http 站点对外服务的端口（含 SNI 分流后端映射的 443）。
 // 按站点文件指纹（路径+大小+mtime）缓存：已放行端口列表逐端口算风险
 // 提示时不反复扫全部文件，站点新建/改动后指纹变、立即重扫。
 func nginxHTTPPorts() map[int]bool {
@@ -241,10 +300,7 @@ func nginxHTTPPortsScan() map[int]bool {
 			continue
 		}
 		for _, blk := range nginxServerBlocks(strings.Split(string(blob), "\n")) {
-			if blk.proxyProto {
-				continue
-			}
-			for _, p := range blk.ports {
+			for _, p := range blk.effectivePorts() {
 				out[p] = true
 			}
 		}
@@ -412,15 +468,17 @@ func sourceGeoRanges(r ipRestrict) []string {
 }
 
 // renderSourceGeo 生成或模式来源判定变量：按原始对端
-// $realip_remote_addr 判定（与防火墙来源限制同口径，还原前的来源）。
+// $fanout_peer_ip 判定（与防火墙来源限制同口径，还原前的来源；
+// SNI 后端 $realip_remote_addr 是回环、原始对端在 $remote_addr，
+// fanout_peer_ip 已把两种形态统一）。
 func renderSourceGeo(b *strings.Builder, port int, r ipRestrict) {
 	switch r.Mode {
 	case ipModeIPv4:
-		fmt.Fprintf(b, "map $realip_remote_addr $%s {\n    \"~:\" 0;\n    default 1;\n}\n", sourceGeoVar(port))
+		fmt.Fprintf(b, "map $fanout_peer_ip $%s {\n    \"~:\" 0;\n    default 1;\n}\n", sourceGeoVar(port))
 	case ipModeIPv6:
-		fmt.Fprintf(b, "map $realip_remote_addr $%s {\n    \"~:\" 1;\n    default 0;\n}\n", sourceGeoVar(port))
+		fmt.Fprintf(b, "map $fanout_peer_ip $%s {\n    \"~:\" 1;\n    default 0;\n}\n", sourceGeoVar(port))
 	default:
-		fmt.Fprintf(b, "geo $realip_remote_addr $%s {\n    default 0;\n", sourceGeoVar(port))
+		fmt.Fprintf(b, "geo $fanout_peer_ip $%s {\n    default 0;\n", sourceGeoVar(port))
 		seen := map[string]bool{}
 		for _, cidr := range sourceGeoRanges(r) {
 			if seen[cidr] {
@@ -440,10 +498,11 @@ func renderSourceGeo(b *strings.Builder, port int, r ipRestrict) {
 // orSrc 里的端口是或模式双设，另加来源变量与或合并变量。custom 是
 // nginx 端口特定 IP 限制，按还原的真实 IP 判定（豁免段同样放行，
 // 本机/内网管理不锁死）；与地区双设且或模式时或合并看 custom 变量。
-func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool) (string, error) {
+func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool) (string, []string, error) {
 	if len(ports) == 0 && len(custom) == 0 {
-		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil
+		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil, nil
 	}
+	var warnings []string
 	keySet := map[int]bool{}
 	for p := range ports {
 		keySet[p] = true
@@ -458,20 +517,46 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 	sort.Ints(keys)
 	var b strings.Builder
 	b.WriteString("# fanout 生成：端口地区限制（nginx 判定），按还原后的真实 IP 查省份。勿手改。\n")
+	// 判定用真实客户端 IP $fanout_client_ip：对端在 CF 官方段（SNI
+	// 后端还原出的边缘 IP）或回环（cloudflared 隧道回源）时采信
+	// CF-Connecting-IP，其余用 $remote_addr（直连真实来源、或直连
+	// nginx 时 real_ip 已还原的客户端 IP）。直连伪造 CF 头对端不在
+	// 可信段，不认。来源判定用原始对端 $fanout_peer_ip。
+	b.WriteString("geo $remote_addr $fanout_peer_trusted {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n")
+	seenCF := map[string]bool{}
+	for _, cidr := range cloudflareTrustedPeers() {
+		if seenCF[cidr] || !validIPOrCIDR(cidr) {
+			continue
+		}
+		seenCF[cidr] = true
+		fmt.Fprintf(&b, "    %s 1;\n", cidr)
+	}
+	b.WriteString("}\n")
+	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $remote_addr;\n}\n")
+	b.WriteString("map $realip_remote_addr $fanout_peer_ip {\n    \"\" $remote_addr;\n    \"~^127\\.\" $remote_addr;\n    \"~^::1$\" $remote_addr;\n    default $realip_remote_addr;\n}\n")
 	for _, port := range keys {
 		if provs, ok := ports[port]; ok {
 			v4, v6, err := provinceRangesToCIDRs(db, provs)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			fmt.Fprintf(&b, "geo $remote_addr $%s {\n    default 0;\n", provinceGeoVar(port))
+			if len(v4) == 0 && len(v6) == 0 {
+				return "", nil, fmt.Errorf("所选省份在离线分省库里没有可用的 IP 段，请先更新离线分省库")
+			}
+			if len(v4) == 0 {
+				warnings = append(warnings, "所选省份在离线分省库里没有 IPv4 段：IPv4 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」")
+			}
+			if len(v6) == 0 {
+				warnings = append(warnings, "所选省份在离线分省库里没有 IPv6 段（或离线库还没有 IPv6 表）：IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」")
+			}
+			fmt.Fprintf(&b, "geo $fanout_client_ip $%s {\n    default 0;\n", provinceGeoVar(port))
 			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), append(v4, v6...)...) {
 				fmt.Fprintf(&b, "    %s 1;\n", cidr)
 			}
 			b.WriteString("}\n")
 		}
 		if ips, ok := custom[port]; ok {
-			fmt.Fprintf(&b, "geo $remote_addr $%s {\n    default 0;\n", customGeoVar(port))
+			fmt.Fprintf(&b, "geo $fanout_client_ip $%s {\n    default 0;\n", customGeoVar(port))
 			seen := map[string]bool{}
 			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), ips...) {
 				if seen[cidr] || !validIPOrCIDR(cidr) {
@@ -490,7 +575,7 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 			renderSourceGeo(&b, port, r)
 		}
 	}
-	return b.String(), nil
+	return b.String(), warnings, nil
 }
 
 func provinceInjectBegin(port int) string {
@@ -521,25 +606,25 @@ func stripProvinceInjections(lines []string) []string {
 	return out
 }
 
-// injectProvinceChecks 给监听 ports 中端口的 server 块注入判定行
-// （先剥旧注入再按当前 ports 注入，幂等）。orPorts 里的端口是或模式
-// 双设，判定行看或合并变量（地区与来源都为 0 才 403）；customPorts
-// 是 nginx 特定 IP 判定端口，与模式另加一条 custom 判定行。返回新内容。
-func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) []byte {
+// injectProvinceChecks 给服务 ports 中端口的 server 块注入判定行
+// （先剥旧注入再按当前 ports 注入，幂等；SNI 后端块按对外 443 注入）。
+// orPorts 里的端口是或模式双设，判定行看或合并变量（地区与来源都
+// 为 0 才 403）；customPorts 是 nginx 特定 IP 判定端口，与模式另加
+// 一条 custom 判定行。返回新内容与实际注入到的端口集合。
+func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) ([]byte, map[int]bool) {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
+	injected := map[int]bool{}
 	// 从后往前插入，行号不失效
 	for i := len(blocks) - 1; i >= 0; i-- {
 		blk := blocks[i]
-		if blk.proxyProto {
-			continue
-		}
 		var inject []string
 		seen := map[int]bool{}
-		for _, p := range blk.ports {
+		for _, p := range blk.effectivePorts() {
 			_, hasProv := ports[p]
 			if (hasProv || customPorts[p]) && !seen[p] {
 				seen[p] = true
+				injected[p] = true
 				inject = append(inject, "    "+provinceInjectBegin(p))
 				if hasProv {
 					varName := provinceGeoVar(p)
@@ -559,27 +644,58 @@ func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]b
 		if len(inject) == 0 {
 			continue
 		}
+		if blk.start == blk.end {
+			// 单行 server { ... }：把判定行展开进块内，插到行外会
+			// 落到 http 级导致 nginx -t 失败/判定失效。
+			line := lines[blk.start]
+			j := strings.Index(line, "{")
+			if j < 0 {
+				continue
+			}
+			expanded := []string{line[:j+1]}
+			expanded = append(expanded, inject...)
+			expanded = append(expanded, "    "+strings.TrimSpace(line[j+1:]))
+			next := make([]string, 0, len(lines)+len(expanded))
+			next = append(next, lines[:blk.start]...)
+			next = append(next, expanded...)
+			next = append(next, lines[blk.start+1:]...)
+			lines = next
+			continue
+		}
 		next := make([]string, 0, len(lines)+len(inject))
 		next = append(next, lines[:blk.start+1]...)
 		next = append(next, inject...)
 		next = append(next, lines[blk.start+1:]...)
 		lines = next
 	}
-	return []byte(strings.Join(lines, "\n"))
+	return []byte(strings.Join(lines, "\n")), injected
+}
+
+// injectProvinceChecksBytes 只取注入后内容（测试用）。
+func injectProvinceChecksBytes(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) []byte {
+	out, _ := injectProvinceChecks(blob, ports, orPorts, customPorts)
+	return out
 }
 
 // syncNginxProvince 按状态重建 geo 配置 + 注入判定行，nginx -t 校验，
 // 失败回滚全部改动文件。无 nginx 判定端口时清掉注入与 geo 内容。
 func syncNginxProvince() error {
+	_, err := syncNginxProvinceWarn()
+	return err
+}
+
+// syncNginxProvinceWarn 同 syncNginxProvince，另返回需要明说的警告
+// （省份缺段、已有 foreign real_ip_header 还原可能不准）。
+func syncNginxProvinceWarn() ([]string, error) {
 	if !nginxInstalled() {
-		return nil
+		return nil, nil
 	}
 	nginxRealIPMu.Lock()
 	defer nginxRealIPMu.Unlock()
 	return syncNginxProvinceLocked()
 }
 
-func syncNginxProvinceLocked() error {
+func syncNginxProvinceLocked() ([]string, error) {
 	ports := nginxProvincePorts()
 	custom := nginxCustomPorts()
 	orSrc := nginxOrSourceRestricts(ports)
@@ -596,9 +712,12 @@ func syncNginxProvinceLocked() error {
 	for p := range custom {
 		customPorts[p] = true
 	}
-	geoWant, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, custom, orPorts)
+	geoWant, warnings, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, custom, orPorts)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if (len(ports) > 0 || len(custom) > 0) && nginxHasForeignRealIPHeader() {
+		warnings = append(warnings, "已有别的 real_ip_header 配置，fanout 真实 IP 还原未写入：nginx 层判定可能不准，请检查该配置是否正确还原 CF-Connecting-IP")
 	}
 	type change struct {
 		path string
@@ -632,12 +751,13 @@ func syncNginxProvinceLocked() error {
 	}
 	// 先确保 real_ip 在（判定靠它还原），再 geo 与注入
 	if err := ensureNginxRealIPLocked(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := apply(nginxProvinceGeoConfPath(), []byte(geoWant)); err != nil {
 		rollback()
-		return err
+		return nil, err
 	}
+	injectedAll := map[int]bool{}
 	for _, path := range nginxSiteFilesAll() {
 		if canonicalNginxPath(path) == canonicalNginxPath(nginxProvinceGeoConfPath()) ||
 			canonicalNginxPath(path) == canonicalNginxPath(nginxRealIPConfPath()) {
@@ -647,24 +767,41 @@ func syncNginxProvinceLocked() error {
 		if err != nil {
 			continue
 		}
-		next := injectProvinceChecks(blob, ports, orPorts, customPorts)
+		next, injected := injectProvinceChecks(blob, ports, orPorts, customPorts)
+		for p := range injected {
+			injectedAll[p] = true
+		}
 		if string(next) == string(blob) {
 			continue
 		}
 		if err := apply(path, next); err != nil {
 			rollback()
-			return err
+			return nil, err
+		}
+	}
+	// 注入落空（站点删了/被接管/未识别）不能静默失效：报错回滚，
+	// 保存路径据此拒绝、对账日志可见，界面风险提示同步标明。
+	for p := range ports {
+		if !injectedAll[p] {
+			rollback()
+			return nil, fmt.Errorf("端口 %d 的 nginx 站点不存在或未识别，地区限制判定无处注入、未生效", p)
+		}
+	}
+	for p := range custom {
+		if !injectedAll[p] {
+			rollback()
+			return nil, fmt.Errorf("端口 %d 的 nginx 站点不存在或未识别，特定 IP 判定无处注入、未生效", p)
 		}
 	}
 	if len(changed) > 0 {
 		if err := nginxTest(); err != nil {
 			rollback()
-			return fmt.Errorf("端口地区限制 nginx 配置未通过校验，已回滚: %w", err)
+			return nil, fmt.Errorf("端口地区限制 nginx 配置未通过校验，已回滚: %w", err)
 		}
 		if err := nginxReloadTested(); err != nil {
 			rollback()
 			_ = nginxApply()
-			return err
+			return nil, err
 		}
 	}
 	// 或模式地区命中要能过防火墙拦截：同步 script_input 地区集合
@@ -672,7 +809,7 @@ func syncNginxProvinceLocked() error {
 	// 对账重试，期间保持与逻辑（fail-closed）。
 	for port := range ports {
 		if err := syncOrRegionAccepts(port, len(changed) > 0); err != nil {
-			return fmt.Errorf("同步端口 %d 地区放行规则失败: %w", port, err)
+			return nil, fmt.Errorf("同步端口 %d 地区放行规则失败: %w", port, err)
 		}
 	}
 	// 地区限制已清除/回滚的端口：地区集合 accept 残留会绕过来源限制，清掉。
@@ -680,10 +817,89 @@ func syncNginxProvinceLocked() error {
 	for _, port := range orRegionAcceptPorts() {
 		if len(portAllowedProvincesOf(port)) == 0 {
 			if err := removeOrRegionAccepts(port); err != nil {
-				return fmt.Errorf("清理端口 %d 地区放行残留失败: %w", port, err)
+				return nil, fmt.Errorf("清理端口 %d 地区放行残留失败: %w", port, err)
 			}
 			_ = saveNftRules()
 		}
 	}
-	return nil
+	return warnings, nil
+}
+
+// portCustomRuleScriptManaged 该端口 TCP 特定 IP 放行规则是否带
+// ScriptManaged comment（面板/脚本写的；手工规则不迁移、不动）。
+func portCustomRuleScriptManaged(port int) bool {
+	for _, line := range strings.Split(nftChain("inet filter script_input"), "\n") {
+		p, proto, mode, _, ok := parseAcceptRule(line)
+		if ok && p == port && proto == "tcp" && mode.Mode == ipModeCustom &&
+			strings.Contains(line, `comment "ScriptManaged"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// migrateNginxPortLimits 旧规则迁移（P1-2）：nginx 网页端口（含 SNI
+// 分流 443）上升级前写的 nft 特定 IP / 地区 drop 会挡 CF 回源，
+// 自动转 nginx 层判定：特定 IP 转 port_custom_ips + 防火墙改不限制
+// 放行，地区限制 mode 转 nginx + UDP 保留 nft drop。幂等；失败
+// 记日志且不丢放行（状态回滚、旧规则保留），下次对账重试。
+func migrateNginxPortLimits() {
+	if !nginxInstalled() {
+		return
+	}
+	portProvMu.Lock()
+	defer portProvMu.Unlock()
+	for port := range nginxHTTPPorts() {
+		if provs := portAllowedProvincesOf(port); len(provs) > 0 && portProvinceModeOf(port) != "nginx" {
+			if err := setPortProvinceStateMode(port, provs, "nginx"); err != nil {
+				log.Printf("端口 %d 地区限制迁移 nginx 判定失败: %v", port, err)
+				continue
+			}
+			if err := syncNginxProvince(); err != nil {
+				_ = setPortProvinceStateMode(port, provs, "nft")
+				log.Printf("端口 %d 地区限制迁移 nginx 判定失败，已回滚: %v", port, err)
+				continue
+			}
+			if haveCmd("nft") {
+				if err := ensureNftBase(); err == nil {
+					if _, err := applyPortProvincesNftProtos(port, provs, []string{"udp"}); err != nil {
+						log.Printf("端口 %d 地区限制 UDP 规则迁移失败: %v", port, err)
+					} else {
+						_ = saveNftRules()
+					}
+				}
+			}
+			_ = syncNginxProvince()
+			log.Printf("端口 %d 地区限制已迁移为 nginx 层判定（UDP 保持防火墙判定）", port)
+		}
+		if len(portCustomIPsOf(port)) > 0 || !haveCmd("nft") {
+			continue
+		}
+		var ips []string
+		for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
+			if ap.Port == port && ap.TCP && ap.TCPIP.Mode == ipModeCustom {
+				ips = strings.Fields(ap.TCPIP.Detail)
+			}
+		}
+		if len(ips) == 0 || !portCustomRuleScriptManaged(port) {
+			continue
+		}
+		if err := setPortCustomIPsState(port, ips); err != nil {
+			log.Printf("端口 %d 特定 IP 迁移失败: %v", port, err)
+			continue
+		}
+		if err := syncNginxProvince(); err != nil {
+			_ = setPortCustomIPsState(port, nil)
+			_ = syncNginxProvince()
+			log.Printf("端口 %d 特定 IP 迁移 nginx 判定失败，已回滚: %v", port, err)
+			continue
+		}
+		if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
+			// 状态与 nginx 判定已生效，旧 saddr 规则还在（fail-closed
+			// 不丢放行面）；下次对账 allowPortIPSync 会再试改不限制。
+			log.Printf("端口 %d 特定 IP 已迁移 nginx 判定，但防火墙改不限制放行失败: %v", port, err)
+			continue
+		}
+		log.Printf("端口 %d 特定 IP 已迁移为 nginx 层判定（套 CDN 按真实 IP 判）", port)
+	}
 }

@@ -177,7 +177,24 @@ func sourceMatchExprs(r ipRestrict) []string {
 // orSourceAcceptSpecs 或模式下地区 drop 链里要加的来源命中 accept
 // 规则原文（匹配部分 + dport，不含 accept/comment）。只含双设协议。
 func orSourceAcceptSpecs(port int) []string {
+	return orSourceAcceptSpecsProtos(port, nil)
+}
+
+// orSourceAcceptSpecsProtos 同 orSourceAcceptSpecs，只含指定协议
+// （nginx 判定端口 UDP 走 nft 时只加 UDP 的来源命中 accept）。
+func orSourceAcceptSpecsProtos(port int, only []string) []string {
 	protos := orActiveProtos(port)
+	if len(only) > 0 {
+		var f []string
+		for _, pr := range protos {
+			for _, o := range only {
+				if pr == o {
+					f = append(f, pr)
+				}
+			}
+		}
+		protos = f
+	}
 	if len(protos) == 0 {
 		return nil
 	}

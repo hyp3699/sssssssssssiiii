@@ -13954,11 +13954,14 @@ clear_ip_region_limits() {
         return
     fi
 
-    # 1+2. 状态文件：与面板共用 user_limits.json，清 panel_provinces 与
+    # 1. 状态文件：与面板共用 user_limits.json，清 panel_provinces 与
     # port_provinces，面板下一次请求/打开即显示已清除，不用重启。
+    # 状态先清、失败即停：状态没清就继续删规则，面板仍以为限制在，
+    # 下次请求/对账可能把规则加回来，两边不一致；状态清成功后规则
+    # 清一半失败，重跑本菜单即可补清（幂等）。
     local limits_file="${SB_USER_LIMITS:-/etc/sing-box/user_manager/user_limits.json}"
     if [ -f "$limits_file" ]; then
-        python3 - "$limits_file" <<'PYEOF'
+        if ! python3 - "$limits_file" <<'PYEOF'
 import json, os, sys, tempfile
 path = sys.argv[1]
 try:
@@ -13997,84 +14000,19 @@ if ports and isinstance(ports, dict):
 else:
     print("端口地区限制：原本未开启")
 PYEOF
+        then
+            red "状态文件清理失败，已停止：防火墙与 nginx 规则未动，避免状态与规则不一致。请修复状态文件（或装好 python3）后重试。"
+            sleep 2 && iptables_ssl
+            return 1
+        fi
     else
         yellow "状态文件不存在（$limits_file），面板/端口地区限制原本未开启。"
     fi
 
-    if ! command -v nft &>/dev/null; then
-        yellow "没有 nft 命令，跳过防火墙规则清理。"
-        sleep 2 && iptables_ssl
-        return
-    fi
-    ensure_nft_env >/dev/null 2>&1
-
-    # 2. 端口地区限制的 nft 规则：清空 fanout_prov_input 链的 drop，
-    # 删掉 prov_v4_*/prov_v6_* 省份集合。或模式在 script_input 里的
-    # 地区集合 accept（fanout_prov_or_*）先删，集合才删得掉。
-    local prov_rules=0
-    local or_handle
-    while read -r or_handle; do
-        [ -n "$or_handle" ] && nft delete rule inet filter script_input handle "$or_handle" 2>/dev/null
-    done < <(nft -a list chain inet filter script_input 2>/dev/null | grep 'fanout_prov_or_' | grep -oE 'handle [0-9]+' | awk '{print $2}')
-    if nft list chain inet filter fanout_prov_input >/dev/null 2>&1; then
-        prov_rules=$(nft list chain inet filter fanout_prov_input 2>/dev/null | grep -c 'drop')
-        nft flush chain inet filter fanout_prov_input 2>/dev/null
-    fi
-    local set_name
-    while read -r set_name; do
-        [ -n "$set_name" ] && nft delete set inet filter "$set_name" 2>/dev/null
-    done < <(nft list sets inet filter 2>/dev/null | awk '$1=="set" && $2 ~ /^prov_v[46]_/ {print $2}')
-    if [ "$prov_rules" -gt 0 ]; then
-        green "端口地区限制规则：已清除 $prov_rules 条 drop"
-    fi
-
-    # 3. 端口 IP 来源限制：script_input / input 里带 saddr 或 nfproto 的
-    # accept 规则，换成同端口同协议的不限制放行。先补不限制放行再删
-    # 受限规则，中间不断口；SSH 端口跳过。
-    local ssh_ports=" $(get_ssh_ports 2>/dev/null) "
-    local cleared_ports=""
-    local chain line handle proto port
-    for chain in script_input input; do
-        while read -r line; do
-            [ -z "$line" ] && continue
-            case "$line" in
-                *" saddr "*|*" nfproto "*) ;;
-                *) continue ;;
-            esac
-            case "$line" in *" accept"*) ;; *) continue ;; esac
-            handle=$(echo "$line" | grep -oE 'handle [0-9]+' | awk '{print $2}')
-            port=$(echo "$line" | grep -oE 'dport [0-9]+' | awk '{print $2}')
-            proto="tcp"
-            echo "$line" | grep -qw "udp" && proto="udp"
-            [ -z "$handle" ] || [ -z "$port" ] && continue
-            case "$ssh_ports" in
-                *" $port "*)
-                    yellow "端口 $port 是 SSH 端口，IP 限制保留未清。"
-                    continue ;;
-            esac
-            # 同端口同协议已有不限制放行就不用补。必须锚定行首：受限规则
-            # （ip saddr X tcp dport 443 accept）也含 "tcp dport 443 accept"，
-            # 不锚定会误判已有不限制放行、跳过补规则，删掉受限规则后端口
-            # 无放行被拦截默认丢弃（2026-12-27 清除后面板打不开）。
-            if ! nft list chain inet filter script_input 2>/dev/null | grep -qE "^[[:space:]]*$proto dport $port accept([[:space:]]|$)"; then
-                nft insert rule inet filter script_input "$proto" dport "$port" accept comment "ScriptManaged" 2>/dev/null
-            fi
-            if nft delete rule inet filter "$chain" handle "$handle" 2>/dev/null; then
-                case " $cleared_ports " in
-                    *" $port/$proto "*) ;;
-                    *) cleared_ports="$cleared_ports $port/$proto" ;;
-                esac
-            fi
-        done < <(nft -a list chain inet filter "$chain" 2>/dev/null | grep 'dport')
-    done
-    if [ -n "$cleared_ports" ]; then
-        green "端口 IP 来源限制：已清除$cleared_ports，恢复为不限制放行"
-    else
-        echo "端口 IP 来源限制：没有需要清除的（SSH 端口除外）"
-    fi
-
-    # nginx 层地区判定：删 geo 配置、剥掉站点里的判定注入块，重载 nginx
+    # 2. nginx 层地区判定：删 geo 配置、剥掉站点里的判定注入块，重载 nginx。
+    # 放在 nft 检查之前：没有 nft 命令时也要清这一层，不能提前返回。
     local nginx_changed=0
+    local nginx_reload_failed=0
     if [ -f /etc/nginx/conf.d/fanout-province-geo.conf ]; then
         rm -f /etc/nginx/conf.d/fanout-province-geo.conf
         nginx_changed=1
@@ -14108,8 +14046,98 @@ PYEOF
             systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || true
             green "nginx 层地区判定：已清除并重载"
         else
+            nginx_reload_failed=1
             yellow "nginx 配置校验未通过，未重载；请检查 nginx -t 输出。"
         fi
+    fi
+
+    # 没有 nft 时状态文件与 nginx 层已清（见上），只剩防火墙规则：
+    # 不报全清，装好 nftables 后重跑本菜单补清。
+    if ! command -v nft &>/dev/null; then
+        if [ "$nginx_reload_failed" -eq 1 ]; then
+            yellow "没有 nft 命令，防火墙规则未清；状态文件已清除，nginx 配置已改但未重载成功。装好 nftables 后请重跑本菜单补清防火墙规则，并检查 nginx -t 后手动重载。"
+        else
+            yellow "没有 nft 命令，防火墙规则未清；状态文件与 nginx 层判定已清除。装好 nftables 后请重跑本菜单补清防火墙规则。"
+        fi
+        sleep 2 && iptables_ssl
+        return
+    fi
+    ensure_nft_env >/dev/null 2>&1
+
+    # 3. 端口地区限制的 nft 规则：清空 fanout_prov_input 链的 drop，
+    # 删掉 prov_v4_*/prov_v6_* 省份集合。或模式在 script_input 里的
+    # 地区集合 accept（fanout_prov_or_*）先删，集合才删得掉。
+    local prov_rules=0
+    local or_handle
+    while read -r or_handle; do
+        [ -n "$or_handle" ] && nft delete rule inet filter script_input handle "$or_handle" 2>/dev/null
+    done < <(nft -a list chain inet filter script_input 2>/dev/null | grep 'fanout_prov_or_' | grep -oE 'handle [0-9]+' | awk '{print $2}')
+    if nft list chain inet filter fanout_prov_input >/dev/null 2>&1; then
+        prov_rules=$(nft list chain inet filter fanout_prov_input 2>/dev/null | grep -c 'drop')
+        nft flush chain inet filter fanout_prov_input 2>/dev/null
+    fi
+    local set_name
+    while read -r set_name; do
+        [ -n "$set_name" ] && nft delete set inet filter "$set_name" 2>/dev/null
+    done < <(nft list sets inet filter 2>/dev/null | awk '$1=="set" && $2 ~ /^prov_v[46]_/ {print $2}')
+    if [ "$prov_rules" -gt 0 ]; then
+        green "端口地区限制规则：已清除 $prov_rules 条 drop"
+    fi
+
+    # 4. 端口 IP 来源限制：script_input / input 里带 saddr 或 nfproto 的
+    # accept 规则，换成同端口同协议的不限制放行。先补不限制放行再删
+    # 受限规则，中间不断口；SSH 端口跳过。只清脚本自己加的
+    # （comment "ScriptManaged"），手工规则不删、不改全网放行。
+    local ssh_ports=" $(get_ssh_ports 2>/dev/null) "
+    local cleared_ports=""
+    local manual_kept=0
+    local chain line handle proto port
+    for chain in script_input input; do
+        while read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in
+                *" saddr "*|*" nfproto "*) ;;
+                *) continue ;;
+            esac
+            case "$line" in *" accept"*) ;; *) continue ;; esac
+            # 手工加的限制规则（无 ScriptManaged 标记）不删、也不补
+            # 全网放行，避免把用户自己限的端口误开放。
+            case "$line" in
+                *'comment "ScriptManaged"'*) ;;
+                *) manual_kept=$((manual_kept + 1)); continue ;;
+            esac
+            handle=$(echo "$line" | grep -oE 'handle [0-9]+' | awk '{print $2}')
+            port=$(echo "$line" | grep -oE 'dport [0-9]+' | awk '{print $2}')
+            proto="tcp"
+            echo "$line" | grep -qw "udp" && proto="udp"
+            [ -z "$handle" ] || [ -z "$port" ] && continue
+            case "$ssh_ports" in
+                *" $port "*)
+                    yellow "端口 $port 是 SSH 端口，IP 限制保留未清。"
+                    continue ;;
+            esac
+            # 同端口同协议已有不限制放行就不用补。必须锚定行首：受限规则
+            # （ip saddr X tcp dport 443 accept）也含 "tcp dport 443 accept"，
+            # 不锚定会误判已有不限制放行、跳过补规则，删掉受限规则后端口
+            # 无放行被拦截默认丢弃（2026-12-27 清除后面板打不开）。
+            if ! nft list chain inet filter script_input 2>/dev/null | grep -qE "^[[:space:]]*$proto dport $port accept([[:space:]]|$)"; then
+                nft insert rule inet filter script_input "$proto" dport "$port" accept comment "ScriptManaged" 2>/dev/null
+            fi
+            if nft delete rule inet filter "$chain" handle "$handle" 2>/dev/null; then
+                case " $cleared_ports " in
+                    *" $port/$proto "*) ;;
+                    *) cleared_ports="$cleared_ports $port/$proto" ;;
+                esac
+            fi
+        done < <(nft -a list chain inet filter "$chain" 2>/dev/null | grep 'dport')
+    done
+    if [ -n "$cleared_ports" ]; then
+        green "端口 IP 来源限制：已清除$cleared_ports，恢复为不限制放行"
+    else
+        echo "端口 IP 来源限制：没有需要清除的脚本限制规则（SSH 端口与手工规则除外）"
+    fi
+    if [ "$manual_kept" -gt 0 ]; then
+        yellow "手工添加的 IP 限制规则 $manual_kept 条未动（非 ScriptManaged），需要清除请手动删除。"
     fi
 
     if save_nft_rules 2>/dev/null; then
@@ -14117,7 +14145,11 @@ PYEOF
     else
         yellow "防火墙规则保存失败，当前规则已生效，重启后可能恢复，请检查 /etc/nftables.conf。"
     fi
-    green "清除完成。面板地区限制立即失效，刷新页面即可打开。"
+    if [ "$nginx_reload_failed" -eq 1 ]; then
+        yellow "限制规则已清除，但 nginx 未重载成功，nginx 层判定可能仍在生效，请检查 nginx -t 后手动重载。"
+    else
+        green "清除完成。面板地区限制立即失效，刷新页面即可打开。"
+    fi
     sleep 2 && iptables_ssl
 }
 
@@ -16955,8 +16987,10 @@ FANOUTNGX
 # 新建 nginx 配置默认带真实 IP 还原：只信任 Cloudflare 官方段来源。
 fanout_write_real_ip_conf() {
     local conf="/etc/nginx/conf.d/fanout-real-ip.conf"
-    # 已有别的 real_ip_header 配置（非 proxy_protocol）就不重复写
-    if grep -rhsE '^[[:space:]]*real_ip_header[[:space:]]' /etc/nginx/conf.d/ /etc/nginx/sites-enabled/ 2>/dev/null | grep -qv 'proxy_protocol'; then
+    # 已有别的 real_ip_header 配置（非 proxy_protocol）就不重复写。
+    # 扫描时排除自己生成的 fanout-real-ip.conf，否则第二次调用会把
+    # 自己写的 real_ip_header 当成用户配置，CF 段永远刷不了。
+    if grep -rhsE --exclude='fanout-real-ip.conf' '^[[:space:]]*real_ip_header[[:space:]]' /etc/nginx/conf.d/ /etc/nginx/sites-enabled/ 2>/dev/null | grep -qv 'proxy_protocol'; then
         return 0
     fi
     local tmp

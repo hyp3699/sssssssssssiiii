@@ -403,6 +403,9 @@ type portProvNFTEnablePlan struct {
 	// orRegionLines：同步 script_input 地区集合 accept 的事务行
 	// （或模式补、与模式清），与主事务一起原子提交。
 	orRegionLines []string
+	// protos：要下 drop 的协议（空 = tcp+udp；nginx 判定端口 TCP 走
+	// nginx 层、只下 udp，免得同端口 UDP 服务地区限制失效）。
+	protos []string
 }
 
 // portProvLogLimit 地区丢弃日志 / 新连接日志的限速（每条规则各自一份）。
@@ -475,7 +478,11 @@ func buildPortProvRuleLines(b *strings.Builder, p portProvNFTEnablePlan) {
 		{provSetName(false, p.port), "ip"},
 		{provSetName(true, p.port), "ip6"},
 	} {
-		for _, proto := range []string{"tcp", "udp"} {
+		protos := p.protos
+		if len(protos) == 0 {
+			protos = []string{"tcp", "udp"}
+		}
+		for _, proto := range protos {
 			if p.logOn {
 				fmt.Fprintf(b, "add rule inet filter %s iifname != \"lo\" %s saddr != @%s %s dport %d %s log prefix \"%s\" level info comment \"%s\"\n",
 					portProvChain, fam.kw, fam.set, proto, p.port, portProvLogLimit, portProvDropLogPrefix(p.port), comment)
@@ -521,6 +528,12 @@ func buildPortProvSetDeleteScript(port int, exists4, exists6 bool) string {
 // 返回需要明说给用户的警告（如某族无段将全部拒绝）。任何一步失败都原样
 // 返回错误，事务失败时内核规则不变。调用方须持有 portProvMu。
 func applyPortProvincesNft(port int, norm []string) ([]string, error) {
+	return applyPortProvincesNftProtos(port, norm, nil)
+}
+
+// applyPortProvincesNftProtos 同 applyPortProvincesNft，只下指定协议
+// 的 drop（nginx 判定端口传 ["udp"]：TCP 走 nginx 层，UDP 保持 nft）。
+func applyPortProvincesNftProtos(port int, norm []string, protos []string) ([]string, error) {
 	db := provinceDBCurrent()
 	v4, v6, err := provinceRangesToCIDRs(db, norm)
 	if err != nil {
@@ -549,8 +562,9 @@ func applyPortProvincesNft(port int, norm []string) ([]string, error) {
 		deleteHandles: nftPortProvRuleHandles(port),
 		legacyHandles: nftPortProvLegacyHandles(port),
 		logOn:         connLogEnabledPorts()[port],
-		orAccepts:     orSourceAcceptSpecs(port),
+		orAccepts:     orSourceAcceptSpecsProtos(port, protos),
 		orRegionLines: orRegionAcceptScriptLines(port, orRegionAcceptSpecs(port)),
+		protos:        protos,
 	}
 	if err := applyNftScript(buildPortProvNFTEnableScript(plan)); err != nil {
 		return nil, err
@@ -570,6 +584,12 @@ func applyPortProvLogToggle(port int) error {
 	norm := portAllowedProvincesOf(port)
 	if len(norm) == 0 {
 		return nil
+	}
+	if portProvinceModeOf(port) == "nginx" {
+		if _, err := applyPortProvincesNftProtos(port, norm, []string{"udp"}); err != nil {
+			return err
+		}
+		return saveNftRules()
 	}
 	ex4, ex6 := nftSetExists(provSetName(false, port)), nftSetExists(provSetName(true, port))
 	if ex4 && ex6 && nftPortProvChainExists() {
@@ -600,6 +620,12 @@ func portProvRulesMatch(lines []string, logOn bool) bool {
 // portProvRulesMatchOr 同 portProvRulesMatch，另算或模式的来源命中
 // accept 条数（orAccepts）。
 func portProvRulesMatchOr(lines []string, logOn bool, orAccepts int) bool {
+	return portProvRulesMatchProtos(lines, logOn, orAccepts, 2)
+}
+
+// portProvRulesMatchProtos 同 portProvRulesMatchOr，protoCount 是下
+// drop 的协议数（nginx 判定端口只有 udp = 1）。
+func portProvRulesMatchProtos(lines []string, logOn bool, orAccepts int, protoCount int) bool {
 	logs, counters, accepts := 0, 0, 0
 	for _, l := range lines {
 		if strings.Contains(l, `log prefix "fanout-pd-`) {
@@ -615,10 +641,11 @@ func portProvRulesMatchOr(lines []string, logOn bool, orAccepts int) bool {
 	if accepts != orAccepts {
 		return false
 	}
+	drops := 2 * protoCount
 	if logOn {
-		return len(lines) == 8+orAccepts && logs == 4 && counters == 4
+		return len(lines) == 2*drops+orAccepts && logs == drops && counters == drops
 	}
-	return len(lines) == 4+orAccepts && logs == 0 && counters == 0
+	return len(lines) == drops+orAccepts && logs == 0 && counters == 0
 }
 
 // nftPortProvRuleLines 独立链里带该端口 comment 的规则原文行。
@@ -749,20 +776,34 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 		if err := setPortProvinceStateMode(port, norm, "nginx"); err != nil {
 			return nil, err
 		}
-		if err := syncNginxProvince(); err != nil {
+		warnings, err := syncNginxProvinceWarn()
+		if err != nil {
 			_ = setPortProvinceStateMode(port, old, oldMode)
 			_ = syncNginxProvince()
 			return nil, err
 		}
-		// 旧的 nft 判定残留清掉，避免 CDN 回源被防火墙先丢；或模式的
-		// 地区集合 accept 与集合会被一并删，再同步一次补回。
-		if err := removePortProvincesNft(port); err != nil {
-			return nil, err
+		// TCP 走 nginx 层；同端口 UDP 保持 nft drop（HY2/TUIC/QUIC
+		// 地区限制不失效），旧 TCP drop 一并被替换掉。或模式的地区
+		// 集合 accept 由 syncNginxProvince 与本次事务共同维护。
+		if !haveCmd("nft") {
+			warnings = append(warnings, "没有 nft 命令：同端口 UDP 地区限制未生效")
+		} else {
+			if err := ensureNftBase(); err != nil {
+				return nil, err
+			}
+			if _, err := applyPortProvincesNftProtos(port, norm, []string{"udp"}); err != nil {
+				_ = setPortProvinceStateMode(port, old, oldMode)
+				_ = syncNginxProvince()
+				return nil, err
+			}
+			if err := saveNftRules(); err != nil {
+				return nil, fmt.Errorf("保存 nft 规则失败: %w", err)
+			}
 		}
 		if err := syncNginxProvince(); err != nil {
 			return nil, err
 		}
-		return []string{"该端口是 nginx 网页服务，走 nginx 层判定：套 CDN 按还原的真实 IP 判省份；直连同样判定"}, nil
+		return append([]string{"该端口是 nginx 网页服务，走 nginx 层判定：套 CDN 按还原的真实 IP 判省份；直连同样判定；同端口 UDP 走防火墙判定"}, warnings...), nil
 	}
 	if !haveCmd("nft") {
 		return nil, fmt.Errorf("没有 nft 命令，无法设置端口连接地区限制")
@@ -824,11 +865,6 @@ func syncAllPortProvinceNft() error {
 func syncAllPortProvinceNftLocked() error {
 	provs := portAllowedProvinces()
 	modes := loadUserLimits().PortProvinceModes
-	for ps := range provs {
-		if modes[ps] == "nginx" {
-			delete(provs, ps) // nginx 层判定，不下 nft 规则
-		}
-	}
 	if len(provs) == 0 {
 		return nil
 	}
@@ -854,7 +890,13 @@ func syncAllPortProvinceNftLocked() error {
 		if err != nil || !validPort(port) {
 			continue
 		}
-		warnings, err := applyPortProvincesNft(port, provs[ps])
+		var warnings []string
+		if modes[ps] == "nginx" {
+			// TCP 走 nginx 层，UDP 保持 nft drop
+			warnings, err = applyPortProvincesNftProtos(port, provs[ps], []string{"udp"})
+		} else {
+			warnings, err = applyPortProvincesNft(port, provs[ps])
+		}
 		for _, w := range warnings {
 			log.Printf("端口 %d 连接地区限制警告: %s", port, w)
 		}
@@ -887,12 +929,6 @@ func reconcilePortProvinceNft() error {
 	portProvMu.Lock()
 	defer portProvMu.Unlock()
 	provs := portAllowedProvinces()
-	modes := loadUserLimits().PortProvinceModes
-	for ps := range provs {
-		if modes[ps] == "nginx" {
-			delete(provs, ps)
-		}
-	}
 	var orphans []int
 	for _, port := range nftPortProvOrphanPorts() {
 		if len(provs[strconv.Itoa(port)]) == 0 {
@@ -924,11 +960,6 @@ func reconcilePortProvinceNft() error {
 func portProvinceKernelInSync() bool {
 	provs := portAllowedProvinces()
 	modes := loadUserLimits().PortProvinceModes
-	for ps := range provs {
-		if modes[ps] == "nginx" {
-			delete(provs, ps)
-		}
-	}
 	if len(provs) == 0 {
 		return len(nftPortProvOrphanPorts()) == 0
 	}
@@ -940,7 +971,11 @@ func portProvinceKernelInSync() bool {
 		if err != nil || !validPort(port) {
 			continue
 		}
-		if !portProvRulesMatchOr(nftPortProvRuleLines(port), connLogEnabledPorts()[port], len(orSourceAcceptSpecs(port))) ||
+		protoCount, orSpecs := 2, orSourceAcceptSpecs(port)
+		if modes[ps] == "nginx" {
+			protoCount, orSpecs = 1, orSourceAcceptSpecsProtos(port, []string{"udp"})
+		}
+		if !portProvRulesMatchProtos(nftPortProvRuleLines(port), connLogEnabledPorts()[port], len(orSpecs), protoCount) ||
 			!nftSetExists(provSetName(false, port)) || !nftSetExists(provSetName(true, port)) ||
 			len(orRegionAcceptScriptLines(port, orRegionAcceptSpecs(port))) > 0 {
 			return false
@@ -956,6 +991,7 @@ func portProvinceKernelInSync() bool {
 
 // maybeReconcilePortProvinceNft 分钟对账：状态与内核不一致才全量重建。
 func maybeReconcilePortProvinceNft() {
+	migrateNginxPortLimits()
 	// nginx 判定对账：有 nginx 判定端口，或状态被外部清除后还留着
 	// 或模式地区 accept 残留时同步自愈。
 	needNginxSync := len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0
@@ -1061,9 +1097,15 @@ func portProvinceRiskHintWith(port int, process string, tcpIP, udpIP ipRestrict,
 			parts = append(parts, "该端口已设「仅 CDN IP」放行且不是 nginx 网页服务：回源来源是 CDN 边缘 IP（多为境外地址），防火墙地区限制会把 CDN 回源全部丢弃、站点/节点打不开，因此不能再开端口地区限制（关掉「两个都满足」开关改或模式则可以）；节点请改用节点页的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
 		}
 	}
-	if len(cdnTags) > 0 && !orCDNNodeOK(port) {
+	if len(cdnTags) > 0 && !orCDNNodeOK(port) && !nginxListensOnPort(port) {
 		parts = append(parts, "该端口上有开启 CDN 的节点（"+strings.Join(cdnTags, "、")+
 			"）：经 CDN 进来的连接来源是 CDN 边缘 IP（多为境外地址），端口地区限制会把 CDN 回源全部丢弃，因此不能开端口地区限制；请改用该节点的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
+	}
+	if (portProvinceModeOf(port) == "nginx" || len(portCustomIPsOf(port)) > 0) && !nginxListensOnPort(port) {
+		parts = append(parts, "该端口的 nginx 站点已不存在或未识别：地区/特定 IP 限制判定无处注入、当前未生效，请恢复站点或关闭限制")
+	}
+	if nginxListensOnPort(port) && nginxHasForeignRealIPHeader() {
+		parts = append(parts, "已有别的 real_ip_header 配置，fanout 真实 IP 还原未写入：nginx 层判定可能不准")
 	}
 	if strings.Contains(low, "cloudflared") {
 		parts = append(parts, "该端口由 cloudflared 隧道进程监听：隧道流量来源是本机回环（豁免不判定），连接地区限制对经隧道进来的连接不起作用")

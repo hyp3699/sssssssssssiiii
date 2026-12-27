@@ -1017,6 +1017,28 @@ func allowPortIPSync(port int, proto, ipMode string, customIPs, cdn []string) (*
 	return syncRes, nil
 }
 
+// reapplyIPRestrict 按解析出的限制重写某协议放行规则（回滚用）。
+func reapplyIPRestrict(port int, proto string, r ipRestrict) error {
+	switch r.Mode {
+	case ipModeCustom:
+		_, err := allowPortIPSync(port, proto, ipModeCustom, strings.Fields(r.Detail), nil)
+		return err
+	case ipModeCDN:
+		var vendors []string
+		for key := range cdnVendorsFromDetail(r.Detail) {
+			vendors = append(vendors, key)
+		}
+		_, err := allowPortIPSync(port, proto, ipModeCDN, nil, vendors)
+		return err
+	case ipModeIPv4, ipModeIPv6:
+		_, err := allowPortIPSync(port, proto, r.Mode, nil, nil)
+		return err
+	default:
+		_, err := allowPortIPSync(port, proto, ipModeNone, nil, nil)
+		return err
+	}
+}
+
 // setPortIPRestriction 保存端口 IP 来源限制。nginx 网页端口的 TCP
 // 「特定 IP」改走 nginx 层判定（按还原的真实 IP，套 CDN 也能认）：
 // 状态存 port_custom_ips，防火墙 TCP 只留不限制放行——否则 CDN 回源
@@ -1043,26 +1065,42 @@ func setPortIPRestriction(port int, proto, ipMode string, customIPs, cdn []strin
 		if err := validateIPMode(ipMode, customIPs, cdn); err != nil {
 			return "", nil, err
 		}
-		if err := setPortCustomIPsState(port, customIPs); err != nil {
-			return "", nil, err
-		}
-		if err := syncNginxProvince(); err != nil {
-			_ = setPortCustomIPsState(port, oldCustom)
-			_ = syncNginxProvince()
-			return "", nil, fmt.Errorf("特定 IP nginx 判定未生效，已回滚: %w", err)
-		}
-		// 防火墙 TCP 改不限制放行（判定已在 nginx 层）；UDP 照常
-		if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
-			_ = setPortCustomIPsState(port, oldCustom)
-			_ = syncNginxProvince()
-			return "", nil, err
-		}
+		prevTCP, prevUDP, _, _ := portSourceRestricts(port)
+		// UDP 先行：失败时 TCP 还没动，不会出现报失败但 TCP 已生效。
 		if hasUDP {
 			if _, err := allowPortIPSync(port, "udp", ipMode, customIPs, cdn); err != nil {
 				return "", nil, err
 			}
 		}
-		return "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN 也能认", nil, nil
+		rollbackUDP := func() {
+			if hasUDP {
+				_ = reapplyIPRestrict(port, "udp", prevUDP)
+			}
+		}
+		if err := setPortCustomIPsState(port, customIPs); err != nil {
+			rollbackUDP()
+			return "", nil, err
+		}
+		warnings, err := syncNginxProvinceWarn()
+		if err != nil {
+			_ = setPortCustomIPsState(port, oldCustom)
+			_ = syncNginxProvince()
+			rollbackUDP()
+			return "", nil, fmt.Errorf("特定 IP nginx 判定未生效，已回滚: %w", err)
+		}
+		// 防火墙 TCP 改不限制放行（判定已在 nginx 层）
+		if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
+			_ = setPortCustomIPsState(port, oldCustom)
+			_ = syncNginxProvince()
+			_ = reapplyIPRestrict(port, "tcp", prevTCP)
+			rollbackUDP()
+			return "", nil, err
+		}
+		msg := "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN 也能认"
+		if len(warnings) > 0 {
+			msg += "；" + strings.Join(warnings, "；")
+		}
+		return msg, nil, nil
 	}
 	syncRes, err := allowPortIPSync(port, proto, ipMode, customIPs, cdn)
 	if err != nil {

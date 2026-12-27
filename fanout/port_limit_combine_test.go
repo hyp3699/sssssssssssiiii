@@ -236,13 +236,13 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 	installSampleDB(t)
 	ports := map[int][]string{443: {"广东"}}
 	orSrc := map[int]ipRestrict{443: {Mode: ipModeCustom, Detail: "1.2.3.4 2001:db8::/32"}}
-	geo, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, nil, nil)
+	geo, _, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"geo $remote_addr $fanout_prov_443 {",
-		"geo $realip_remote_addr $fanout_src_443 {",
+		"geo $fanout_client_ip $fanout_prov_443 {",
+		"geo $fanout_peer_ip $fanout_src_443 {",
 		"    1.2.3.4 1;",
 		"    2001:db8::/32 1;",
 		"map \"$fanout_prov_443:$fanout_src_443\" $fanout_allow_443 {",
@@ -253,29 +253,29 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 		}
 	}
 	conf := "server {\n    listen 443 ssl;\n    location / { return 200; }\n}\n"
-	out := string(injectProvinceChecks([]byte(conf), ports, map[int]bool{443: true}, nil))
+	out := string(injectProvinceChecksBytes([]byte(conf), ports, map[int]bool{443: true}, nil))
 	if !strings.Contains(out, "if ($fanout_allow_443 = 0) { return 403; }") {
 		t.Errorf("或模式注入应判合并变量:\n%s", out)
 	}
-	out = string(injectProvinceChecks([]byte(conf), ports, nil, nil))
+	out = string(injectProvinceChecksBytes([]byte(conf), ports, nil, nil))
 	if !strings.Contains(out, "if ($fanout_prov_443 = 0) { return 403; }") {
 		t.Errorf("与模式注入应判地区变量:\n%s", out)
 	}
 	// 仅 IPv4 / 仅 CDN 来源变量
-	geo, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
+	geo, _, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
 		map[int]ipRestrict{443: {Mode: ipModeIPv4}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(geo, "map $realip_remote_addr $fanout_src_443 {") {
+	if !strings.Contains(geo, "map $fanout_peer_ip $fanout_src_443 {") {
 		t.Errorf("仅 IPv4 应生成 map 来源变量:\n%s", geo)
 	}
-	geo, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
+	geo, _, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),
 		map[int]ipRestrict{443: {Mode: ipModeCDN, Detail: "Cloudflare"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(geo, "geo $realip_remote_addr $fanout_src_443 {") ||
+	if !strings.Contains(geo, "geo $fanout_peer_ip $fanout_src_443 {") ||
 		!strings.Contains(geo, "104.16.0.0/13 1;") {
 		t.Errorf("仅 CDN 应生成 CF 段来源 geo:\n%s", geo)
 	}

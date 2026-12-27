@@ -14,12 +14,12 @@ import (
 // IP（$remote_addr）判，套 CDN 与直连都认；防火墙只留不限制放行。
 
 func TestRenderCustomIPGeoUsesRealIP(t *testing.T) {
-	geo, err := renderNginxProvinceGeo(nil, nil, nil,
+	geo, _, err := renderNginxProvinceGeo(nil, nil, nil,
 		map[int][]string{443: {"1.2.3.4", "2001:db8::/32"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(geo, "geo $remote_addr $fanout_custom_443") {
+	if !strings.Contains(geo, "geo $fanout_client_ip $fanout_custom_443") {
 		t.Errorf("特定 IP 应按还原真实 IP 判定:\n%s", geo)
 	}
 	for _, want := range []string{"1.2.3.4 1;", "2001:db8::/32 1;", "127.0.0.0/8 1;"} {
@@ -31,12 +31,12 @@ func TestRenderCustomIPGeoUsesRealIP(t *testing.T) {
 
 func TestInjectCustomIPCheckOnly(t *testing.T) {
 	site := "server {\n    listen 443 ssl;\n    server_name x;\n}\n"
-	out := string(injectProvinceChecks([]byte(site), nil, nil, map[int]bool{443: true}))
+	out := string(injectProvinceChecksBytes([]byte(site), nil, nil, map[int]bool{443: true}))
 	if !strings.Contains(out, "if ($fanout_custom_443 = 0) { return 403; }") {
 		t.Errorf("只设特定 IP 应注入判定行:\n%s", out)
 	}
 	// 清除后注入剥干净
-	out2 := string(injectProvinceChecks([]byte(out), nil, nil, nil))
+	out2 := string(injectProvinceChecksBytes([]byte(out), nil, nil, nil))
 	if strings.Contains(out2, "fanout_custom_443") || strings.Contains(out2, "fanout-province-") {
 		t.Errorf("清除后不应残留注入:\n%s", out2)
 	}
@@ -122,7 +122,7 @@ func TestCustomPlusProvinceCombine(t *testing.T) {
 	installSampleDB(t)
 	ports := map[int][]string{443: {"广东"}}
 	custom := map[int][]string{443: {"1.2.3.4"}}
-	geo, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), nil, custom, map[int]bool{443: true})
+	geo, _, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), nil, custom, map[int]bool{443: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,11 +130,11 @@ func TestCustomPlusProvinceCombine(t *testing.T) {
 		t.Errorf("或模式应合并地区与特定 IP:\n%s", geo)
 	}
 	conf := "server {\n    listen 443 ssl;\n}\n"
-	out := string(injectProvinceChecks([]byte(conf), ports, map[int]bool{443: true}, map[int]bool{443: true}))
+	out := string(injectProvinceChecksBytes([]byte(conf), ports, map[int]bool{443: true}, map[int]bool{443: true}))
 	if !strings.Contains(out, "if ($fanout_allow_443 = 0)") || strings.Contains(out, "if ($fanout_custom_443 = 0)") {
 		t.Errorf("或模式只判合并变量:\n%s", out)
 	}
-	out = string(injectProvinceChecks([]byte(conf), ports, nil, map[int]bool{443: true}))
+	out = string(injectProvinceChecksBytes([]byte(conf), ports, nil, map[int]bool{443: true}))
 	if !strings.Contains(out, "if ($fanout_prov_443 = 0)") || !strings.Contains(out, "if ($fanout_custom_443 = 0)") {
 		t.Errorf("与模式两条都判:\n%s", out)
 	}

@@ -210,6 +210,7 @@ func main() {
 		if err := ensureNginxRealIP(); err != nil {
 			log.Printf("nginx 真实 IP 还原配置写入失败: %v", err)
 		}
+		migrateNginxPortLimits()
 		if err := syncNginxProvince(); err != nil {
 			log.Printf("nginx 端口地区判定对账失败: %v", err)
 		}

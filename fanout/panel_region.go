@@ -190,11 +190,15 @@ func apiPanelRegion(a *Auth) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := panelRealIP(a, r)
 		curProv, curCountry := "", ""
-		if addr, err := netip.ParseAddr(ip); err == nil && !skipProvinceCheck(addr) {
-			if c, prov, ok := lookupProvinceOffline(addr.Unmap()); ok {
-				curCountry, curProv = c, prov
+		computeCur := func() {
+			curProv, curCountry = "", ""
+			if addr, err := netip.ParseAddr(ip); err == nil && !skipProvinceCheck(addr) {
+				if c, prov, ok := lookupProvinceOffline(addr.Unmap()); ok {
+					curCountry, curProv = c, prov
+				}
 			}
 		}
+		computeCur()
 		db := provinceDBCurrent()
 		state := func() map[string]any {
 			return map[string]any{
@@ -237,6 +241,7 @@ func apiPanelRegion(a *Auth) http.HandlerFunc {
 				return
 			}
 			db = provinceDBCurrent()
+			computeCur() // 离线库刚刷新，当前省份按新库重算再给确认弹窗
 			if db == nil || !db.loaded {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "离线分省库不可用，未保存"})
 				return

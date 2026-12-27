@@ -69,19 +69,19 @@ func TestEnsureNginxRealIPSkipsForeignHeader(t *testing.T) {
 func TestNginxProvinceInjection(t *testing.T) {
 	conf := "server {\n    listen 443 ssl;\n    server_name a.example.com;\n    location / { return 200; }\n}\n" +
 		"server {\n    listen 8443 ssl;\n    location / { return 200; }\n}\n" +
-		"server {\n    listen 127.0.0.1:9443 ssl proxy_protocol;\n    location / { return 200; }\n}\n"
+		"server {\n    listen 127.0.0.1:9443 proxy_protocol;\n    location / { return 200; }\n}\n"
 	ports := map[int][]string{443: {"广东"}}
-	out := string(injectProvinceChecks([]byte(conf), ports, nil, nil))
+	out := string(injectProvinceChecksBytes([]byte(conf), ports, nil, nil))
 	if strings.Count(out, "if ($fanout_prov_443 = 0) { return 403; }") != 1 {
 		t.Fatalf("应只注入 443 块一次:\n%s", out)
 	}
 	// 幂等
-	out2 := string(injectProvinceChecks([]byte(out), ports, nil, nil))
+	out2 := string(injectProvinceChecksBytes([]byte(out), ports, nil, nil))
 	if out2 != out {
 		t.Fatalf("注入应幂等:\n%s\n---\n%s", out, out2)
 	}
 	// 清除
-	clean := string(injectProvinceChecks([]byte(out), nil, nil, nil))
+	clean := string(injectProvinceChecksBytes([]byte(out), nil, nil, nil))
 	if strings.Contains(clean, "fanout-province") || clean != conf {
 		t.Fatalf("清除后应还原:\n%s", clean)
 	}
@@ -109,7 +109,7 @@ func TestSetPortProvincesNginxMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(geo), "geo $remote_addr $fanout_prov_443") ||
+	if !strings.Contains(string(geo), "geo $fanout_client_ip $fanout_prov_443") ||
 		!strings.Contains(string(geo), "1.0.0.0/23 1;") ||
 		!strings.Contains(string(geo), "127.0.0.0/8 1;") {
 		t.Fatalf("geo 配置不对:\n%s", geo)
