@@ -361,8 +361,8 @@ func trustedSourceReady() bool { return kernelHas("trusted_source_header") }
 // （旧单头 CF-Connecting-IP 字段保留兼容），节点层三家 CDN 都能还原；
 // 不支持（旧内核）严格保持旧单头下发，绝不写 trusted_source_rules
 // （旧内核遇 unknown field 直接 FATAL）。
-// 注意：暂不加进 kernelMissingMarkers——要等新内核真正编完发布、
-// 更新哈希后再加，否则线上旧内核会被更新检查误报「缺标记重装」。
+// 已进 kernelMissingMarkers：新内核已编完发布、固定哈希已更新，
+// 同版本重打前的旧构建缺此标记会被更新检查提示重装。
 func trustedRulesReady() bool { return kernelHas("trusted_source_rules") }
 
 // proxyProtocolReady 看内核支不支持入站顶层 proxy_protocol:true
@@ -376,11 +376,11 @@ func proxyProtocolReady() bool { return kernelHas("fanout_proxy_protocol_v1") }
 // kernelMissingMarkers 当前内核缺不缺面板要用的能力标记。同版本
 // 重打的构建靠它和老构建区分（版本号一样）：缺任一标记就说明
 // 装的是老构建，更新检查要提示重装同版本最新包。以后内核再加
-// 探针标记，这里同步加上。注意 trustedRulesReady（trusted_source_rules）
-// 暂不加在这里——要等新内核真正编完发布、更新哈希后再加。
+// 探针标记，这里同步加上（v1.10.0 起含 trustedRulesReady）。
 func kernelMissingMarkers() bool {
 	return !visionEncSupported() || !connIPLimitReady() ||
-		!provinceLimitReady() || !trustedSourceReady() || !proxyProtocolReady()
+		!provinceLimitReady() || !trustedSourceReady() || !proxyProtocolReady() ||
+		!trustedRulesReady()
 }
 
 func fileContains(path string, needle []byte) bool {

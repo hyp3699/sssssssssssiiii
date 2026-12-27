@@ -38,13 +38,17 @@ import (
 // 同日又重打（含 768d355 的 conn.go 半关闭返回错误修复）：
 // Release checksums.txt 与 GitHub API 资产 digest 一致，amd64/arm64 包
 // 已下载实算 SHA256 一致。
+// 2026-12-27 再重打（含 be32464 三家 CDN 真实 IP 还原规则表
+// trusted_source_rules：Cloudflare / AWS CloudFront / Gcore）：
+// Release checksums.txt 与 GitHub API 资产 digest 一致，amd64/arm64 包
+// 已下载实算 SHA256 一致。
 var singboxPinnedHashes = map[string]string{
 	"v1.14.8-xhttp-limiter/linux-amd64":  "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
 	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
 	"v1.14.10-xhttp-limiter/linux-amd64": "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
 	"v1.14.10-xhttp-limiter/linux-arm64": "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
-	"v1.14.11-xhttp-limiter/linux-amd64": "c1f77b4bc4976792c2d81fecaf780f0b3889600702da2a1569df08184c016e3f",
-	"v1.14.11-xhttp-limiter/linux-arm64": "bd4a919d653275934e4172ff7f547232d07306c1f9087689095fe5364bebfef2",
+	"v1.14.11-xhttp-limiter/linux-amd64": "f84cfa6949787e2732b07c35472eda1ad30b406e55adad587f8b0f97917e282a",
+	"v1.14.11-xhttp-limiter/linux-arm64": "043128005b8dd0f04a02b39e19f54aae8fc83270c7be830716bf276b6357f270",
 }
 
 // verifySingboxTarball 校验下载的 tarball（S5），来源顺序：

@@ -11,8 +11,9 @@ import (
 const rulesKernelMarkers = newKernelMarkers + " trusted_source_rules"
 
 // 内核能力门控：trusted_source_rules 标记在才 trustedRulesReady；
-// 暂不把 trustedRulesReady 加进 kernelMissingMarkers（要等新内核真正
-// 编完发布再加，否则线上旧内核更新检查会误报重装）。
+// v1.10.0 起已把 trustedRulesReady 加进 kernelMissingMarkers（新内核
+// 已编完发布、固定哈希已更新），缺此标记的同版本旧内核会被更新检查
+// 提示重装。
 func TestTrustedRulesKernelProbe(t *testing.T) {
 	lp, _ := setupPanel(t)
 	v1728VisionEnc(t, true)
@@ -20,25 +21,28 @@ func TestTrustedRulesKernelProbe(t *testing.T) {
 	if trustedRulesReady() {
 		t.Fatal("单头内核（无 trusted_source_rules 标记）不应 trustedRulesReady")
 	}
-	if kernelMissingMarkers() {
-		t.Fatal("标记齐全的单头内核 kernelMissingMarkers 应为 false")
+	if !kernelMissingMarkers() {
+		t.Fatal("单头内核缺 trusted_source_rules 标记，kernelMissingMarkers 应为 true")
 	}
 	writeFakeKernel(t, lp, strings.Fields(rulesKernelMarkers)...)
 	if !trustedRulesReady() || !trustedSourceReady() {
 		t.Fatal("带 trusted_source_rules 标记的内核应 trustedRulesReady + trustedSourceReady")
 	}
 	if kernelMissingMarkers() {
-		t.Fatal("trusted_source_rules 标记不该进 kernelMissingMarkers：加标记不应改变缺标记判定")
+		t.Fatal("标记齐全（含 trusted_source_rules）kernelMissingMarkers 应为 false")
 	}
-	// 旧内核（只有 bandwidth-limiter）+ 规则标记也不该被当成缺标记判定变化。
+	// 旧内核（只有 bandwidth-limiter）+ 规则标记：trustedRulesReady 只看标记，
+	// 但其余标记仍缺，kernelMissingMarkers 仍为 true。
 	writeFakeKernel(t, lp, "bandwidth-limiter")
-	oldMissing := kernelMissingMarkers()
+	if !kernelMissingMarkers() {
+		t.Fatal("旧内核 kernelMissingMarkers 应为 true")
+	}
 	writeFakeKernel(t, lp, "bandwidth-limiter", "trusted_source_rules")
 	if trustedRulesReady() != true {
 		t.Fatal("仅规则标记时 trustedRulesReady 应为 true（探针只看标记）")
 	}
-	if oldMissing != kernelMissingMarkers() {
-		t.Fatal("trustedRulesReady 不应影响 kernelMissingMarkers")
+	if !kernelMissingMarkers() {
+		t.Fatal("只补 trusted_source_rules 仍缺其余标记，kernelMissingMarkers 应仍为 true")
 	}
 	_ = os.Remove(lp.Bin)
 	if trustedRulesReady() {
