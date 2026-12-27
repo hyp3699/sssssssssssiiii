@@ -2248,6 +2248,8 @@ const adminJs1534 = fs.readFileSync('web/admin.js', 'utf8');
   assert(settingsHTML.includes('面板访问地区') && settingsHTML.includes('id="panelRegionGrid"') && settingsHTML.includes('id="panelRegionSave"'), '设置里有面板访问地区多选与保存');
   const appJsRegion = fs.readFileSync('web/app.js', 'utf8');
   assert(appJsRegion.includes("api('/api/settings/panel-region'") && appJsRegion.includes('need_confirm') && appJsRegion.includes('loadPanelRegion()'), '面板地区保存走 panel-region 接口且处理二次确认');
+  const adminJsRegion = fs.readFileSync('web/admin.js', 'utf8');
+  assert(adminJsRegion.includes('判定方式：nginx 层判定') && adminJsRegion.includes('判定方式：防火墙判定') && adminJsRegion.includes('nginx_ports'), '端口地区弹窗区分 nginx/防火墙判定方式');
   assert(webGo.includes('id="cfmanage"'), '有 Cloudflare 管理弹窗 #cfmanage');
   const cfManageHTML = webGo.slice(webGo.indexOf('<div class="modal cfmanage" id="cfmanage">'), webGo.indexOf('<div class="modal', webGo.indexOf('<div class="modal cfmanage" id="cfmanage">') + 10));
   const iCFH2 = cfManageHTML.indexOf('<h2>Cloudflare</h2>');

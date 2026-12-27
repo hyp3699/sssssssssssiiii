@@ -1605,6 +1605,11 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 	}
 	// 端口级连接地区限制（nftables 集合/规则，见 port_province_nft.go）
 	// 同样读这份离线库：有启用的端口限制就按新库自动重建并原子重载。
+	if len(nginxProvincePorts()) > 0 {
+		if perr := syncNginxProvince(); perr != nil {
+			log.Printf("离线分省库更新后重建 nginx 端口地区判定失败: %v", perr)
+		}
+	}
 	if len(portAllowedProvinces()) > 0 {
 		if perr := syncAllPortProvinceNft(); perr != nil {
 			log.Printf("离线分省库更新后重建端口连接地区限制失败: %v", perr)

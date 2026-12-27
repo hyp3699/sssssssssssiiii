@@ -206,6 +206,13 @@ func main() {
 		if err := ensurePanelWebSocket(); err != nil {
 			log.Printf("面板反代 WebSocket 配置写入失败: %v", err)
 		}
+		// nginx 真实 IP 还原（CF 段）+ nginx 层端口地区判定对账
+		if err := ensureNginxRealIP(); err != nil {
+			log.Printf("nginx 真实 IP 还原配置写入失败: %v", err)
+		}
+		if err := syncNginxProvince(); err != nil {
+			log.Printf("nginx 端口地区判定对账失败: %v", err)
+		}
 		log.Printf("正在拉取节点列表...")
 		if n, err := mgr.RefreshNodes(); err != nil {
 			log.Printf("拉取失败（可在 Web 界面重试）: %v", err)

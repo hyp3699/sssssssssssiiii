@@ -449,6 +449,9 @@ func enableSelfStealForPort(domain, service string, desiredPort int) (selfStealS
 		_ = tx.rollback()
 		return st, err
 	}
+	if err := ensureNginxRealIP(); err != nil {
+		log.Printf("nginx 真实 IP 还原配置写入失败: %v", err)
+	}
 	return st, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -394,7 +395,16 @@ func saveCloudflareRanges(v4, v6 []string) error {
 	}
 	path := cloudflareRangesPath()
 	_ = os.MkdirAll(filepath.Dir(path), 0755)
-	return writeFileAtomic(path, append(blob, '\n'), 0644)
+	if err := writeFileAtomic(path, append(blob, '\n'), 0644); err != nil {
+		return err
+	}
+	// CF 段更新了，nginx 真实 IP 还原配置跟着刷新
+	go func() {
+		if err := ensureNginxRealIP(); err != nil {
+			log.Printf("CF 段更新后刷新 nginx 真实 IP 还原配置失败: %v", err)
+		}
+	}()
+	return nil
 }
 
 // loadCloudflareRanges 读落盘缓存；没有/坏了/比内置快照还旧都

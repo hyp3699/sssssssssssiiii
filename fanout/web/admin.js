@@ -1590,6 +1590,8 @@ var nodeProvSettings = {offline_only: false, official_sources_only: false};
 var nodeProvMode = 'node';
 var nodeProvPort = 0;
 var nodeProvRisk = '';
+var nodeProvNginxPorts = [];
+var nodeProvModes = {};
 var nodeProvTouched = false;
 
 // ---- 修改端口 ----
@@ -1845,7 +1847,11 @@ function portProvBoxHTML(selected, db, settings, port, risk){
   settings = settings || {};
   const sel = new Set(selected || []);
   const chips = CN_PROVINCES.map(p => '<button class="pchip' + (sel.has(p) ? ' on' : '') + '" data-prov="' + p + '">' + p + '</button>').join('');
-  return (risk ? '<div class="errline">' + esc(risk) + '</div>' : '')
+  const isNginx = (nodeProvNginxPorts || []).includes(Number(port)) || nodeProvModes[String(port)] === 'nginx';
+  const modeLine = '<div class="hintline">' + (isNginx
+    ? '判定方式：nginx 层判定（网页服务，套 CDN 按还原的真实 IP 判省份）'
+    : '判定方式：防火墙判定（非 nginx 网页服务，套 CDN 会挡全部回源）') + '</div>';
+  return modeLine + (risk ? '<div class="errline">' + esc(risk) + '</div>' : '')
     + '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
     + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db, true)) + '</div>'
     + ((db && db.loaded && !db.count_v6) ? '<div class="hintline bad">警告：离线库还没有 IPv6 段表，保存后 IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」补齐 IPv6。</div>' : '')
@@ -1858,7 +1864,9 @@ function portProvBoxHTML(selected, db, settings, port, risk){
     + '</div></div>'
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'
-    + '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃，所以「仅 CDN IP」放行的端口和挂着开 CDN 节点的端口不允许开启，节点请改用节点页「连接限制」（按 CF-Connecting-IP 还原真实 IP）；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>';
+    + (isNginx
+      ? '<div class="hintline">只用离线库：境外、非所选省份、库里没有的新号段都会被拒绝（403）；回环/私网来源豁免。经隧道进来的来源是回环、豁免不判定。</div></div>'
+      : '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃，所以「仅 CDN IP」放行的端口和挂着开 CDN 节点的端口不允许开启，节点请改用节点页「连接限制」（按 CF-Connecting-IP 还原真实 IP）；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>');
 }
 
 var nodeProvSaving = false;
@@ -1990,6 +1998,8 @@ async function openNodeProvBoxForPort(port, risk){
     if(d && !d.error){
       let changed = false;
       if(d.province_db){ nodeProvDB = d.province_db; changed = true; }
+      if(Array.isArray(d.nginx_ports)){ nodeProvNginxPorts = d.nginx_ports; changed = true; }
+      if(d.port_province_modes){ nodeProvModes = d.port_province_modes; changed = true; }
       if(d.province_settings){ nodeProvSettings = d.province_settings; changed = true; }
       if(!nodeProvTouched && d.port_provinces && typeof d.port_provinces === 'object' && Object.prototype.hasOwnProperty.call(d.port_provinces, String(port))){
         nodeProvSel = new Set(d.port_provinces[String(port)] || []);

@@ -230,17 +230,32 @@ func portAllowedProvincesOf(port int) []string {
 
 // setPortProvinceState 写入/清除一个端口的地区限制状态（nil/空 = 删除该项）。
 func setPortProvinceState(port int, norm []string) error {
+	return setPortProvinceStateMode(port, norm, "")
+}
+
+// setPortProvinceStateMode 同 setPortProvinceState，并记判定方式
+// （"nginx" = nginx 层判定，空 = nftables 防火墙判定）。
+func setPortProvinceStateMode(port int, norm []string, mode string) error {
 	userLimitMu.Lock()
 	defer userLimitMu.Unlock()
 	st := loadUserLimits()
 	if st.PortProvinces == nil {
 		st.PortProvinces = map[string][]string{}
 	}
+	if st.PortProvinceModes == nil {
+		st.PortProvinceModes = map[string]string{}
+	}
 	key := strconv.Itoa(port)
 	if len(norm) == 0 {
 		delete(st.PortProvinces, key)
+		delete(st.PortProvinceModes, key)
 	} else {
 		st.PortProvinces[key] = norm
+		if mode == "nginx" {
+			st.PortProvinceModes[key] = "nginx"
+		} else {
+			delete(st.PortProvinceModes, key)
+		}
 	}
 	return saveUserLimits(st)
 }
@@ -670,11 +685,44 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 	portProvMu.Lock()
 	defer portProvMu.Unlock()
 	old := portAllowedProvincesOf(port)
+	oldMode := portProvinceModeOf(port)
 	if len(norm) == 0 {
 		if err := removePortProvincesNft(port); err != nil {
 			return nil, err
 		}
-		return nil, setPortProvinceState(port, nil)
+		if err := setPortProvinceState(port, nil); err != nil {
+			return nil, err
+		}
+		if oldMode == "nginx" {
+			if err := syncNginxProvince(); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	// 端口上是 nginx http 站点：走 nginx 层判定（real_ip 还原真实 IP 后
+	// 按省份放行/拒绝），套 CDN 也能判，不走 nftables。
+	if nginxListensOnPort(port) {
+		if !portHasAcceptRule(port) {
+			return nil, fmt.Errorf("端口 %d 还没放行：请先在「已放行端口」里放行该端口，再设置连接地区限制", port)
+		}
+		db := provinceDBCurrent()
+		if _, _, err := provinceRangesToCIDRs(db, norm); err != nil {
+			return nil, err
+		}
+		if err := setPortProvinceStateMode(port, norm, "nginx"); err != nil {
+			return nil, err
+		}
+		if err := syncNginxProvince(); err != nil {
+			_ = setPortProvinceStateMode(port, old, oldMode)
+			_ = syncNginxProvince()
+			return nil, err
+		}
+		// 旧的 nft 判定残留清掉，避免 CDN 回源被防火墙先丢
+		if err := removePortProvincesNft(port); err != nil {
+			return nil, err
+		}
+		return []string{"该端口是 nginx 网页服务，走 nginx 层判定：套 CDN 按还原的真实 IP 判省份；直连同样判定"}, nil
 	}
 	if !haveCmd("nft") {
 		return nil, fmt.Errorf("没有 nft 命令，无法设置端口连接地区限制")
@@ -729,6 +777,12 @@ func syncAllPortProvinceNft() error {
 
 func syncAllPortProvinceNftLocked() error {
 	provs := portAllowedProvinces()
+	modes := loadUserLimits().PortProvinceModes
+	for ps := range provs {
+		if modes[ps] == "nginx" {
+			delete(provs, ps) // nginx 层判定，不下 nft 规则
+		}
+	}
 	if len(provs) == 0 {
 		return nil
 	}
@@ -787,6 +841,12 @@ func reconcilePortProvinceNft() error {
 	portProvMu.Lock()
 	defer portProvMu.Unlock()
 	provs := portAllowedProvinces()
+	modes := loadUserLimits().PortProvinceModes
+	for ps := range provs {
+		if modes[ps] == "nginx" {
+			delete(provs, ps)
+		}
+	}
 	var orphans []int
 	for _, port := range nftPortProvOrphanPorts() {
 		if len(provs[strconv.Itoa(port)]) == 0 {
@@ -817,6 +877,12 @@ func reconcilePortProvinceNft() error {
 // 全量重建（集合内容被 flush 的情形靠同值保存/离线库刷新/启动对账修）。
 func portProvinceKernelInSync() bool {
 	provs := portAllowedProvinces()
+	modes := loadUserLimits().PortProvinceModes
+	for ps := range provs {
+		if modes[ps] == "nginx" {
+			delete(provs, ps)
+		}
+	}
 	if len(provs) == 0 {
 		return len(nftPortProvOrphanPorts()) == 0
 	}
@@ -843,6 +909,11 @@ func portProvinceKernelInSync() bool {
 
 // maybeReconcilePortProvinceNft 分钟对账：状态与内核不一致才全量重建。
 func maybeReconcilePortProvinceNft() {
+	if len(nginxProvincePorts()) > 0 {
+		if err := syncNginxProvince(); err != nil {
+			log.Printf("端口地区限制 nginx 判定对账失败: %v", err)
+		}
+	}
 	if len(portAllowedProvinces()) == 0 && !haveCmd("nft") {
 		return
 	}
@@ -877,10 +948,17 @@ func cleanupPortProvincesIfClosed(port int) error {
 	if portHasAcceptRule(port) {
 		return nil
 	}
+	wasNginx := portProvinceModeOf(port) == "nginx"
 	if err := removePortProvincesNft(port); err != nil {
 		return err
 	}
-	return setPortProvinceState(port, nil)
+	if err := setPortProvinceState(port, nil); err != nil {
+		return err
+	}
+	if wasNginx {
+		return syncNginxProvince()
+	}
+	return nil
 }
 
 // portProvinceRiskHint 给前端弹窗的醒目提示：面板/网页端口设错地区可能
@@ -900,8 +978,10 @@ func portProvinceRiskHintWith(port int, process string, tcpIP, udpIP ipRestrict,
 		strings.Contains(low, "nginx") || strings.Contains(low, "fanout") {
 		parts = append(parts, "这是面板/网页服务端口：设错省份可能导致管理页面或站点打不开，请先确认自己所在省份再保存")
 	}
-	if tcpIP.Mode == ipModeCDN || udpIP.Mode == ipModeCDN {
-		parts = append(parts, "该端口已设「仅 CDN IP」放行：回源来源是 CDN 边缘 IP（多为境外地址），连接地区限制会把 CDN 回源全部丢弃、站点/节点打不开，因此不能再开端口地区限制；节点请改用节点页的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
+	if nginxListensOnPort(port) {
+		parts = append(parts, "该端口是 nginx 网页服务：地区限制走 nginx 层判定，套 CDN 按还原的真实 IP 判省份")
+	} else if tcpIP.Mode == ipModeCDN || udpIP.Mode == ipModeCDN {
+		parts = append(parts, "该端口已设「仅 CDN IP」放行且不是 nginx 网页服务：回源来源是 CDN 边缘 IP（多为境外地址），防火墙地区限制会把 CDN 回源全部丢弃、站点/节点打不开，因此不能再开端口地区限制；节点请改用节点页的「连接限制」（按 CF-Connecting-IP 还原真实客户端 IP 判定）")
 	}
 	if len(cdnTags) > 0 {
 		parts = append(parts, "该端口上有开启 CDN 的节点（"+strings.Join(cdnTags, "、")+
@@ -1007,6 +1087,32 @@ func nodeCDNPortProvinceConflict(n *node) (int, []string) {
 	return 0, nil
 }
 
+// portProvinceModesMap 端口 → 判定方式（只含 nginx 判定的端口）。
+func portProvinceModesMap() map[string]string {
+	out := map[string]string{}
+	for ps, m := range loadUserLimits().PortProvinceModes {
+		if m == "nginx" && len(portAllowedProvincesOf(mustAtoi(ps))) > 0 {
+			out[ps] = m
+		}
+	}
+	return out
+}
+
+func mustAtoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+// nginxPortList nginx http 站点监听的端口（保存时走 nginx 层判定）。
+func nginxPortList() []int {
+	out := []int{}
+	for p := range nginxHTTPPorts() {
+		out = append(out, p)
+	}
+	sort.Ints(out)
+	return out
+}
+
 // ---- HTTP：GET/POST /api/firewall/provinces ----
 
 // apiFirewallProvinces 读取/设置端口级连接地区限制（nftables 防火墙层）。
@@ -1017,10 +1123,12 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                true,
-			"port_provinces":    portProvincesMap(),
-			"province_db":       provinceDBStatusNow(),
-			"province_settings": loadProvinceSettings(),
+			"ok":                  true,
+			"port_provinces":      portProvincesMap(),
+			"port_province_modes": portProvinceModesMap(),
+			"nginx_ports":         nginxPortList(),
+			"province_db":         provinceDBStatusNow(),
+			"province_settings":   loadProvinceSettings(),
 		})
 	case http.MethodPost:
 		var in struct {
@@ -1029,7 +1137,7 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": "请求格式错误", "port_provinces": portProvincesMap(),
+				"error": "请求格式错误", "port_provinces": portProvincesMap(), "port_province_modes": portProvinceModesMap(), "nginx_ports": nginxPortList(),
 				"province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings(),
 			})
 			return
@@ -1046,16 +1154,18 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 		recordOp("端口连接地区限制", detail, err)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": err.Error(), "port_provinces": portProvincesMap(),
+				"error": err.Error(), "port_provinces": portProvincesMap(), "port_province_modes": portProvinceModesMap(), "nginx_ports": nginxPortList(),
 				"province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings(),
 			})
 			return
 		}
 		resp := map[string]any{
-			"ok":                true,
-			"port_provinces":    portProvincesMap(),
-			"province_db":       provinceDBStatusNow(),
-			"province_settings": loadProvinceSettings(),
+			"ok":                  true,
+			"port_provinces":      portProvincesMap(),
+			"port_province_modes": portProvinceModesMap(),
+			"nginx_ports":         nginxPortList(),
+			"province_db":         provinceDBStatusNow(),
+			"province_settings":   loadProvinceSettings(),
 		}
 		if len(warnings) > 0 {
 			resp["warnings"] = warnings

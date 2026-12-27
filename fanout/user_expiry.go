@@ -115,6 +115,9 @@ type userLimitStore struct {
 	// （含登录页，见 panel_region.go）；空/缺失 = 不限。sb.sh 的
 	// 「清除 IP 和地区限制」清这个字段。
 	PanelProvinces []string `json:"panel_provinces,omitempty"`
+	// PortProvinceModes 是端口地区限制的判定方式：端口号字符串 →
+	// "nginx"（nginx 层按还原真实 IP 判定）/ 缺失 = nftables 防火墙判定。
+	PortProvinceModes map[string]string `json:"port_province_modes,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
 	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
 	// 缺失/false = 关闭，保持旧行为。

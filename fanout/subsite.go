@@ -212,6 +212,9 @@ func writeSubSite(cert, prefix string, port int) error {
 	if err := writeVerified(lp.NginxSubConf, []byte(conf), 0644, nginxTest); err != nil {
 		return fmt.Errorf("订阅主站配置未通过 nginx -t: %w", err)
 	}
+	if err := ensureNginxRealIP(); err != nil {
+		log.Printf("nginx 真实 IP 还原配置写入失败: %v", err)
+	}
 	_ = allowPort(port, "tcp")
 	// 订阅域名正好是已有 nginx 站点（反代站点 / sites-enabled 站点 / 偷自己
 	// 伪装站）的域名时，立即把订阅片段的 include 注进去并重载生效，

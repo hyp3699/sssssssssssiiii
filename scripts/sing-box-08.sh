@@ -14062,6 +14062,45 @@ PYEOF
         echo "端口 IP 来源限制：没有需要清除的（SSH 端口除外）"
     fi
 
+    # nginx 层地区判定：删 geo 配置、剥掉站点里的判定注入块，重载 nginx
+    local nginx_changed=0
+    if [ -f /etc/nginx/conf.d/fanout-province-geo.conf ]; then
+        rm -f /etc/nginx/conf.d/fanout-province-geo.conf
+        nginx_changed=1
+    fi
+    local site_file
+    for site_file in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
+        [ -f "$site_file" ] || continue
+        if grep -q '# fanout-province-' "$site_file" 2>/dev/null; then
+            python3 - "$site_file" <<'PYEOF'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
+out, skip = [], False
+for ln in lines:
+    t = ln.strip()
+    if t.startswith("# fanout-province-") and t.endswith(" begin"):
+        skip = True
+        continue
+    if skip:
+        if t.startswith("# fanout-province-") and t.endswith(" end"):
+            skip = False
+        continue
+    out.append(ln)
+open(path, "w", encoding="utf-8").write("\n".join(out))
+PYEOF
+            nginx_changed=1
+        fi
+    done
+    if [ "$nginx_changed" -eq 1 ]; then
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || true
+            green "nginx 层地区判定：已清除并重载"
+        else
+            yellow "nginx 配置校验未通过，未重载；请检查 nginx -t 输出。"
+        fi
+    fi
+
     if save_nft_rules 2>/dev/null; then
         green "防火墙规则已保存，重启后仍生效。"
     else
@@ -16876,6 +16915,7 @@ server {
     }
 }
 FANOUTNGX
+    fanout_write_real_ip_conf
     nginx_prune_dangling
     # 老版本 nginx 不认 "http2 on;"，改用 listen ... ssl http2
     if ! nginx -t >/dev/null 2>&1; then
@@ -16899,6 +16939,44 @@ FANOUTNGX
     fanout_wait_ready || { red "切换域名后 15 秒内没就绪，日志："; fanout_show_logs 25; return 1; }
     green "域名已设置：现在只能通过 HTTPS 域名访问（IP:端口 已关闭）"
     fanout_show_addr
+}
+
+# 新建 nginx 配置默认带真实 IP 还原：只信任 Cloudflare 官方段来源。
+fanout_write_real_ip_conf() {
+    local conf="/etc/nginx/conf.d/fanout-real-ip.conf"
+    # 已有别的 real_ip_header 配置（非 proxy_protocol）就不重复写
+    if grep -rhsE '^[[:space:]]*real_ip_header[[:space:]]' /etc/nginx/conf.d/ /etc/nginx/sites-enabled/ 2>/dev/null | grep -qv 'proxy_protocol'; then
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp) || return 0
+    if python3 - "$tmp" <<'PYEOF'
+import ipaddress, sys, urllib.request
+out = ["# fanout 生成：Cloudflare 回源真实 IP 还原，只信任 CF 官方段来源。"]
+try:
+    for url in ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"):
+        data = urllib.request.urlopen(url, timeout=10).read().decode().split()
+        for item in data:
+            net = ipaddress.ip_network(item)
+            out.append(f"set_real_ip_from {net};")
+except Exception:
+    sys.exit(1)
+if len(out) < 5:
+    sys.exit(1)
+out.append("real_ip_header CF-Connecting-IP;")
+open(sys.argv[1], "w").write("\n".join(out) + "\n")
+PYEOF
+    then
+        mkdir -p /etc/nginx/conf.d
+        cp -f "$tmp" "$conf"
+        if ! nginx -t >/dev/null 2>&1; then
+            rm -f "$conf"
+            yellow "真实 IP 还原配置未通过 nginx -t，已跳过（面板启动时会自动补）。"
+        fi
+    else
+        yellow "拉取 Cloudflare IP 段失败，真实 IP 还原配置稍后由面板补上。"
+    fi
+    rm -f "$tmp"
 }
 
 fanout_remove_domain() {
