@@ -42,6 +42,9 @@ func (o Options) Validate() error {
 	if _, err := parseTrustedSourcePeers(o.TrustedSourcePeers); err != nil {
 		return err
 	}
+	if _, err := parseTrustedSourceRules(o.TrustedSourceRules); err != nil {
+		return err
+	}
 
 	if o.GRPCFraming {
 		switch o.Mode {

@@ -7505,6 +7505,13 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(provHtml.includes('节点层真实 IP 还原') && provHtml.includes('CF-Connecting-IP') &&
     provHtml.includes('AWS CloudFront') && provHtml.includes('Gcore'),
     '节点连接限制写明内核单头模式仅支持 Cloudflare，AWS CloudFront / Gcore 节点层暂不支持');
+  assert(provHtml.includes('单头模式') && provHtml.includes('更新 sing-box 内核后生效'),
+    '未升级内核时提示需在系统页更新 sing-box 内核后生效');
+  const provRules = ctx.nodeProvBoxHTML(Object.assign({}, wsNode2, { trusted_rules: true }), [], { loaded: true });
+  assert(provRules.includes('已支持三家 CDN') && provRules.includes('CloudFront-Viewer-Address') &&
+    provRules.includes('X-Real-IP') && provRules.includes('回退 X-Forwarded-For 最右') &&
+    !provRules.includes('单头模式'),
+    '内核支持 trusted_source_rules 时节点弹窗显示已支持三家 CDN');
   assert(!provHtml.includes('id="nProvOfflineOnly" checked') && !provHtml.includes('id="nProvOfficialOnly" checked'),
     '两个开关默认关闭');
   const provToggles = ctx.nodeProvBoxHTML(wsNode2, ['广东'], { loaded: true }, { offline_only: true, official_sources_only: true });

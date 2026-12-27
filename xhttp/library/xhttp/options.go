@@ -129,6 +129,14 @@ type Options struct {
 	// assert TrustedSourceHeader. Empty means any TCP peer may.
 	TrustedSourcePeers []string `json:"trusted_source_peers,omitempty"`
 
+	// TrustedSourceRules (server only): per-vendor rules (Cloudflare,
+	// AWS CloudFront, Gcore, ...). The first rule whose Peers contain
+	// the TCP peer IP owns the connection and only its Header (plus
+	// X-Forwarded-For when FallbackXFF is set) is honoured, never
+	// another vendor's header. A rule with empty Peers is a
+	// validation error. Takes precedence over TrustedSourceHeader.
+	TrustedSourceRules []TrustedSourceRule `json:"trusted_source_rules,omitempty"`
+
 	// DownloadSettings overrides the separate GET used by packet-up, stream-up
 	// and stream-down. For a different dialer, destination or TLS configuration,
 	// use NewClientWithDownload.

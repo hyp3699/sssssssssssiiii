@@ -508,7 +508,7 @@ async function loadNodes(quiet){
       if(n) nodeCur = Object.assign(nodeCur, {quick_on: n.quick_on, quick_domain: n.quick_domain,
         quick_last_fail: n.quick_last_fail,
         port_ok: n.port_ok, cdn_domains: n.cdn_domains, links: n.links, hop_on: n.hop_on, hop_range: n.hop_range, obfs_on: n.obfs_on, obfs_type: n.obfs_type,
-        allowed_provinces: n.allowed_provinces, province_limit_block: n.province_limit_block});
+        allowed_provinces: n.allowed_provinces, province_limit_block: n.province_limit_block, trusted_rules: n.trusted_rules});
       if(n && $('#nQuickDom')) $('#nQuickDom').textContent = n.quick_domain || '还没有分配域名';
       if(n && $('#nQuickFail')) $('#nQuickFail').textContent = n.quick_last_fail || '';
       if(n && $('#nLinks')) $('#nLinks').textContent = (n.links || []).join('\n') || '（还没有链接文件）';
@@ -1773,7 +1773,9 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
     + '</div></div>'
-    + '<div class="hintline">节点层真实 IP 还原（sing-box 内核单头模式）：当前内核只支持 Cloudflare 的 CF-Connecting-IP；套 AWS CloudFront（CloudFront-Viewer-Address 带端口）或 Gcore 的节点暂不能在节点层还原，需等内核更新。面板与 nginx 网页端口的地区限制已支持三家 CDN。</div>'
+    + '<div class="hintline">' + (n.trusted_rules
+      ? '节点层真实 IP 还原（sing-box 内核已支持三家 CDN）：Cloudflare 用 CF-Connecting-IP，AWS CloudFront 用 CloudFront-Viewer-Address（剥端口，缺失/无效回退 X-Forwarded-For 最右），Gcore 用 X-Real-IP（缺失/无效回退 X-Forwarded-For 最右）；按 TCP 对端所属边缘段只采信对应一家，跨厂商伪造头不认。CDN / 隧道节点对账自动下发规则。'
+      : '节点层真实 IP 还原（sing-box 内核单头模式）：当前内核只支持 Cloudflare 的 CF-Connecting-IP；套 AWS CloudFront（CloudFront-Viewer-Address 带端口）或 Gcore 的节点暂不能在节点层还原，需先在系统页更新 sing-box 内核后生效（同版本号也要重装最新包）。面板与 nginx 网页端口的地区限制已支持三家 CDN。') + '</div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'

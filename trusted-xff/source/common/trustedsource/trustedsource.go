@@ -4,15 +4,31 @@
 //
 // Resolution order:
 //
-//  1. trusted_source_header set: only that header's value is honoured,
-//     and only when it is a single valid IP and (when
-//     trusted_source_peers is non-empty) the TCP peer IP falls inside
-//     the peer list. X-Forwarded-For is never consulted in this mode.
-//     A missing/invalid header value or an unlisted peer falls back to
-//     the TCP peer. The peer port is kept.
-//  2. trusted_x_forwarded_for set: stock sing-box behaviour
-//     (sHttp.SourceAddress, first valid X-Forwarded-For entry).
-//  3. Otherwise: the TCP peer.
+//  1. trusted_source_rules non-empty: each rule carries a header, a
+//     non-empty peer list (IPs / CIDRs) and optional strip_port /
+//     fallback_xff. The first rule whose peers contain the TCP peer IP
+//     owns the connection: ONLY that rule's header (and, when
+//     fallback_xff is set, X-Forwarded-For) is consulted. Another
+//     vendor's header is never tried, so a CloudFront / Gcore edge
+//     peer cannot get its client-supplied CF-Connecting-IP honoured.
+//     A missing/invalid value (or one inside any configured rule peer
+//     range) falls back to X-Forwarded-For when fallback_xff is set,
+//     otherwise to the TCP peer.
+//  2. No rule matched the peer, trusted_source_header set: only that
+//     header's value is honoured, and only when it is a single valid
+//     IP and (when trusted_source_peers is non-empty) the TCP peer IP
+//     falls inside the peer list. X-Forwarded-For is never consulted in
+//     this mode. A missing/invalid header value or an unlisted peer
+//     falls back to the TCP peer. The peer port is kept.
+//  3. No rule matched and no trusted_source_header, trusted_x_forwarded_for
+//     set: stock sing-box behaviour (sHttp.SourceAddress, first valid
+//     X-Forwarded-For entry).
+//  4. Otherwise: the TCP peer.
+//
+// Header values are validated strictly: IPv6 zones are rejected, IPv4
+// mapped IPv6 addresses are normalized (Unmap), and a rule with an
+// empty peer list is a configuration error at startup so it can never
+// trust every TCP peer by accident.
 package trustedsource
 
 import (
@@ -27,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -41,13 +58,38 @@ type Config struct {
 	// empty means header mode is off.
 	header string
 	peers  []netip.Prefix
+	// rules are the parsed trusted_source_rules, in config order.
+	rules []Rule
+	// edgePeers is the union of every rule's peers: X-Forwarded-For
+	// fallback skips these addresses and a rule's own header value
+	// falling inside them is treated as invalid (an edge / proxy
+	// address, not a client).
+	edgePeers []netip.Prefix
 }
 
-// NewConfig validates and parses the three option fields.
-// trusted_source_peers entries may be CIDRs or single IPs; an invalid
-// entry is a config error (fail at startup rather than silently
-// widening or narrowing who may assert a source address).
-func NewConfig(trustedXForwardedFor bool, header string, peers []string) (Config, error) {
+// Rule is one parsed trusted_source_rules entry. It is only ever
+// applied to TCP peers inside its (non-empty) peer list.
+type Rule struct {
+	header      string // canonical MIME header name
+	peers       []netip.Prefix
+	stripPort   bool
+	fallbackXFF bool
+}
+
+// HeaderLookup returns the value of one request header (or gRPC
+// metadata key), or "" when it is absent. Case handling belongs to the
+// lookup: http.Header.Get canonicalizes, the map lookups built here
+// compare lowercased names.
+type HeaderLookup func(name string) string
+
+// NewConfig validates and parses the option fields.
+// trusted_source_peers and rule peers entries may be CIDRs or single
+// IPs; an invalid entry is a config error (fail at startup rather than
+// silently widening or narrowing who may assert a source address).
+// A trusted_source_rules entry without a header name, with an invalid
+// header name, or without at least one valid peer is a config error:
+// an empty peer list would trust every TCP peer.
+func NewConfig(trustedXForwardedFor bool, header string, peers []string, rules []option.TrustedSourceRule) (Config, error) {
 	config := Config{trustedXForwardedFor: trustedXForwardedFor}
 	header = strings.TrimSpace(header)
 	if header != "" {
@@ -66,6 +108,33 @@ func NewConfig(trustedXForwardedFor bool, header string, peers []string) (Config
 			return config, E.Cause(err, "trusted_source_peers")
 		}
 		config.peers = append(config.peers, prefix)
+	}
+	for i, ruleOption := range rules {
+		rule := Rule{stripPort: ruleOption.StripPort, fallbackXFF: ruleOption.FallbackXFF}
+		ruleHeader := strings.TrimSpace(ruleOption.Header)
+		if ruleHeader == "" {
+			return config, E.New("trusted_source_rules[", i, "]: header is required")
+		}
+		if !validHeaderName(ruleHeader) {
+			return config, E.New("trusted_source_rules[", i, "]: invalid header name: ", ruleHeader)
+		}
+		rule.header = textproto.CanonicalMIMEHeaderKey(ruleHeader)
+		for _, peer := range ruleOption.Peers {
+			peer = strings.TrimSpace(peer)
+			if peer == "" {
+				continue
+			}
+			prefix, err := parsePeer(peer)
+			if err != nil {
+				return config, E.Cause(err, "trusted_source_rules[", i, "].peers")
+			}
+			rule.peers = append(rule.peers, prefix)
+		}
+		if len(rule.peers) == 0 {
+			return config, E.New("trusted_source_rules[", i, "]: peers must not be empty")
+		}
+		config.rules = append(config.rules, rule)
+		config.edgePeers = append(config.edgePeers, rule.peers...)
 	}
 	// trusted_source_peers without trusted_source_header is accepted
 	// and ignored: the peer list only gates the trusted header.
@@ -108,26 +177,31 @@ func (c Config) TrustedXForwardedFor() bool {
 	return c.trustedXForwardedFor
 }
 
-// HeaderMode reports whether trusted_source_header is set.
+// HeaderMode reports whether the legacy trusted_source_header is set.
 func (c Config) HeaderMode() bool {
 	return c.header != ""
 }
 
-// HeaderName returns the canonical trusted_source_header name, or ""
-// when header mode is off.
+// HeaderName returns the canonical legacy trusted_source_header name,
+// or "" when header mode is off.
 func (c Config) HeaderName() string {
 	return c.header
 }
 
+// RuleCount reports how many trusted_source_rules are configured.
+func (c Config) RuleCount() int {
+	return len(c.rules)
+}
+
 // PeerTrusted reports whether peer may assert a source address via the
-// trusted header: always when trusted_source_peers is empty, otherwise
-// only when the peer IP is inside one of the listed prefixes.
+// legacy trusted header: always when trusted_source_peers is empty,
+// otherwise only when the peer IP is inside one of the listed prefixes.
 func (c Config) PeerTrusted(peer M.Socksaddr) bool {
 	if len(c.peers) == 0 {
 		return true
 	}
 	addr := peer.Addr.Unmap()
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	for _, prefix := range c.peers {
@@ -138,33 +212,204 @@ func (c Config) PeerTrusted(peer M.Socksaddr) bool {
 	return false
 }
 
-// Resolve applies header mode to one header value: when the peer is
-// trusted and value is a single valid IP, the source IP is replaced
-// (peer port kept); in every other case the peer is returned as-is.
+// matchRule returns the index of the first rule whose peers contain
+// the TCP peer IP. Zoned / invalid peers never match.
+func (c Config) matchRule(peer M.Socksaddr) (int, bool) {
+	addr := peer.Addr.Unmap()
+	if !addr.IsValid() || addr.Zone() != "" {
+		return -1, false
+	}
+	for i := range c.rules {
+		for _, prefix := range c.rules[i].peers {
+			if prefix.Contains(addr) {
+				return i, true
+			}
+		}
+	}
+	return -1, false
+}
+
+// isEdgeAddr reports whether addr is inside any rule's peer list
+// (a CDN edge / configured trusted peer, not a client address).
+func (c Config) isEdgeAddr(addr netip.Addr) bool {
+	for _, prefix := range c.edgePeers {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRuleHeaderValue parses a rule header value: a single plain IP
+// (IPv4 or IPv6), or, when stripPort is set, an "IP:port" /
+// "[IPv6]:port" pair (CloudFront-Viewer-Address). Lists, garbage and
+// zoned addresses are rejected; IPv4-mapped IPv6 is unmapped.
+func parseRuleHeaderValue(value string, stripPort bool) (netip.Addr, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return netip.Addr{}, false
+	}
+	if stripPort {
+		if addrPort, err := netip.ParseAddrPort(value); err == nil {
+			if addrPort.Addr().Zone() != "" {
+				return netip.Addr{}, false
+			}
+			return addrPort.Addr().Unmap(), true
+		}
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// parseXFFEntry parses one X-Forwarded-For entry: a plain IP or an
+// "IP:port" / "[IPv6]:port" pair. Zoned addresses are rejected.
+func parseXFFEntry(entry string) (netip.Addr, bool) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(entry); err == nil {
+		if addr.Zone() != "" {
+			return netip.Addr{}, false
+		}
+		return addr.Unmap(), true
+	}
+	if addrPort, err := netip.ParseAddrPort(entry); err == nil {
+		if addrPort.Addr().Zone() != "" {
+			return netip.Addr{}, false
+		}
+		return addrPort.Addr().Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// xffRightmostClientIP picks the client address from a rule's
+// X-Forwarded-For fallback. CDNs append the real client address to the
+// right of anything the client sent, so entries are scanned right to
+// left: the first valid entry that is not inside any rule's peer list
+// wins (left-side spoofed entries are ignored, edge addresses appended
+// by a local proxy are skipped). When every valid entry is an edge
+// address the rightmost valid one is returned; no valid entry returns
+// false.
+func (c Config) xffRightmostClientIP(xff string) (netip.Addr, bool) {
+	if strings.TrimSpace(xff) == "" {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(xff, ",")
+	var rightmost netip.Addr
+	found := false
+	for i := len(parts) - 1; i >= 0; i-- {
+		addr, ok := parseXFFEntry(parts[i])
+		if !ok {
+			continue
+		}
+		if !found {
+			rightmost = addr
+			found = true
+		}
+		if !c.isEdgeAddr(addr) {
+			return addr, true
+		}
+	}
+	if found {
+		return rightmost, true
+	}
+	return netip.Addr{}, false
+}
+
+// resolveRule applies one matched rule: the rule's header first (unless
+// the value is an edge address), then X-Forwarded-For when
+// fallback_xff is set, otherwise the TCP peer stands.
+func (c Config) resolveRule(peer M.Socksaddr, rule Rule, get HeaderLookup) M.Socksaddr {
+	peer = peer.Unwrap()
+	if addr, ok := parseRuleHeaderValue(get(rule.header), rule.stripPort); ok && !c.isEdgeAddr(addr) {
+		peer.Addr = addr
+		return peer.Unwrap()
+	}
+	if rule.fallbackXFF {
+		if addr, ok := c.xffRightmostClientIP(get("X-Forwarded-For")); ok {
+			peer.Addr = addr
+			return peer.Unwrap()
+		}
+	}
+	return peer
+}
+
+// Resolve applies legacy header mode to one header value: when the
+// peer is trusted and value is a single valid IP, the source IP is
+// replaced (peer port kept); in every other case the peer is returned
+// as-is.
 func (c Config) Resolve(peer M.Socksaddr, headerValue string) M.Socksaddr {
 	peer = peer.Unwrap()
 	if c.header == "" || !c.PeerTrusted(peer) {
 		return peer
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(headerValue))
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return peer
 	}
-	peer.Addr = addr.Unmap().WithZone("")
+	peer.Addr = addr.Unmap()
 	return peer.Unwrap()
+}
+
+func headerMapLookup(values map[string]string) HeaderLookup {
+	return func(name string) string {
+		return values[strings.ToLower(name)]
+	}
 }
 
 // SourceHTTP resolves the source for an HTTP request (transports and
 // the naive inbound).
 func (c Config) SourceHTTP(request *http.Request) M.Socksaddr {
+	peer := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+	if i, ok := c.matchRule(peer); ok {
+		return c.resolveRule(peer, c.rules[i], request.Header.Get)
+	}
 	if c.header != "" {
-		peer := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
 		return c.Resolve(peer, request.Header.Get(c.header))
 	}
 	if c.trustedXForwardedFor {
 		return sHttp.SourceAddress(request)
 	}
-	return M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+	return peer
+}
+
+// ResolveMetadata resolves the source from gRPC metadata (keys are
+// lowercased on the wire, so the lookup must lowercase the requested
+// name). handled=false means neither a rule matched nor legacy header
+// mode is on, so the caller may apply the stock trusted_x_forwarded_for
+// behaviour.
+func (c Config) ResolveMetadata(peer M.Socksaddr, get HeaderLookup) (source M.Socksaddr, handled bool) {
+	peer = peer.Unwrap()
+	if i, ok := c.matchRule(peer); ok {
+		return c.resolveRule(peer, c.rules[i], get), true
+	}
+	if c.header != "" {
+		return c.Resolve(peer, get(c.header)), true
+	}
+	return peer, false
+}
+
+// SniffNames returns the header names that must be read from the first
+// request head for peer: the matched rule's header (plus
+// X-Forwarded-For when fallback_xff is set), the legacy trusted header,
+// or nil when nothing needs sniffing.
+func (c Config) SniffNames(peer M.Socksaddr) []string {
+	peer = peer.Unwrap()
+	if i, ok := c.matchRule(peer); ok {
+		names := []string{c.rules[i].header}
+		if c.rules[i].fallbackXFF {
+			names = append(names, "X-Forwarded-For")
+		}
+		return names
+	}
+	if c.header != "" {
+		return []string{c.header}
+	}
+	return nil
 }
 
 // Gate decides the source for inbounds whose handshake library
@@ -172,11 +417,16 @@ func (c Config) SourceHTTP(request *http.Request) M.Socksaddr {
 // X-Forwarded-For. When gate is false the library result stands
 // (trusted_x_forwarded_for stock behaviour); when true the caller
 // must force source, ignoring whatever the library derived.
-// sniffedHeaderValue is the trusted header value read from the first
-// request head (see SniffHeader); it is only consulted in header mode.
-func (c Config) Gate(peer M.Socksaddr, sniffedHeaderValue string) (source M.Socksaddr, gate bool) {
+// sniffedHeaders holds the values read from the first request head
+// (see SniffHeaders, lowercase keys); it is only consulted for a
+// matched rule or in legacy header mode.
+func (c Config) Gate(peer M.Socksaddr, sniffedHeaders map[string]string) (source M.Socksaddr, gate bool) {
+	peer = peer.Unwrap()
+	if i, ok := c.matchRule(peer); ok {
+		return c.resolveRule(peer, c.rules[i], headerMapLookup(sniffedHeaders)), true
+	}
 	if c.header != "" {
-		return c.Resolve(peer, sniffedHeaderValue), true
+		return c.Resolve(peer, sniffedHeaders[strings.ToLower(c.header)]), true
 	}
 	if c.trustedXForwardedFor {
 		return peer, false
@@ -204,24 +454,33 @@ func (h gatedHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.So
 // mode on the http/mixed inbounds.
 const HeaderSniffTimeout = 5 * time.Second
 
-// MaxSniffHeadBytes caps the request head SniffHeader will buffer.
+// MaxSniffHeadBytes caps the request head SniffHeaders will buffer.
 const MaxSniffHeadBytes = 64 * 1024
 
-// SniffHeader reads one HTTP request head from reader, extracts the
-// first value of header (case-insensitive), and returns a replay
-// reader that yields the head followed by the rest of the stream, so
-// the handshake library still sees the untouched request. The caller
-// is responsible for any read deadline on the underlying connection.
-func SniffHeader(reader io.Reader, header string) (value string, replay io.Reader, err error) {
+// SniffHeaders reads one HTTP request head from reader, extracts the
+// first value of every header named in names (case-insensitive) and
+// returns them keyed by lowercase name, together with a replay reader
+// that yields the head followed by the rest of the stream, so the
+// handshake library still sees the untouched request. Headers that are
+// absent are not in the map. The caller is responsible for any read
+// deadline on the underlying connection.
+func SniffHeaders(reader io.Reader, names []string) (values map[string]string, replay io.Reader, err error) {
+	want := make(map[string]bool, len(names))
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name != "" {
+			want[name] = true
+		}
+	}
+	values = make(map[string]string, len(want))
 	buffered := bufio.NewReader(reader)
 	var head bytes.Buffer
-	found := false
 	firstLine := true
 	for {
 		line, readErr := readHeadLine(buffered, MaxSniffHeadBytes-head.Len())
 		head.Write(line)
 		if readErr != nil {
-			return "", nil, readErr
+			return nil, nil, readErr
 		}
 		trimmed := strings.TrimRight(string(line), "\r\n")
 		if trimmed == "" {
@@ -231,15 +490,29 @@ func SniffHeader(reader io.Reader, header string) (value string, replay io.Reade
 			firstLine = false
 			continue
 		}
-		if !found {
-			if name, val, ok := strings.Cut(trimmed, ":"); ok &&
-				strings.EqualFold(strings.TrimSpace(name), header) {
-				value = strings.TrimSpace(val)
-				found = true
+		if name, val, ok := strings.Cut(trimmed, ":"); ok {
+			lower := strings.ToLower(strings.TrimSpace(name))
+			if want[lower] {
+				if _, seen := values[lower]; !seen {
+					values[lower] = strings.TrimSpace(val)
+				}
 			}
 		}
 	}
-	return value, io.MultiReader(bytes.NewReader(head.Bytes()), buffered), nil
+	return values, io.MultiReader(bytes.NewReader(head.Bytes()), buffered), nil
+}
+
+// SniffHeader reads one HTTP request head from reader, extracts the
+// first value of header (case-insensitive), and returns a replay
+// reader that yields the head followed by the rest of the stream, so
+// the handshake library still sees the untouched request. The caller
+// is responsible for any read deadline on the underlying connection.
+func SniffHeader(reader io.Reader, header string) (value string, replay io.Reader, err error) {
+	values, replay, err := SniffHeaders(reader, []string{header})
+	if err != nil {
+		return "", nil, err
+	}
+	return values[strings.ToLower(strings.TrimSpace(header))], replay, nil
 }
 
 // readHeadLine reads one \n-terminated line, refusing to buffer more

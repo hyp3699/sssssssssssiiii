@@ -353,6 +353,18 @@ func trustedXFFReady() bool { return kernelHas("trusted_x_forwarded_for") }
 // ——旧布尔无对端校验，直连流量也能伪造头绕过限制。
 func trustedSourceReady() bool { return kernelHas("trusted_source_header") }
 
+// trustedRulesReady 看内核支不支持按厂商规则表还原真实 IP
+// （trusted_source_rules）：CF-Connecting-IP / CloudFront-Viewer-Address
+// （剥端口，缺失/无效回退 XFF 最右非边缘）/ X-Real-IP（回退 XFF）
+// 三家规则按 TCP 对端所属段只采信对应一家，跨厂商伪造头不认。
+// 支持时 CDN / 隧道节点在新字段 trusted_source_rules 下发三家规则
+// （旧单头 CF-Connecting-IP 字段保留兼容），节点层三家 CDN 都能还原；
+// 不支持（旧内核）严格保持旧单头下发，绝不写 trusted_source_rules
+// （旧内核遇 unknown field 直接 FATAL）。
+// 注意：暂不加进 kernelMissingMarkers——要等新内核真正编完发布、
+// 更新哈希后再加，否则线上旧内核会被更新检查误报「缺标记重装」。
+func trustedRulesReady() bool { return kernelHas("trusted_source_rules") }
+
 // proxyProtocolReady 看内核支不支持入站顶层 proxy_protocol:true
 // （listen 层接收 PROXY v1/v2 头、严格模式）。标记字符串是内核
 // 补丁专门埋的 fanout_proxy_protocol_v1，别拿字段名本身探——
@@ -364,7 +376,8 @@ func proxyProtocolReady() bool { return kernelHas("fanout_proxy_protocol_v1") }
 // kernelMissingMarkers 当前内核缺不缺面板要用的能力标记。同版本
 // 重打的构建靠它和老构建区分（版本号一样）：缺任一标记就说明
 // 装的是老构建，更新检查要提示重装同版本最新包。以后内核再加
-// 探针标记，这里同步加上。
+// 探针标记，这里同步加上。注意 trustedRulesReady（trusted_source_rules）
+// 暂不加在这里——要等新内核真正编完发布、更新哈希后再加。
 func kernelMissingMarkers() bool {
 	return !visionEncSupported() || !connIPLimitReady() ||
 		!provinceLimitReady() || !trustedSourceReady() || !proxyProtocolReady()

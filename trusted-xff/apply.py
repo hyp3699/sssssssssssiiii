@@ -32,6 +32,13 @@ fields sit directly on the inbound):
   IPs, same location) optionally restricts which TCP peers may assert
   the header; empty means any peer. Full gRPC reads the header from
   metadata (key lowercased).
+- trusted_source_rules non-empty: a list of vendor rules, each with a
+  header, a non-empty peers list and optional strip_port /
+  fallback_xff. The first rule whose peers contain the TCP peer IP owns
+  the connection: only that rule's header (plus X-Forwarded-For when
+  fallback_xff is set, rightmost valid non-edge entry) is consulted,
+  never another vendor's header; a missing/invalid value falls back to
+  the TCP peer. A rule with empty peers is a config error at startup.
 
 The fields exist on the http, ws, grpc, httpupgrade and xhttp
 transport options; the xhttp server side lives in the vendored library
@@ -54,7 +61,10 @@ scanning the binary (the bare proxy_protocol string exists in old
 binaries too); trusted_source_header is its own probe string.
 
 Older kernels reject the unknown fields, so the panel must only emit
-them when the installed kernel supports them.
+them when the installed kernel supports them. Probes: the JSON field
+name trusted_source_header marks the single-header fields, and
+trusted_source_rules marks the per-vendor rule list (option structs +
+config errors carry both strings).
 
 Usage (run inside the sing-box source root, after xhttp/apply.py):
     python3 <this-dir>/apply.py
@@ -100,6 +110,7 @@ FIELDS = (
     '\tTrustedXForwardedFor bool `json:"trusted_x_forwarded_for,omitempty"`\n'
     '\tTrustedSourceHeader string `json:"trusted_source_header,omitempty"`\n'
     '\tTrustedSourcePeers []string `json:"trusted_source_peers,omitempty"`\n'
+    '\tTrustedSourceRules []TrustedSourceRule `json:"trusted_source_rules,omitempty"`\n'
 )
 
 # ----------------------------------------------------------------------------
@@ -161,7 +172,7 @@ replace_exact(
 )
 
 CONFIG_INIT = (
-    '\ttrustedSource, err := trustedsource.NewConfig(options.TrustedXForwardedFor, options.TrustedSourceHeader, options.TrustedSourcePeers)\n'
+    '\ttrustedSource, err := trustedsource.NewConfig(options.TrustedXForwardedFor, options.TrustedSourceHeader, options.TrustedSourcePeers, options.TrustedSourceRules)\n'
     '\tif err != nil {\n'
     '\t\treturn nil, err\n'
     '\t}\n'
@@ -169,8 +180,8 @@ CONFIG_INIT = (
 
 HELPER = (
     '// sourceAddress returns the connection source: the TCP peer, unless\n'
-    '// trusted_source_header / trusted_x_forwarded_for say otherwise\n'
-    '// (see common/trustedsource).\n'
+    '// trusted_source_rules / trusted_source_header /\n'
+    '// trusted_x_forwarded_for say otherwise (see common/trustedsource).\n'
     'func (s *Server) sourceAddress(request *http.Request) M.Socksaddr {\n'
     '\treturn s.trustedSource.SourceHTTP(request)\n'
     '}\n'
@@ -274,21 +285,9 @@ replace_exact(
 replace_exact(
     "transport/v2raygrpc/server.go",
     '\tif grpcMetadata, loaded := gM.FromIncomingContext(server.Context()); loaded {\n'
-    '\t\tforwardFrom := strings.Join(grpcMetadata.Get("X-Forwarded-For"), ",")\n',
-    '\tif grpcMetadata, loaded := gM.FromIncomingContext(server.Context()); loaded {\n'
-    '\t\tif s.trustedSource.HeaderMode() {\n'
-    '\t\t\t// gRPC metadata keys are lowercased on the wire.\n'
-    '\t\t\tif values := grpcMetadata.Get(strings.ToLower(s.trustedSource.HeaderName())); len(values) > 0 {\n'
-    '\t\t\t\tsource = s.trustedSource.Resolve(source, values[0])\n'
-    '\t\t\t}\n'
-    '\t\t} else if s.trustedSource.TrustedXForwardedFor() {\n'
-    '\t\t\tforwardFrom := strings.Join(grpcMetadata.Get("X-Forwarded-For"), ",")\n',
-)
-
-# The stock XFF block needs one more closing brace for the else-if.
-# Its tail is unique in the file.
-replace_exact(
-    "transport/v2raygrpc/server.go",
+    '\t\tforwardFrom := strings.Join(grpcMetadata.Get("X-Forwarded-For"), ",")\n'
+    '\t\tif forwardFrom != "" {\n'
+    '\t\t\tfor from := range strings.SplitSeq(forwardFrom, ",") {\n'
     '\t\t\t\toriginAddr := M.ParseSocksaddr(from)\n'
     '\t\t\t\tif originAddr.IsValid() {\n'
     '\t\t\t\t\tsource = originAddr.Unwrap()\n'
@@ -296,12 +295,29 @@ replace_exact(
     '\t\t\t}\n'
     '\t\t}\n'
     '\t}\n',
-    '\t\t\t\toriginAddr := M.ParseSocksaddr(from)\n'
-    '\t\t\t\tif originAddr.IsValid() {\n'
-    '\t\t\t\t\tsource = originAddr.Unwrap()\n'
+    '\tif grpcMetadata, loaded := gM.FromIncomingContext(server.Context()); loaded {\n'
+    '\t\t// gRPC metadata keys are lowercased on the wire.\n'
+    '\t\tmetadataHeader := func(name string) string {\n'
+    '\t\t\treturn strings.Join(grpcMetadata.Get(strings.ToLower(name)), ",")\n'
+    '\t\t}\n'
+    '\t\thandled := false\n'
+    '\t\tif s.trustedSource.HeaderMode() || s.trustedSource.RuleCount() > 0 {\n'
+    '\t\t\t// A matched trusted_source_rules rule or the legacy trusted\n'
+    '\t\t\t// header decides the source; handled=false means no rule\n'
+    '\t\t\t// matched and no legacy header is set, so the stock\n'
+    '\t\t\t// trusted_x_forwarded_for loop below still applies.\n'
+    '\t\t\tsource, handled = s.trustedSource.ResolveMetadata(source, metadataHeader)\n'
+    '\t\t}\n'
+    '\t\tif !handled && s.trustedSource.TrustedXForwardedFor() {\n'
+    '\t\t\tforwardFrom := strings.Join(grpcMetadata.Get("X-Forwarded-For"), ",")\n'
+    '\t\t\tif forwardFrom != "" {\n'
+    '\t\t\t\tfor from := range strings.SplitSeq(forwardFrom, ",") {\n'
+    '\t\t\t\t\toriginAddr := M.ParseSocksaddr(from)\n'
+    '\t\t\t\t\tif originAddr.IsValid() {\n'
+    '\t\t\t\t\t\tsource = originAddr.Unwrap()\n'
+    '\t\t\t\t\t}\n'
     '\t\t\t\t}\n'
     '\t\t\t}\n'
-    '\t\t}\n'
     '\t\t}\n'
     '\t}\n',
 )
@@ -421,37 +437,31 @@ replace_exact(
     '\t\ttrustedSource: trustedSource,\n',
 )
 
+# handler is adapter.UpstreamHandlerAdapter; GateHandler returns the
+# narrower N.TCPConnectionHandlerEx the handshake library takes, so
+# declare the variable with that type.
 replace_exact(
     "protocol/http/inbound.go",
     '\terr := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)\n',
-    '\thandler := adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n'
+    '\tvar handler N.TCPConnectionHandlerEx = adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n'
     '\treader := http.NewReader(conn)\n'
-    '\tvar sniffedHeader string\n'
-    '\tif h.trustedSource.HeaderMode() {\n'
+    '\tvar sniffedHeaders map[string]string\n'
+    '\tif names := h.trustedSource.SniffNames(metadata.Source); len(names) > 0 {\n'
     '\t\tconn.SetReadDeadline(time.Now().Add(trustedsource.HeaderSniffTimeout))\n'
-    '\t\tvalue, replay, sniffErr := trustedsource.SniffHeader(conn, h.trustedSource.HeaderName())\n'
+    '\t\tvalues, replay, sniffErr := trustedsource.SniffHeaders(conn, names)\n'
     '\t\tconn.SetReadDeadline(time.Time{})\n'
     '\t\tif sniffErr != nil {\n'
     '\t\t\tN.CloseOnHandshakeFailure(conn, onClose, sniffErr)\n'
     '\t\t\th.logger.ErrorContext(ctx, E.Cause(sniffErr, "process connection from ", metadata.Source))\n'
     '\t\t\treturn\n'
     '\t\t}\n'
-    '\t\tsniffedHeader = value\n'
+    '\t\tsniffedHeaders = values\n'
     '\t\treader = http.NewReader(replay)\n'
     '\t}\n'
-    '\tif source, gate := h.trustedSource.Gate(metadata.Source, sniffedHeader); gate {\n'
+    '\tif source, gate := h.trustedSource.Gate(metadata.Source, sniffedHeaders); gate {\n'
     '\t\thandler = trustedsource.GateHandler(handler, source)\n'
     '\t}\n'
     '\terr := http.HandleConnectionEx(ctx, conn, reader, h.authenticator, handler, metadata.Source, onClose)\n',
-)
-
-# handler is adapter.UpstreamHandlerAdapter; GateHandler returns the
-# narrower N.TCPConnectionHandlerEx the handshake library takes, so
-# declare the variable with that type.
-replace_exact(
-    "protocol/http/inbound.go",
-    '\thandler := adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n',
-    '\tvar handler N.TCPConnectionHandlerEx = adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n',
 )
 
 # --- protocol/mixed (same options struct; HTTP branch only, SOCKS has
@@ -491,19 +501,19 @@ replace_exact(
     '\tdefault:\n'
     '\t\tvar handler N.TCPConnectionHandlerEx = adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n'
     '\t\thttpReader := reader\n'
-    '\t\tvar sniffedHeader string\n'
-    '\t\tif h.trustedSource.HeaderMode() {\n'
+    '\t\tvar sniffedHeaders map[string]string\n'
+    '\t\tif names := h.trustedSource.SniffNames(metadata.Source); len(names) > 0 {\n'
     '\t\t\tconn.SetReadDeadline(time.Now().Add(trustedsource.HeaderSniffTimeout))\n'
-    '\t\t\tvalue, replay, sniffErr := trustedsource.SniffHeader(reader, h.trustedSource.HeaderName())\n'
+    '\t\t\tvalues, replay, sniffErr := trustedsource.SniffHeaders(reader, names)\n'
     '\t\t\tconn.SetReadDeadline(time.Time{})\n'
     '\t\t\tif sniffErr != nil {\n'
     '\t\t\t\tN.CloseOnHandshakeFailure(conn, onClose, sniffErr)\n'
     '\t\t\t\treturn sniffErr\n'
     '\t\t\t}\n'
-    '\t\t\tsniffedHeader = value\n'
+    '\t\t\tsniffedHeaders = values\n'
     '\t\t\thttpReader = http.NewReader(replay)\n'
     '\t\t}\n'
-    '\t\tif source, gate := h.trustedSource.Gate(metadata.Source, sniffedHeader); gate {\n'
+    '\t\tif source, gate := h.trustedSource.Gate(metadata.Source, sniffedHeaders); gate {\n'
     '\t\t\thandler = trustedsource.GateHandler(handler, source)\n'
     '\t\t}\n'
     '\t\terr = http.HandleConnectionEx(ctx, conn, httpReader, h.authenticator, handler, metadata.Source, onClose)\n',

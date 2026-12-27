@@ -274,6 +274,7 @@ type node struct {
 	IPLimitBlock  string   `json:"ip_limit_block,omitempty"` // 不能设 IP 限制的原因，空 = 可以设
 	IPLimitWarn   string   `json:"ip_limit_warn,omitempty"`  // 能设但有风险的警告（旧内核 XFF 可伪造），空 = 无
 	ConnIPLimit   bool     `json:"conn_ip_limit,omitempty"`  // 内核支持连接时拒绝（false = 3 秒轮询踢兜底）
+	TrustedRules  bool     `json:"trusted_rules,omitempty"`  // 内核支持三家 CDN 节点层规则（trusted_source_rules）
 	// 连接限制（中国省份白名单，见 node_province.go）
 	AllowedProvinces   []string        `json:"allowed_provinces,omitempty"`    // 允许的中国省份简称，空 = 不限
 	ProvinceLimitBlock string          `json:"province_limit_block,omitempty"` // 不能设连接限制的原因，空 = 可以设
@@ -872,6 +873,7 @@ func fillNodeRuntime(nodes []*node) {
 		n.IPLimitBlock = nodeIPLimitBlockReason(n)
 		n.IPLimitWarn = nodeIPLimitWarn(n)
 		n.ConnIPLimit = connIPLimitReady()
+		n.TrustedRules = trustedRulesReady()
 		n.AllowedProvinces = nodeAllowedProvincesOf(n.File)
 		n.ProvinceLimitBlock = nodeProvinceLimitBlockReason(n)
 		n.ProvinceLimitWarn = nodeProvinceLimitWarn(n)

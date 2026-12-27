@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	connLogCFEdgeHint    = "⚠ 来源是 Cloudflare 边缘 IP，真实 IP 未还原（节点未下发 CF-Connecting-IP 还原或内核不支持）"
-	connLogAWSEdgeHint   = "⚠ 来源是 AWS CloudFront 边缘 IP，真实 IP 未还原（当前 sing-box 内核单头模式不解析带端口的 CloudFront-Viewer-Address，节点只能认 Cloudflare 的 CF-Connecting-IP）"
-	connLogGcoreEdgeHint = "⚠ 来源是 Gcore 边缘 IP，真实 IP 未还原（当前 sing-box 内核单头模式只认 CF-Connecting-IP，节点侧暂不能按 Gcore 的 X-Real-IP 还原）"
+	connLogCFEdgeHint    = "⚠ 来源是 Cloudflare 边缘 IP，真实 IP 未还原（节点未下发 CF-Connecting-IP 还原规则/字段或内核不支持）"
+	connLogAWSEdgeHint   = "⚠ 来源是 AWS CloudFront 边缘 IP，真实 IP 未还原（节点未下发 CloudFront-Viewer-Address 还原规则，或内核不支持 trusted_source_rules）"
+	connLogGcoreEdgeHint = "⚠ 来源是 Gcore 边缘 IP，真实 IP 未还原（节点未下发 X-Real-IP 还原规则，或内核不支持 trusted_source_rules）"
 	connLogLoopbackHint  = "⚠ 来源是本机回环地址，真实 IP 未还原（节点前面有本机反代 / 隧道但未识别为隧道节点，面板不对非隧道节点采信回环转来的头）"
 	// proxyEdgeSeenWindow 边缘来源证据保留多久。
 	proxyEdgeSeenWindow = time.Hour

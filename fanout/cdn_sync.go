@@ -506,9 +506,17 @@ var cdnAuxRefreshGate struct {
 
 // maybeRefreshAuxCDNRanges AWS/Gcore 段文件缺失或过期时后台异步重拉
 // （复用 syncCDNIPs 同一套 fetchCDNVendor 数据源与严格校验）。单飞 + 失败
-// 后 1 小时内不重试，绝不挡对账本身；只在真有功能用得到时触发。
+// 后 1 小时内不重试，绝不挡对账本身；仅 cdnAuxRangesInUse 为真时触发。
 func maybeRefreshAuxCDNRanges() {
-	if !cdnAuxRangesRefreshOnReconcile || !cdnAuxRangesInUse() {
+	maybeRefreshAuxCDNRangesIf(cdnAuxRangesInUse())
+}
+
+// maybeRefreshAuxCDNRangesIf 同 maybeRefreshAuxCDNRanges，但由调用方
+// 直接声明用不用得到（节点层 trusted_source_rules 三家规则用得到
+// AWS/Gcore 段时由 syncTrustedSource 传 true，不必等 nginx/面板地区
+// 功能也开启）。
+func maybeRefreshAuxCDNRangesIf(needed bool) {
+	if !cdnAuxRangesRefreshOnReconcile || !needed {
 		return
 	}
 	now := time.Now()

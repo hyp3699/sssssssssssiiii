@@ -10,24 +10,40 @@ package main
 // 头值。
 //
 // 内核兼容结论（v1.10.0 复查 trusted-xff/source/common/trustedsource）：
-// 已发布内核的 trusted_source_header 只能写一个头名，且头值必须是单个纯
+// 已发布旧内核的 trusted_source_header 只能写一个头名，且头值必须是单个纯
 // IP（netip.ParseAddr）：带列表、带端口的写法一律回退到 TCP 对端；
 // header 模式下 X-Forwarded-For 完全不看；trusted_source_peers 只决定
-// 哪些对端可以声称这个头。所以节点层（sing-box 带宽限制的省份/设备
-// 门控）当前只能这样分配：
+// 哪些对端可以声称这个头。所以旧内核的节点层（sing-box 带宽限制的省份/
+// 设备门控）只能这样分配：
 //   - Cloudflare：CF-Connecting-IP 是单 IP，现有下发完全可用；
 //   - Gcore：X-Real-IP 也是单 IP，但同一节点/同一个头字段只能填一个
 //     头名，面板无法对未知节点自动判定它到底套了哪家 CDN，保持现有
 //     CF-Connecting-IP 不变（不盲目改头名，不会把 Gcore 节点搞坏）；
 //   - AWS CloudFront：CloudFront-Viewer-Address 是 "IP:port" /
-//     "[IPv6]:port"，当前内核 ParseAddr 解析失败会直接回退到边缘对端，
-//     单头模式也不看 X-Forwarded-For，因此现有内核无法在节点层还原；
-//     需后续重编内核（支持剥端口或第二可信头）才能支持。
+//     "[IPv6]:port"，旧内核 ParseAddr 解析失败会直接回退到边缘对端，
+//     单头模式也不看 X-Forwarded-For，因此旧内核无法在节点层还原。
 // 绝不能把 AWS/Gcore 段加进 CF-Connecting-IP 的 peers：CloudFront /
 // Gcore 回源会把客户端自带的 CF-Connecting-IP 原样转进来，加进去就等于
 // 直连伪造有效。面板访问地区、nginx 层端口判定与防火墙已在 v1.10.0
 // 支持三家 CDN 真实 IP 还原（见 cdn_edge.go / panel_region.go /
 // nginx_realip.go）。
+//
+// 新内核（探到 trusted_source_rules，见 trustedRulesReady）支持按厂商
+// 规则表：每条规则 = header + 非空 peers + 可选 strip_port / fallback_xff。
+// 内核只按 TCP 对端命中的第一条规则解析，绝不跨厂商试别的头：
+//   - Cloudflare 规则：CF-Connecting-IP，peers=CF 段（隧道节点再并回环）；
+//   - AWS 规则（段文件非空才写）：CloudFront-Viewer-Address，peers=AWS
+//     回源段，strip_port（剥 ":port"），fallback_xff（头缺失/无效取 XFF
+//     最右合法非边缘）；
+//   - Gcore 规则（段文件非空才写）：X-Real-IP，peers=Gcore 段，
+//     fallback_xff。
+// 所以 CloudFront / Gcore 对端伪造 CF-Connecting-IP、直连对端伪造任何
+// 头都不认；回环只进 CF 规则（AWS/Gcore 规则绝不采信回环转来的头），
+// AWS/Gcore 段为空（没同步过/文件坏）时不写空 peers 规则（内核启动会
+// 报错拒绝）。规则只在识别为 CDN / 隧道（nodeBehindProxy）且内核支持时
+// 下发；旧单头 CF 字段继续对所有传输带得了字段的节点下发（兼容与直连
+// 手动套 CF），直连节点不写规则（不必把三家段表塞进每个配置）。旧内核
+// 严格不写 trusted_source_rules（unknown field 直接 FATAL）。
 //
 // v1.8.9 起新内核下 peers=Cloudflare 官方段（cloudflareTrustedPeers）
 // 发给「每一个」传输带得了字段的节点（http/ws/grpc/httpupgrade/
@@ -129,13 +145,14 @@ func nodeBehindTunnel(n *node) bool {
 // trustedLoopbackPeers 隧道节点额外采信的回环对端。
 var trustedLoopbackPeers = []string{"127.0.0.1/32", "::1/128"}
 
-// nodeTrustedPeers 新内核下该节点新字段要下发的 peers：一律
-// Cloudflare 官方段（不看 CDN 识别，见文件头），识别为隧道的
+// nodeTrustedPeers 新内核（含只支持单头的已发布版本）下 legacy 新字段要下发的
+// peers：一律 Cloudflare 官方段（不看 CDN 识别，见文件头），识别为隧道的
 // 再并上回环。传输带不带得了由 applyTrustedSource 按入站文档逐个
 // 判（tcp/reality 等入站上什么都不写）。
-// 不并 AWS/Gcore 段：单头模式头名固定是 CF-Connecting-IP，CloudFront /
+// 不并 AWS/Gcore 段：legacy 单头模式头名固定是 CF-Connecting-IP，CloudFront /
 // Gcore 转发客户端自带的 CF-Connecting-IP 时会被直接采信（伪造漏洞）；
-// 节点层三家支持限制见文件头。
+// 三家由 trusted_source_rules 规则表负责（nodeTrustedRules，仅 CDN/隧道
+// 节点且 trustedRulesReady 时下发）。
 func nodeTrustedPeers(n *node) []string {
 	var peers []string
 	seen := map[string]bool{}
@@ -154,20 +171,77 @@ func nodeTrustedPeers(n *node) []string {
 	return peers
 }
 
+// trustedSourceRule 是 trusted_source_rules 的一条厂商规则（JSON 字段与
+// sing-box 内核 option.TrustedSourceRule 一致）。
+type trustedSourceRule struct {
+	Header      string   `json:"header"`
+	Peers       []string `json:"peers"`
+	StripPort   bool     `json:"strip_port,omitempty"`
+	FallbackXFF bool     `json:"fallback_xff,omitempty"`
+}
+
+// nodeTrustedRules 新内核（trustedRulesReady）+ 识别为 CDN / 隧道时该节点
+// 要下发的三家规则（顺序即内核匹配顺序）：
+//   - Cloudflare：CF-Connecting-IP，peers=CF 段（隧道节点再并回环：
+//     cloudflared 从本机回环回源）；CF 头是纯 IP，不剥端口、不回退 XFF；
+//   - AWS CloudFront（段非空才写）：CloudFront-Viewer-Address，peers=AWS
+//     回源段，strip_port + fallback_xff；
+//   - Gcore（段非空才写）：X-Real-IP，peers=Gcore 段，fallback_xff。
+//
+// 回环只加进 CF 规则（AWS/Gcore 规则绝不采信回环转来的头）；段为空时
+// 不写空 peers 规则（内核对空 peers 启动报错）。非 CDN/隧道节点返回 nil
+// （不写规则，旧单头 CF 字段已覆盖直连手动套 CF 的情况）。
+func nodeTrustedRules(n *node) []trustedSourceRule {
+	if n == nil || !nodeBehindProxy(n) {
+		return nil
+	}
+	var rules []trustedSourceRule
+	cfPeers := append([]string(nil), cloudflareTrustedPeers()...)
+	if nodeBehindTunnel(n) {
+		cfPeers = append(cfPeers, trustedLoopbackPeers...)
+	}
+	if len(cfPeers) > 0 {
+		rules = append(rules, trustedSourceRule{Header: "CF-Connecting-IP", Peers: cfPeers})
+	}
+	if awsPeers := currentAWSEdgeCIDRs(); len(awsPeers) > 0 {
+		rules = append(rules, trustedSourceRule{
+			Header:      "CloudFront-Viewer-Address",
+			Peers:       awsPeers,
+			StripPort:   true,
+			FallbackXFF: true,
+		})
+	}
+	if gcorePeers := currentGcoreEdgeCIDRs(); len(gcorePeers) > 0 {
+		rules = append(rules, trustedSourceRule{
+			Header:      "X-Real-IP",
+			Peers:       gcorePeers,
+			FallbackXFF: true,
+		})
+	}
+	return rules
+}
+
 // trustedSourcePlan 是一份入站文档要落成的还原字段形态：
-// peers 非空 = 新字段；legacy = 旧布尔；都空 = 什么都不下发。
+// peers 非空 = 单头新字段；rules 非空 = 三家规则表（trusted_source_rules，
+// 仅 trustedRulesReady 时）；legacy = 旧布尔；都空 = 什么都不下发。
 type trustedSourcePlan struct {
 	peers  []string
+	rules  []trustedSourceRule
 	legacy bool
 }
 
-// nodeTrustedSourcePlan 按内核能力定形态：新内核所有节点新字段
-// （CF 段，隧道再加回环；带不带得了由入站传输决定）；旧内核只有
-// 识别出的 CDN / 隧道节点下旧布尔（无对端校验，不能扩到直连
-// 节点）；再旧什么都不下发。
+// nodeTrustedSourcePlan 按内核能力定形态：新内核所有节点带得了字段的都下发
+// 旧单头 CF 字段（CF 段，隧道再加回环；带不带得了由入站传输决定）；新内核
+// 且 trustedRulesReady 时识别为 CDN/隧道的节点额外下发三家规则表；旧内核只有
+// 识别出的 CDN / 隧道节点下旧布尔（无对端校验，不能扩到直连节点）；再旧
+// 什么都不下发。
 func nodeTrustedSourcePlan(n *node) trustedSourcePlan {
 	if trustedSourceReady() {
-		return trustedSourcePlan{peers: nodeTrustedPeers(n)}
+		plan := trustedSourcePlan{peers: nodeTrustedPeers(n)}
+		if trustedRulesReady() {
+			plan.rules = nodeTrustedRules(n)
+		}
+		return plan
 	}
 	if trustedXFFReady() && nodeBehindProxy(n) {
 		return trustedSourcePlan{legacy: true}
@@ -189,13 +263,75 @@ func strListEqual(v any, want []string) bool {
 	return true
 }
 
+// trustedRulesEqual 比较文档里读回的 trusted_source_rules（[]any of map）
+// 与要下发的规则表：逐条比 header/peers/strip_port/fallback_xff，多出未知
+// 键或类型不对都算不等（会重写回面板口径）。
+func trustedRulesEqual(v any, want []trustedSourceRule) bool {
+	list, ok := v.([]any)
+	if !ok || len(list) != len(want) {
+		return false
+	}
+	for i, item := range list {
+		m := obj(item)
+		if m == nil {
+			return false
+		}
+		r := want[i]
+		if str(m["header"]) != r.Header || !strListEqual(m["peers"], r.Peers) ||
+			boolVal(m["strip_port"]) != r.StripPort || boolVal(m["fallback_xff"]) != r.FallbackXFF {
+			return false
+		}
+		for k := range m {
+			switch k {
+			case "header", "peers", "strip_port", "fallback_xff":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// trustedRulesAny 把规则表转成入站文档（map[string]any）里的形态。
+func trustedRulesAny(rules []trustedSourceRule) []any {
+	out := make([]any, len(rules))
+	for i, r := range rules {
+		peers := make([]any, len(r.Peers))
+		for j, p := range r.Peers {
+			peers[j] = p
+		}
+		m := map[string]any{"header": r.Header, "peers": peers}
+		if r.StripPort {
+			m["strip_port"] = true
+		}
+		if r.FallbackXFF {
+			m["fallback_xff"] = true
+		}
+		out[i] = m
+	}
+	return out
+}
+
 // applyTrustedSource 按 plan 改一份入站文档的还原字段，返回有
 // 没有改动。transport 类写 transport 层、naive 写入站顶层；
 // 其余入站（tcp/quic 等）顶层/transport 里的同名字段是手改的，
-// 一律摘掉。stripProxy 为真时连入站顶层 proxy_protocol 一起摘
-// （手改伪造来源用；SNI 分流节点由调用方传 false 保护）。
+// 一律摘掉。trusted_source_rules 同理：只有 plan.rules 非空才写，
+// 否则摘掉，不支持字段的入站/传输也摘掉。stripProxy 为真时连入站
+// 顶层 proxy_protocol 一起摘（手改伪造来源用；SNI 分流节点由调用
+// 方传 false 保护）。
 func applyTrustedSource(doc map[string]any, plan trustedSourcePlan, stripProxy bool) bool {
 	changed := false
+	setRules := func(m map[string]any) {
+		if len(plan.rules) > 0 {
+			if !trustedRulesEqual(m["trusted_source_rules"], plan.rules) {
+				m["trusted_source_rules"] = trustedRulesAny(plan.rules)
+				changed = true
+			}
+		} else if _, ok := m["trusted_source_rules"]; ok {
+			delete(m, "trusted_source_rules")
+			changed = true
+		}
+	}
 	set := func(m map[string]any) {
 		if len(plan.peers) > 0 {
 			if m["trusted_source_header"] != "CF-Connecting-IP" {
@@ -214,6 +350,7 @@ func applyTrustedSource(doc map[string]any, plan trustedSourcePlan, stripProxy b
 				delete(m, "trusted_x_forwarded_for")
 				changed = true
 			}
+			setRules(m)
 			return
 		}
 		for _, k := range []string{"trusted_source_header", "trusted_source_peers"} {
@@ -231,10 +368,11 @@ func applyTrustedSource(doc map[string]any, plan trustedSourcePlan, stripProxy b
 			delete(m, "trusted_x_forwarded_for")
 			changed = true
 		}
+		setRules(m)
 	}
 	strip := func(m map[string]any) {
 		for _, k := range []string{
-			"trusted_source_header", "trusted_source_peers", "trusted_x_forwarded_for",
+			"trusted_source_header", "trusted_source_peers", "trusted_source_rules", "trusted_x_forwarded_for",
 		} {
 			if _, ok := m[k]; ok {
 				delete(m, k)
@@ -289,7 +427,9 @@ func selfStealProxyProtectedFile() string {
 // 不过回滚），有改动 reload 一次。单个节点失败只记日志，不挡
 // 别的节点。存量已设 IP 限制后开 CDN/隧道的节点也在这里纳入：
 // 限制记录不动，新字段补上后限制按还原的真实 IP 继续生效；
-// 旧内核补不上时界面给警告（nodeIPLimitWarn）。
+// 新内核且 trustedRulesReady 时，识别为 CDN/隧道的节点额外补上三家
+// 规则 trusted_source_rules（AWS/Gcore 段文件缺失/过期时顺带后台
+// 重拉，到位后下一轮自动补规则）。旧内核不写规则字段。
 func syncTrustedSource() {
 	confMu.Lock()
 	defer confMu.Unlock()
@@ -299,12 +439,19 @@ func syncTrustedSource() {
 	}
 	// 新内核下所有带得了字段的节点都发 CF 段：有这样的节点且 CF
 	// 段缓存过期就后台刷新，不挡对账（不再只看 CDN 识别）。
+	// 规则内核下识别为 CDN/隧道的节点还需要 AWS/Gcore 段。
 	if trustedSourceReady() {
+		auxNeeded := false
 		for _, n := range nodes {
 			if nodeTrustedSourceCapable(n) || nodeBehindProxy(n) {
 				maybeRefreshCloudflareRanges()
-				break
+				if trustedRulesReady() && nodeBehindProxy(n) && nodeTrustedSourceCapable(n) {
+					auxNeeded = true
+				}
 			}
+		}
+		if auxNeeded {
+			maybeRefreshAuxCDNRangesIf(true)
 		}
 	}
 	protected := selfStealProxyProtectedFile()
@@ -356,8 +503,8 @@ func nodeTrustedSourceCapable(n *node) bool {
 // 缺少对应的真实 IP 还原能力时：CDN 节点的来源 IP 会是 Cloudflare 边缘
 // 地址、隧道节点是 127.0.0.1、SNI 分流偷自己是 127.0.0.1，可能把同一用户
 // 的多条边缘连接当成多台设备而误拒本人，也可能把不同用户误并；已支持新
-// 内核（trusted_source_header / PROXY protocol）且传输带得了还原字段的
-// 节点不受影响，不误报也不阻断。
+// 内核（trusted_source_rules / trusted_source_header / PROXY protocol）
+// 且传输带得了还原字段的节点不受影响，不误报也不阻断。
 func userIPLimitWarnFor(nodes []*node) string {
 	if len(nodes) == 0 {
 		return ""

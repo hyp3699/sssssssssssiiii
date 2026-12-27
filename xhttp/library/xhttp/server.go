@@ -53,6 +53,7 @@ type Server struct {
 	streamUpServerSecs   Range
 	serverMaxHeaderBytes int
 	trustedSourcePeers   []netip.Prefix
+	trustedSourceRules   []compiledTrustedRule
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*httpSession
@@ -150,6 +151,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 	if err != nil {
 		return nil, err
 	}
+	trustedSourceRules, err := parseTrustedSourceRules(options.TrustedSourceRules)
+	if err != nil {
+		return nil, err
+	}
 	md := defaultsForMode(options.Mode)
 	s := &Server{
 		ctx:                  ctx,
@@ -168,6 +173,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 		streamUpServerSecs:   options.ScStreamUpServerSecs.orModeDefault(md.streamUpServerSecs),
 		serverMaxHeaderBytes: maxHeaderBytes,
 		trustedSourcePeers:   trustedSourcePeers,
+		trustedSourceRules:   trustedSourceRules,
 		sessions:             make(map[string]*httpSession),
 	}
 	s.httpServer = &http.Server{
@@ -866,18 +872,22 @@ func (s *Server) trustedHeaderSource(r *http.Request) (addr netip.Addr, ok bool)
 	}
 	value := r.Header.Get(textproto.CanonicalMIMEHeaderKey(s.opts.TrustedSourceHeader))
 	parsed, err := netip.ParseAddr(strings.TrimSpace(value))
-	if err != nil {
+	if err != nil || parsed.Zone() != "" {
 		return netip.Addr{}, false
 	}
-	return parsed.Unmap().WithZone(""), true
+	return parsed.Unmap(), true
 }
 
 // sourceAddress returns the connection source: the TCP peer, unless
-// trusted_source_header asserts one, or trusted_x_forwarded_for is
-// set, in which case X-Forwarded-For is honoured exactly as stock
-// sing-box does (sHttp.SourceAddress).
+// a trusted_source_rules rule matched it, trusted_source_header
+// asserts one, or trusted_x_forwarded_for is set, in which case
+// X-Forwarded-For is honoured exactly as stock sing-box does
+// (sHttp.SourceAddress).
 func (s *Server) sourceAddress(r *http.Request) M.Socksaddr {
 	peer := M.ParseSocksaddr(r.RemoteAddr).Unwrap()
+	if index, ok := s.matchTrustedRule(peer); ok {
+		return s.resolveTrustedRule(peer, index, r)
+	}
 	if s.opts.TrustedSourceHeader != "" {
 		if addr, ok := s.trustedHeaderSource(r); ok {
 			peer.Addr = addr
@@ -892,10 +902,17 @@ func (s *Server) sourceAddress(r *http.Request) M.Socksaddr {
 }
 
 func (s *Server) parseRemote(r *http.Request) net.Addr {
-	// Prefer the real client IP from X-Forwarded-For (set by CDNs / reverse
-	// proxies) only when trusted_x_forwarded_for is set; otherwise a direct
-	// client could spoof its source IP. The first entry is the originating
-	// client.
+	// Prefer the real client IP from a matched trusted_source_rules
+	// rule, then trusted_source_header, then X-Forwarded-For (set by
+	// CDNs / reverse proxies) only when trusted_x_forwarded_for is set;
+	// otherwise a direct client could spoof its source IP. The first
+	// XFF entry is the originating client in stock mode.
+	peer := M.ParseSocksaddr(r.RemoteAddr).Unwrap()
+	if index, ok := s.matchTrustedRule(peer); ok {
+		if resolved := s.resolveTrustedRule(peer, index, r); resolved.Addr.IsValid() {
+			return &net.TCPAddr{IP: resolved.Addr.AsSlice(), Port: 0}
+		}
+	}
 	if s.opts.TrustedSourceHeader != "" {
 		if addr, ok := s.trustedHeaderSource(r); ok {
 			return &net.TCPAddr{IP: addr.AsSlice(), Port: 0}
