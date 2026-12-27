@@ -118,6 +118,11 @@ type userLimitStore struct {
 	// PortProvinceModes 是端口地区限制的判定方式：端口号字符串 →
 	// "nginx"（nginx 层按还原真实 IP 判定）/ 缺失 = nftables 防火墙判定。
 	PortProvinceModes map[string]string `json:"port_province_modes,omitempty"`
+	// PortLimitOr 是端口「允许连接的 IP」与「连接地区限制」的组合方式：
+	// 端口号字符串 → true 表示或逻辑（满足其中一个就放行，界面开关
+	// 「两个都满足」关闭）；缺失/false = 与逻辑（两个都满足才放行，
+	// 开关默认开启，老数据升级语义不变）。见 port_limit_combine.go。
+	PortLimitOr map[string]bool `json:"port_limit_or,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
 	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
 	// 缺失/false = 关闭，保持旧行为。

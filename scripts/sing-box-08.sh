@@ -13972,6 +13972,8 @@ if not isinstance(st, dict):
     sys.exit(1)
 panel = st.pop("panel_provinces", None)
 ports = st.pop("port_provinces", None)
+st.pop("port_province_modes", None)
+st.pop("port_limit_or", None)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".user_limits.")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -14006,8 +14008,13 @@ PYEOF
     ensure_nft_env >/dev/null 2>&1
 
     # 2. 端口地区限制的 nft 规则：清空 fanout_prov_input 链的 drop，
-    # 删掉 prov_v4_*/prov_v6_* 省份集合。
+    # 删掉 prov_v4_*/prov_v6_* 省份集合。或模式在 script_input 里的
+    # 地区集合 accept（fanout_prov_or_*）先删，集合才删得掉。
     local prov_rules=0
+    local or_handle
+    while read -r or_handle; do
+        [ -n "$or_handle" ] && nft delete rule inet filter script_input handle "$or_handle" 2>/dev/null
+    done < <(nft -a list chain inet filter script_input 2>/dev/null | grep 'fanout_prov_or_' | grep -oE 'handle [0-9]+' | awk '{print $2}')
     if nft list chain inet filter fanout_prov_input >/dev/null 2>&1; then
         prov_rules=$(nft list chain inet filter fanout_prov_input 2>/dev/null | grep -c 'drop')
         nft flush chain inet filter fanout_prov_input 2>/dev/null

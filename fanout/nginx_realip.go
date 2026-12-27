@@ -283,10 +283,119 @@ func nginxProvincePorts() map[int][]string {
 }
 
 func provinceGeoVar(port int) string { return "fanout_prov_" + strconv.Itoa(port) }
+func sourceGeoVar(port int) string   { return "fanout_src_" + strconv.Itoa(port) }
+func allowGeoVar(port int) string    { return "fanout_allow_" + strconv.Itoa(port) }
+
+// nginxOrSourceRestricts 或模式 nginx 判定端口的 TCP 来源限制
+// （双设才有；与模式/单设返回空表）。
+func nginxOrSourceRestricts(ports map[int][]string) map[int]ipRestrict {
+	out := map[int]ipRestrict{}
+	for port := range ports {
+		if !orActiveProto(port, "tcp") {
+			continue
+		}
+		tcp, _, _, _ := portSourceRestricts(port)
+		out[port] = tcp
+	}
+	return out
+}
+
+// cdnSetElements 读 nft CDN 集合元素（geo 来源判定用；读不到返回空）。
+func cdnSetElements(set string) []string {
+	if !haveCmd("nft") {
+		return nil
+	}
+	out, err := adminExec("nft", "list", "set", "inet", "filter", set)
+	if err != nil {
+		return nil
+	}
+	i := strings.Index(out, "elements")
+	if i < 0 {
+		return nil
+	}
+	j := strings.Index(out[i:], "{")
+	k := strings.LastIndex(out, "}")
+	if j < 0 || k < i+j {
+		return nil
+	}
+	var elems []string
+	for _, part := range strings.Split(out[i+j+1:k], ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			elems = append(elems, s)
+		}
+	}
+	return elems
+}
+
+// sourceGeoRanges 来源限制对应的 IP 段（custom 的 IP 列表 / CDN 厂商段）。
+// Cloudflare 用落盘的官方段，Gcore/AWS 读 nft 集合（同步后分钟对账刷新）。
+func sourceGeoRanges(r ipRestrict) []string {
+	switch r.Mode {
+	case ipModeCustom:
+		var out []string
+		for _, ip := range strings.Fields(r.Detail) {
+			if validIPOrCIDR(ip) {
+				out = append(out, ip)
+			}
+		}
+		return out
+	case ipModeCDN:
+		vendors := cdnVendorsFromDetail(r.Detail)
+		var out []string
+		for _, v := range cdnVendors {
+			fams, ok := vendors[v.key]
+			if !ok {
+				continue
+			}
+			if v.key == "cloudflare" {
+				for _, cidr := range cloudflareTrustedPeers() {
+					is6 := strings.Contains(cidr, ":")
+					if (is6 && fams[1]) || (!is6 && fams[0]) {
+						out = append(out, cidr)
+					}
+				}
+				continue
+			}
+			if fams[0] {
+				out = append(out, cdnSetElements(v.set4)...)
+			}
+			if fams[1] {
+				out = append(out, cdnSetElements(v.set6)...)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// renderSourceGeo 生成或模式来源判定变量：按原始对端
+// $realip_remote_addr 判定（与防火墙来源限制同口径，还原前的来源）。
+func renderSourceGeo(b *strings.Builder, port int, r ipRestrict) {
+	switch r.Mode {
+	case ipModeIPv4:
+		fmt.Fprintf(b, "map $realip_remote_addr $%s {\n    \"~:\" 0;\n    default 1;\n}\n", sourceGeoVar(port))
+	case ipModeIPv6:
+		fmt.Fprintf(b, "map $realip_remote_addr $%s {\n    \"~:\" 1;\n    default 0;\n}\n", sourceGeoVar(port))
+	default:
+		fmt.Fprintf(b, "geo $realip_remote_addr $%s {\n    default 0;\n", sourceGeoVar(port))
+		seen := map[string]bool{}
+		for _, cidr := range sourceGeoRanges(r) {
+			if seen[cidr] {
+				continue
+			}
+			seen[cidr] = true
+			fmt.Fprintf(b, "    %s 1;\n", cidr)
+		}
+		b.WriteString("}\n")
+	}
+	fmt.Fprintf(b, "map \"$%s:$%s\" $%s {\n    \"0:0\" 0;\n    default 1;\n}\n",
+		provinceGeoVar(port), sourceGeoVar(port), allowGeoVar(port))
+}
 
 // renderNginxProvinceGeo 生成 geo 配置：每个 nginx 判定端口一个变量，
 // 允许省份 CIDR 与豁免段（回环/私网/链路本地）=1，其余 default 0。
-func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState) (string, error) {
+// orSrc 里的端口是或模式双设，另加来源变量与或合并变量。
+func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict) (string, error) {
 	if len(ports) == 0 {
 		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil
 	}
@@ -307,6 +416,9 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState) (string
 			fmt.Fprintf(&b, "    %s 1;\n", cidr)
 		}
 		b.WriteString("}\n")
+		if r, ok := orSrc[port]; ok {
+			renderSourceGeo(&b, port, r)
+		}
 	}
 	return b.String(), nil
 }
@@ -340,8 +452,9 @@ func stripProvinceInjections(lines []string) []string {
 }
 
 // injectProvinceChecks 给监听 ports 中端口的 server 块注入判定行
-// （先剥旧注入再按当前 ports 注入，幂等）。返回新内容。
-func injectProvinceChecks(blob []byte, ports map[int][]string) []byte {
+// （先剥旧注入再按当前 ports 注入，幂等）。orPorts 里的端口是或模式
+// 双设，判定行看或合并变量（地区与来源都为 0 才 403）。返回新内容。
+func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool) []byte {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
 	// 从后往前插入，行号不失效
@@ -355,9 +468,13 @@ func injectProvinceChecks(blob []byte, ports map[int][]string) []byte {
 		for _, p := range blk.ports {
 			if _, ok := ports[p]; ok && !seen[p] {
 				seen[p] = true
+				varName := provinceGeoVar(p)
+				if orPorts[p] {
+					varName = allowGeoVar(p)
+				}
 				inject = append(inject,
 					"    "+provinceInjectBegin(p),
-					fmt.Sprintf("    if ($%s = 0) { return 403; }", provinceGeoVar(p)),
+					fmt.Sprintf("    if ($%s = 0) { return 403; }", varName),
 					"    "+provinceInjectEnd(p))
 			}
 		}
@@ -386,7 +503,12 @@ func syncNginxProvince() error {
 
 func syncNginxProvinceLocked() error {
 	ports := nginxProvincePorts()
-	geoWant, err := renderNginxProvinceGeo(ports, provinceDBCurrent())
+	orSrc := nginxOrSourceRestricts(ports)
+	orPorts := map[int]bool{}
+	for p := range orSrc {
+		orPorts[p] = true
+	}
+	geoWant, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc)
 	if err != nil {
 		return err
 	}
@@ -437,7 +559,7 @@ func syncNginxProvinceLocked() error {
 		if err != nil {
 			continue
 		}
-		next := injectProvinceChecks(blob, ports)
+		next := injectProvinceChecks(blob, ports, orPorts)
 		if string(next) == string(blob) {
 			continue
 		}
@@ -446,17 +568,34 @@ func syncNginxProvinceLocked() error {
 			return err
 		}
 	}
-	if len(changed) == 0 {
-		return nil
+	if len(changed) > 0 {
+		if err := nginxTest(); err != nil {
+			rollback()
+			return fmt.Errorf("端口地区限制 nginx 配置未通过校验，已回滚: %w", err)
+		}
+		if err := nginxReloadTested(); err != nil {
+			rollback()
+			_ = nginxApply()
+			return err
+		}
 	}
-	if err := nginxTest(); err != nil {
-		rollback()
-		return fmt.Errorf("端口地区限制 nginx 配置未通过校验，已回滚: %w", err)
+	// 或模式地区命中要能过防火墙拦截：同步 script_input 地区集合
+	// accept（与模式/单设清掉）。文件已落地后做，失败报错由分钟
+	// 对账重试，期间保持与逻辑（fail-closed）。
+	for port := range ports {
+		if err := syncOrRegionAccepts(port, len(changed) > 0); err != nil {
+			return fmt.Errorf("同步端口 %d 地区放行规则失败: %w", port, err)
+		}
 	}
-	if err := nginxReloadTested(); err != nil {
-		rollback()
-		_ = nginxApply()
-		return err
+	// 地区限制已清除/回滚的端口：地区集合 accept 残留会绕过来源限制，清掉。
+	// nft 判定端口的或 accept 不在这里动（provinces 非空）。
+	for _, port := range orRegionAcceptPorts() {
+		if len(portAllowedProvincesOf(port)) == 0 {
+			if err := removeOrRegionAccepts(port); err != nil {
+				return fmt.Errorf("清理端口 %d 地区放行残留失败: %w", port, err)
+			}
+			_ = saveNftRules()
+		}
 	}
 	return nil
 }

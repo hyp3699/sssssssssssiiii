@@ -5200,18 +5200,20 @@ function fwAllowedEntry(port){
   return (fw.allowed || []).find(x => Number(x.port) === Number(port)) || null;
 }
 
-function fwProvStatusText(provs){
+function fwProvStatusText(provs, limitOr){
   const pv = (provs || []).filter(Boolean);
-  return pv.length ? ('仅允许 ' + pv.join('、') + ' 的中国 IP 连接（回环/私网除外，查不到一律丢弃）') : '未限制';
+  if(!pv.length) return '未限制';
+  return '仅允许 ' + pv.join('、') + ' 的中国 IP 连接（回环/私网除外，查不到一律丢弃）'
+    + (limitOr ? '；或模式：IP 来源或地区满足一个就放行' : '');
 }
 
 function fwProvSectionHTML(port){
   const e = fwAllowedEntry(port) || {};
   return '<div class="sec" id="fwmProvSec"><h3>连接地区限制</h3>'
-    + '<div class="drow"><span class="grow" id="fwmProvStatus">' + esc(fwProvStatusText(e.allowed_provinces || [])) + '</span>'
+    + '<div class="drow"><span class="grow" id="fwmProvStatus">' + esc(fwProvStatusText(e.allowed_provinces || [], e.limit_or)) + '</span>'
     + '<button id="fwmProvOpen">连接地区限制</button></div>'
     + (e.risk_hint ? '<div class="hintline bad">' + esc(e.risk_hint) + '</div>' : '')
-    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口（仅 CDN IP 放行或挂着开 CDN 的节点）不允许开启（边缘 IP 会被丢弃），节点请用节点页「连接限制」；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
+    + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口（仅 CDN IP 放行或挂着开 CDN 的节点）在两个都满足时不允许开启（边缘 IP 会被丢弃），关掉「两个都满足」改或模式可以；节点请用节点页「连接限制」；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
     + '</div>';
 }
 
@@ -5253,7 +5255,8 @@ function openFwManage(port){
     + (closeBtns.length ? '<div class="sec"><h3>关闭放行</h3><div class="rowbtn">' + closeBtns.join('') + '</div><div class="hintline">关闭后该协议不再放行（规则删除并保存）。</div></div>' : '')
     + '<div class="sec"><h3>允许连接的 IP</h3>'
     + fwAllowFormHTML('fwm', p.tcp && p.udp ? 'both' : (p.tcp ? 'tcp' : 'udp'), curIP.mode || 'none', curIP.mode === 'custom' ? (curIP.detail || '') : '', curIP.mode === 'cdn' ? fwCDNVendorsFromDetail(curIP.detail) : ['cloudflare', 'gcore', 'aws'])
-    + '<div class="rowbtn"><button class="primary" id="fwmSave">保存 IP 限制</button></div></div>'
+    + '<div class="rowbtn"><button class="primary" id="fwmSave">保存 IP 限制</button><span class="spacer"></span>'
+    + '<label class="chk"><input type="checkbox" id="fwmBoth"' + (p.limit_or ? '' : ' checked') + '> 两个都满足</label></div></div>'
     + '<div id="fwmProvWrap">' + fwProvSectionHTML(port) + '</div>';
   fwBindIPModeForm('fwm');
   fwSetCDNWarn('fwm', cdn);
@@ -5277,6 +5280,20 @@ function openFwManage(port){
     toast('已关闭 ' + port + '/TCP+UDP');
     closeModal('fwmanage');
     loadSystem();
+  };
+  // 组合方式开关：默认开启 = 两个都满足（与）；关闭 = 满足一个（或）。
+  // 切换立即生效，不等保存 IP 限制；失败拨回原位。
+  $('#fwmBoth').onchange = async e => {
+    const box = e.currentTarget;
+    const both = !!box.checked;
+    box.disabled = true;
+    const d = await postJSON('/api/firewall', {action: 'setcombine', port, both});
+    box.disabled = false;
+    if(d.error){ box.checked = !both; return toast(d.error, true); }
+    p.limit_or = !both;
+    toast(both ? '已设为两个都满足才放行' : '已设为满足一个就放行');
+    if(d.warning) toast(d.warning, true);
+    renderFwProvSection(port);
   };
   $('#fwmSave').onclick = async e => {
     const f = fwReadIPModeForm('fwm');

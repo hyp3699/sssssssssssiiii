@@ -230,6 +230,7 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 			IPMode string   `json:"ip_mode"` // none | custom | ipv4 | ipv6 | cdn（空默认 none）
 			IPs    string   `json:"ips"`     // 特定 IP，空格/逗号分隔
 			CDN    []string `json:"cdn"`     // CDN 厂商：cloudflare | gcore | aws（空表示全部）
+			Both   *bool    `json:"both"`    // setcombine：true 两个都满足（与），false 满足一个（或）
 		}
 		if !c.decode(&body) {
 			return
@@ -287,6 +288,12 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
 				return
 			}
+			if len(portAllowedProvincesOf(body.Port)) > 0 {
+				if err := reapplyPortCombine(body.Port); err != nil {
+					c.fail(http.StatusOK, "端口已放行，但重算连接限制组合规则失败：%s", safeErrText(err.Error()))
+					return
+				}
+			}
 			resp := map[string]any{"firewall": firewallSnapshot()}
 			if syncRes != nil {
 				resp["cdn_sync"] = syncRes
@@ -323,9 +330,36 @@ func handleFirewall(w http.ResponseWriter, r *http.Request) {
 				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
 				return
 			}
+			if len(portAllowedProvincesOf(body.Port)) > 0 {
+				if err := reapplyPortCombine(body.Port); err != nil {
+					c.fail(http.StatusOK, "IP 限制已保存，但重算连接限制组合规则失败：%s", safeErrText(err.Error()))
+					return
+				}
+			}
 			resp := map[string]any{"firewall": firewallSnapshot()}
 			if syncRes != nil {
 				resp["cdn_sync"] = syncRes
+			}
+			c.ok(resp)
+		case "setcombine":
+			// 组合方式开关：both=true 两个都满足（与，默认），false 满足一个（或）
+			if body.Port <= 0 || body.Both == nil {
+				c.fail(http.StatusOK, "端口无效")
+				return
+			}
+			if isSSHPort(body.Port) {
+				c.fail(http.StatusOK, "SSH 端口 %d 的限制组合不能改，怕断连", body.Port)
+				return
+			}
+			warning, err := setPortLimitCombine(body.Port, *body.Both)
+			recordOp("端口限制组合", fmt.Sprintf("%d/%s", body.Port, map[bool]string{true: "两个都满足", false: "满足一个"}[*body.Both]), err)
+			if err != nil {
+				c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
+				return
+			}
+			resp := map[string]any{"firewall": firewallSnapshot(), "limit_or": portLimitOr(body.Port)}
+			if warning != "" {
+				resp["warning"] = warning
 			}
 			c.ok(resp)
 		case "listening":

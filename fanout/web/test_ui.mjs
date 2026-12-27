@@ -7665,6 +7665,26 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   const fwHtml = el('#fwmbody').innerHTML;
   assert(fwHtml.includes('<h3>连接地区限制</h3>'), '#fwmanage 有「连接地区限制」区块');
   assert(fwHtml.indexOf('<h3>连接地区限制</h3>') > fwHtml.indexOf('id="fwmSave"'), '「连接地区限制」在「保存 IP 限制」下方');
+  // 组合开关在保存按钮同行靠右（spacer 撑开），默认开启（两个都满足）
+  assert(fwHtml.includes('id="fwmSave">保存 IP 限制</button><span class="spacer"></span><label class="chk"><input type="checkbox" id="fwmBoth" checked> 两个都满足</label>'),
+    '「两个都满足」开关在保存按钮同行靠右且默认开启');
+  // 或模式回显：limit_or 时开关关闭、状态文案标明或模式
+  ctx.sysState.firewall.allowed[0].limit_or = true;
+  ctx.openFwManage(443);
+  const fwHtmlOr = el('#fwmbody').innerHTML;
+  assert(fwHtmlOr.includes('id="fwmBoth"> 两个都满足') && !fwHtmlOr.includes('id="fwmBoth" checked'),
+    '或模式开关回显关闭');
+  assert(fwHtmlOr.includes('或模式：IP 来源或地区满足一个就放行'), '或模式状态文案标明满足一个放行');
+  ctx.sysState.firewall.allowed[0].limit_or = false;
+  ctx.openFwManage(443);
+  // 拨开关立即发 setcombine（both=false 切或）
+  responses['api/firewall'] = { ok: true, limit_or: true, firewall: ctx.sysState.firewall };
+  const bothBox = el('#fwmBoth');
+  bothBox.checked = false;
+  await bothBox.onchange({ currentTarget: bothBox });
+  assert(ctx.sysState.firewall.allowed[0].limit_or === true, '拨开关后本地状态更新为或模式');
+  ctx.sysState.firewall.allowed[0].limit_or = false;
+  ctx.openFwManage(443);
   assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
   assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');
   assert(!fwHtml.includes('data-provopen') && (fwHtml.match(/id="fwmProvSec"/g) || []).length === 1, '不按节点列多行，只有一个连接地区限制区块');

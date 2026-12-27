@@ -37,6 +37,9 @@ func nftPortOpen(chain string, port int, proto string) bool {
 	}
 	pat := regexp.MustCompile(`(^|[[:space:]])` + proto + ` dport ` + strconv.Itoa(port) + `([[:space:],;]|$)`)
 	for _, line := range strings.Split(chain, "\n") {
+		if strings.Contains(line, "fanout_prov_or_") {
+			continue // 或模式地区集合 accept 不是端口放行本身
+		}
 		if pat.MatchString(line) && strings.Contains(line, "accept") {
 			return true
 		}
@@ -282,6 +285,9 @@ type allowedPort struct {
 	Process string     `json:"process"` // 监听该端口的程序名（ss 看到的；取不到为空）
 	// 端口级连接地区限制（nftables 层，见 port_province_nft.go）：允许的中国省份，空 = 不限。
 	AllowedProvinces []string `json:"allowed_provinces,omitempty"`
+	// LimitOr 组合方式：true = 或（满足一个放行，开关「两个都满足」关闭）；
+	// 缺失/false = 与（两个都满足，默认）。
+	LimitOr bool `json:"limit_or,omitempty"`
 	// 设错地区可能把自己锁在外面的醒目提示（SSH / 面板 / 网页端口）。
 	RiskHint string `json:"risk_hint,omitempty"`
 }
@@ -323,6 +329,12 @@ func cdnVendorLabel(key string) string {
 // parseAcceptRule 解析 script_input 链里的一行 accept 规则。
 // 返回端口、协议、IP 限制与规则原文（accept 之前的部分）；不是 accept 规则返回 ok=false。
 func parseAcceptRule(line string) (port int, proto string, mode ipRestrict, spec string, ok bool) {
+	// 或模式地区集合 accept（comment fanout_prov_or_<port> / saddr
+	// @prov_v4_<port>）不是 IP 来源限制，不能解析成不限制/特定 IP，
+	// 改来源限制时也不能被 deletePortProtoRules 删掉。
+	if strings.Contains(line, "fanout_prov_or_") || strings.Contains(line, "@prov_v4_") || strings.Contains(line, "@prov_v6_") {
+		return 0, "", ipRestrict{}, "", false
+	}
 	f := strings.Fields(line)
 	acc, dp := -1, -1
 	for i, tok := range f {
@@ -525,6 +537,7 @@ func listAllowedPorts() []allowedPort {
 		}
 		ap.Process = combineProcess(listeners["tcp:"+strconv.Itoa(ap.Port)], listeners["udp:"+strconv.Itoa(ap.Port)], ap.TCP, ap.UDP)
 		ap.AllowedProvinces = portAllowedProvincesOf(ap.Port)
+		ap.LimitOr = portLimitOr(ap.Port)
 		ap.RiskHint = portProvinceRiskHintWith(ap.Port, ap.Process, ap.TCPIP, ap.UDPIP, cdnTags[ap.Port])
 		kept = append(kept, ap)
 	}
@@ -1036,6 +1049,11 @@ func closePortProto(port int, proto string) error {
 	var errs []string
 	if err := cleanupPortProvincesIfClosed(port); err != nil {
 		errs = append(errs, "清理连接地区限制失败（请重试关闭或在地区限制里手动关闭）: "+err.Error())
+	} else if portHasAcceptRule(port) && len(portAllowedProvincesOf(port)) > 0 {
+		// 还剩一个协议放行：按剩余协议重算组合规则（已关协议的或规则清掉）
+		if err := reapplyPortCombine(port); err != nil {
+			errs = append(errs, "重算连接限制组合规则失败: "+err.Error())
+		}
 	}
 	if err := cleanupPortConnLogIfClosed(port); err != nil {
 		errs = append(errs, "清理连接日志规则失败（请重试关闭或在连接日志里手动关闭）: "+err.Error())
