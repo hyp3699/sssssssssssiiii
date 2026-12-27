@@ -14097,15 +14097,22 @@ try:
                          "geo $remote_addr $fanout_stream_allow_443 {\n    default 1;\n}\n")
             continue
         lines = open(real, encoding="utf-8", errors="replace").read().split("\n")
-        out, skip = [], False
+        out, skip, restore_off = [], False, False
         for ln in lines:
             t = ln.strip()
             if t.startswith("# fanout-province-") and t.endswith(" begin"):
-                skip = True
+                skip, restore_off = True, False
                 continue
             if skip:
+                # 注入时摘掉了同级 access_log off;（否则 nginx 拒绝日志写不出来），
+                # 剥注入时按标记还原。
+                if t == "# fanout-accesslog-off restore":
+                    restore_off = True
                 if t.startswith("# fanout-province-") and t.endswith(" end"):
                     skip = False
+                    if restore_off:
+                        out.append("    access_log off;")
+                        restore_off = False
                 continue
             out.append(ln)
         atomic_write(real, "\n".join(out))

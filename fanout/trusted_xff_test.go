@@ -115,10 +115,60 @@ func TestNodeTrustedRulesAssembly(t *testing.T) {
 		}
 	}
 
-	// 直连节点：只发旧单头 CF 字段，不写规则（也不把三家段表塞进每个配置）。
+	// 直连节点（没开任何依赖真实 IP 的限制）：只发旧单头 CF 字段，不写规则
+	// （也不把三家段表塞进每个配置）。
 	plan = nodeTrustedSourcePlan(direct)
 	if len(plan.rules) != 0 || strings.Join(plan.peers, ",") != cfJoined {
 		t.Errorf("直连节点不应下发规则: %+v", plan)
+	}
+
+	// v1.10.0 真机反馈：直连（未被识别为 CDN）但开了依赖真实客户端 IP 的
+	// 限制（地区白名单 / 节点设备 IP 上限 / 用户设备 IP 上限）→ 照样下发
+	// 三家规则（不带回环：回环只属于确有隧道回源的节点）。
+	directLim := &node{Kind: "vless-ws", Transport: "ws", File: "direct-lim.json"}
+	setLimits := func(fn func(st *userLimitStore)) {
+		t.Helper()
+		st := loadUserLimits()
+		fn(st)
+		if err := saveUserLimits(st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDirectRules := func(name string) {
+		t.Helper()
+		p := nodeTrustedSourcePlan(directLim)
+		if len(p.rules) != 3 {
+			t.Fatalf("%s：直连开了限制应下发三家规则: %+v", name, p.rules)
+		}
+		if strings.Join(p.rules[0].Peers, ",") != cfJoined {
+			t.Errorf("%s：直连规则 CF peers 不应带回环: %v", name, p.rules[0].Peers)
+		}
+		if p.rules[1].Header != "CloudFront-Viewer-Address" || !p.rules[1].StripPort || !p.rules[1].FallbackXFF ||
+			p.rules[2].Header != "X-Real-IP" || p.rules[2].StripPort || !p.rules[2].FallbackXFF {
+			t.Errorf("%s：AWS/Gcore 规则不对: %+v", name, p.rules)
+		}
+		for _, r := range p.rules {
+			for _, peer := range r.Peers {
+				if peer == "127.0.0.1/32" || peer == "::1/128" {
+					t.Errorf("%s：直连规则不应带回环: %+v", name, r)
+				}
+			}
+		}
+	}
+	setLimits(func(st *userLimitStore) { st.NodeProvinces[directLim.File] = []string{"广东"} })
+	checkDirectRules("节点地区白名单")
+	setLimits(func(st *userLimitStore) { delete(st.NodeProvinces, directLim.File) })
+	if p := nodeTrustedSourcePlan(directLim); len(p.rules) != 0 {
+		t.Errorf("清掉限制后直连应恢复不写规则: %+v", p)
+	}
+	setLimits(func(st *userLimitStore) { st.Nodes[directLim.File] = 2 })
+	checkDirectRules("节点设备 IP 上限")
+	setLimits(func(st *userLimitStore) { delete(st.Nodes, directLim.File) })
+	setLimits(func(st *userLimitStore) { st.Users["alice"] = &userLimitEntry{IPLimit: 2} })
+	checkDirectRules("用户设备 IP 上限")
+	setLimits(func(st *userLimitStore) { delete(st.Users, "alice") })
+	if p := nodeTrustedSourcePlan(directLim); len(p.rules) != 0 {
+		t.Errorf("清掉用户 IP 上限后直连应恢复不写规则: %+v", p)
 	}
 
 	// 段为空（没同步过 / 文件坏了）时不写空 peers 规则：只留 CF 规则。
@@ -402,6 +452,35 @@ func TestSyncTrustedSourceRulesReconcile(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(lp.ConfDir, "vless-ws-1.json"))
 	if string(before) != string(after) {
 		t.Errorf("规则已就位时对账不应改动配置:\n before=%s\n after=%s", before, after)
+	}
+
+	// 直连节点（vless-ws-2）开了限制（地区白名单）：对账补三家规则（不带回环）；
+	// 清掉限制后再对账摘干净（v1.10.0 真机反馈：手动套 AWS/Gcore 域名没被
+	// 识别为 CDN，限制按边缘 IP 判）。
+	st := loadUserLimits()
+	st.NodeProvinces["vless-ws-2.json"] = []string{"广东"}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	syncTrustedSource()
+	directLimRules := rulesOf("vless-ws-2.json")
+	if len(directLimRules) != 3 {
+		t.Fatalf("直连节点开了地区限制应对账出三家规则: %v", directLimRules)
+	}
+	if strings.Contains(strings.Join(strList(directLimRules[0]["peers"]), ","), "127.0.0.1") {
+		t.Errorf("直连节点规则 CF 不应带回环: %v", directLimRules[0]["peers"])
+	}
+	if directLimRules[1]["header"] != "CloudFront-Viewer-Address" || directLimRules[2]["header"] != "X-Real-IP" {
+		t.Errorf("直连节点规则头名不对: %v", directLimRules)
+	}
+	st = loadUserLimits()
+	delete(st.NodeProvinces, "vless-ws-2.json")
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	syncTrustedSource()
+	if got := rulesOf("vless-ws-2.json"); len(got) != 0 {
+		t.Errorf("清掉地区限制后直连节点应摘掉规则: %v", got)
 	}
 
 	// 降级回单头内核（无 trusted_source_rules）：规则字段摘干净，旧单头留着。

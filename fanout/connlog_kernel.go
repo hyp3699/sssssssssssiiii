@@ -638,11 +638,12 @@ func runSingboxLogFollow(ctx context.Context) error {
 	return nil
 }
 
-// connLogStopFollowers 停掉连接日志的两个后台读取器（sing-box 日志跟随、
-// 端口内核日志读取）。优雅退出时调用，可重复调用。
+// connLogStopFollowers 停掉连接日志的后台读取器（sing-box 日志跟随、
+// 端口内核日志读取、nginx 403 拒绝日志读取）。优雅退出时调用，可重复调用。
 func connLogStopFollowers() {
 	connLogNodeFollower.set(false)
 	connLogPortFollower.set(false)
+	connLogNginxRejectFollower.set(false)
 }
 
 // connLogNodeKernelSync 由 pollIPLimits 每轮调：刷新 tag 缓存，按需启停跟随。
@@ -909,6 +910,7 @@ func connLogPortKernelSync(ports map[int]bool) {
 	if !on {
 		connLogPortKernelMode.Store("")
 	}
+	connLogNginxRejectSync(ports)
 }
 
 // connLogPortNftActive 新连接日志是否在生效（规则在内核 + 读取协程在跑）：

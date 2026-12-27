@@ -180,7 +180,8 @@ type trustedSourceRule struct {
 	FallbackXFF bool     `json:"fallback_xff,omitempty"`
 }
 
-// nodeTrustedRules 新内核（trustedRulesReady）+ 识别为 CDN / 隧道时该节点
+// nodeTrustedRules 新内核（trustedRulesReady）+ 识别为 CDN / 隧道，或节点开着
+// 依赖真实客户端 IP 的限制（地区白名单 / 节点或用户设备 IP 上限）时该节点
 // 要下发的三家规则（顺序即内核匹配顺序）：
 //   - Cloudflare：CF-Connecting-IP，peers=CF 段（隧道节点再并回环：
 //     cloudflared 从本机回环回源）；CF 头是纯 IP，不剥端口、不回退 XFF；
@@ -189,10 +190,18 @@ type trustedSourceRule struct {
 //   - Gcore（段非空才写）：X-Real-IP，peers=Gcore 段，fallback_xff。
 //
 // 回环只加进 CF 规则（AWS/Gcore 规则绝不采信回环转来的头）；段为空时
-// 不写空 peers 规则（内核对空 peers 启动报错）。非 CDN/隧道节点返回 nil
-// （不写规则，旧单头 CF 字段已覆盖直连手动套 CF 的情况）。
+// 不写空 peers 规则（内核对空 peers 启动报错）。直连、未识别为 CDN/隧道
+// 且没开任何依赖真实 IP 的限制的节点返回 nil（不把三家段表塞进每个配置，
+// 旧单头 CF 字段已覆盖直连手动套 CF 的情况）。
+//
+// v1.10.0 真机反馈：手动套 AWS CloudFront / Gcore 域名（没被识别为 CDN）
+// 的节点开了地区 / 设备 IP 限制后，对端是边缘 IP、真实 IP 没还原，限制
+// 按边缘 IP 判（误拒 / 名额算错）。规则内核下只要开了这类限制也下发三家
+// 规则：内核只采信对端落在对应厂商官方段内的头，直连强制包任何头都不认，
+// 安全上零放大；带不带得了由入站传输决定（applyTrustedSource 只在
+// transport 类 / naive 上写，tcp/reality 等照旧摘掉）。
 func nodeTrustedRules(n *node) []trustedSourceRule {
-	if n == nil || !nodeBehindProxy(n) {
+	if n == nil || (!nodeBehindProxy(n) && !nodeHasRealIPLimit(n)) {
 		return nil
 	}
 	var rules []trustedSourceRule
@@ -219,6 +228,19 @@ func nodeTrustedRules(n *node) []trustedSourceRule {
 		})
 	}
 	return rules
+}
+
+// nodeHasRealIPLimit 节点是否开着依赖真实客户端 IP 的限制：连接地区限制
+// （node_provinces）、节点总设备 IP 上限（nodes[file]），或任一个用户设了
+// 每用户设备 IP 上限（users[].ip_limit，对所有节点生效）。
+func nodeHasRealIPLimit(n *node) bool {
+	if n == nil {
+		return false
+	}
+	if n.File != "" && (len(nodeAllowedProvincesOf(n.File)) > 0 || nodeIPLimitOf(n.File) > 0) {
+		return true
+	}
+	return len(ipLimitedUsers()) > 0
 }
 
 // trustedSourcePlan 是一份入站文档要落成的还原字段形态：
@@ -445,7 +467,8 @@ func syncTrustedSource() {
 		for _, n := range nodes {
 			if nodeTrustedSourceCapable(n) || nodeBehindProxy(n) {
 				maybeRefreshCloudflareRanges()
-				if trustedRulesReady() && nodeBehindProxy(n) && nodeTrustedSourceCapable(n) {
+				if trustedRulesReady() && nodeTrustedSourceCapable(n) &&
+					(nodeBehindProxy(n) || nodeHasRealIPLimit(n)) {
 					auxNeeded = true
 				}
 			}

@@ -554,6 +554,7 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		fmt.Fprintf(&b, "    \"%s\" 1;\n", re)
 	}
 	b.WriteString("}\n")
+	logEnabled := nginxRejectLogEnabledPorts()
 	for _, port := range keys {
 		clientVar := "fanout_client_ip"
 		if tunnel[port] {
@@ -612,6 +613,28 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		}
 		fmt.Fprintf(&b, "map \"$fanout_exempt_uri:%s:%s\" $%s {\n    \"~^1:\" 1;\n    \"0:1:1\" 1;\n    default 0;\n}\n",
 			c1, c2, gateGeoVar(port))
+		// v1.10.0：该端口开了端口连接日志时，给 nginx 403 拒绝接一条条件
+		// 拒绝日志（access_log ... if=$fanout_reject_log_<端口>，只在门变量
+		// = 0、请求被 403 挡住时写一行，正常请求 0 写入）。
+		//   - log_format 每端口一个（变量名带端口：$fanout_prov_<p> /
+		//     $fanout_custom_<p> 只有对应的限制存在时才定义，单个公共格式
+		//     写不了未定义的变量，nginx -t 会报 unknown variable）；
+		//   - 没设的那一项记常量 1（= 该项不拦），Go 侧据此推原因；
+		//   - $request_uri 原样（未解码、不含空格；$uri 会把 %20 解成空格，
+		//     能往空格分隔的日志行里塞假字段）。
+		if logEnabled[port] {
+			provExpr, customExpr := "1", "1"
+			if hasProv {
+				provExpr = "$" + provinceGeoVar(port)
+			}
+			if hasCustom {
+				customExpr = "$" + customGeoVar(port)
+			}
+			fmt.Fprintf(&b, "log_format %s 'ts=$time_iso8601 port=%d client=$fanout_client_ip peer=$remote_addr prov=%s custom=%s host=$host uri=$request_uri';\n",
+				nginxRejectFormatName(port), port, provExpr, customExpr)
+			fmt.Fprintf(&b, "map $%s $%s {\n    \"0\" 1;\n    default 0;\n}\n",
+				gateGeoVar(port), nginxRejectLogVar(port))
+		}
 	}
 	return b.String(), warnings, nil
 }
@@ -623,19 +646,54 @@ func provinceInjectEnd(port int) string {
 	return "# fanout-province-" + strconv.Itoa(port) + " end"
 }
 
-// stripProvinceInjections 去掉文件里全部 fanout 地区判定注入块。
+// provinceAccessLogOffRestore 注入块里的还原标记：这个 server 块原来有
+// 同级 `access_log off;`（nginx 语义：同级 off 会关掉这一层全部 access_log，
+// 403 拒绝日志就一条也写不出来）。注入时把 off 摘掉、在块里留这个标记，
+// 剥离注入（清除限制 / 关闭端口日志）时还原成 `access_log off;`。
+const provinceAccessLogOffRestore = "# fanout-accesslog-off restore"
+
+// nginxRejectLogPath 拒绝日志文件（nginx 写，panel tail 后转进各端口的
+// .deny.log）。固定路径 /var/log/nginx 下，nginx master 以 root 打开、
+// 写用 O_APPEND，截断后照常写。变量方便单测替换。
+var nginxRejectLogFilePath = "/var/log/nginx/fanout-reject.log"
+
+func nginxRejectLogPath() string { return nginxRejectLogFilePath }
+
+// nginxRejectFormatName 每端口一个 log_format 名。
+func nginxRejectFormatName(port int) string { return "fanout_reject_" + strconv.Itoa(port) }
+
+// nginxRejectLogVar 每端口的条件日志开关变量（$fanout_gate_<端口> = 0 时 1）。
+func nginxRejectLogVar(port int) string { return "fanout_reject_log_" + strconv.Itoa(port) }
+
+// nginxRejectLogEnabledPorts 开了端口连接日志的端口（只有这些端口的 403
+// 拒绝才写 nginx 拒绝日志，与 nft 内核日志规则同口径：没开日志的端口不写）。
+func nginxRejectLogEnabledPorts() map[int]bool {
+	return connLogEnabledPorts()
+}
+
+// stripProvinceInjections 去掉文件里全部 fanout 地区判定注入块。注入块里
+// 带 provinceAccessLogOffRestore 标记时，在块原来的位置还原 `access_log off;`。
 func stripProvinceInjections(lines []string) []string {
 	var out []string
 	skip := false
+	restoreOff := false
 	for _, ln := range lines {
 		t := strings.TrimSpace(ln)
 		if strings.HasPrefix(t, "# fanout-province-") && strings.HasSuffix(t, " begin") {
 			skip = true
+			restoreOff = false
 			continue
 		}
 		if skip {
+			if t == provinceAccessLogOffRestore {
+				restoreOff = true
+			}
 			if strings.HasPrefix(t, "# fanout-province-") && strings.HasSuffix(t, " end") {
 				skip = false
+				if restoreOff {
+					out = append(out, "    access_log off;")
+					restoreOff = false
+				}
 			}
 			continue
 		}
@@ -644,36 +702,79 @@ func stripProvinceInjections(lines []string) []string {
 	return out
 }
 
+// isAccessLogOffDirective 这一行是不是 `access_log off;`（容忍多余空白）。
+func isAccessLogOffDirective(t string) bool {
+	t = strings.TrimSpace(t)
+	if !strings.HasSuffix(t, ";") {
+		return false
+	}
+	f := strings.Fields(strings.TrimSuffix(t, ";"))
+	return len(f) == 2 && f[0] == "access_log" && f[1] == "off"
+}
+
+// serverLevelAccessLogOffLine 块里直接子级（server 层，不是 location 里）
+// 的 `access_log off;` 行号；没有返回 -1。
+func serverLevelAccessLogOffLine(lines []string, blk nginxServerBlock) int {
+	depth := 0
+	for i := blk.start; i <= blk.end && i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if i == blk.start {
+			depth = strings.Count(t, "{") - strings.Count(t, "}")
+			continue
+		}
+		if depth == 1 && isAccessLogOffDirective(t) {
+			return i
+		}
+		depth += strings.Count(t, "{") - strings.Count(t, "}")
+	}
+	return -1
+}
+
 // injectProvinceChecks 给服务 ports（地区）或 customPorts（特定 IP）中
 // 端口的 server 块注入判定行（先剥旧注入再按当前状态注入，幂等；
 // SNI 后端块按对外 443 注入）。判定行只看门变量 $fanout_gate_<端口>
 // （与/或组合、豁免路径都已在 geo 文件里合成），orPorts 只为兼容
-// 旧调用保留。返回新内容与实际注入到的端口集合。
+// 旧调用保留。开了端口连接日志的端口同时注入条件拒绝日志
+// （access_log <拒绝日志> <每端口格式> if=$fanout_reject_log_<端口>，
+// 只在门变量 = 0 时写一行）；块里同级有 `access_log off;` 时先摘掉它并
+// 留还原标记（见 provinceAccessLogOffRestore），否则 nginx 会把这一层
+// 的 access_log 全关掉、拒绝日志一条也不落盘。返回新内容与实际注入到的端口集合。
 func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) ([]byte, map[int]bool) {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
 	injected := map[int]bool{}
+	logPorts := nginxRejectLogEnabledPorts()
 	// 从后往前插入，行号不失效
 	for i := len(blocks) - 1; i >= 0; i-- {
 		blk := blocks[i]
-		var inject []string
+		var targets []int
 		seen := map[int]bool{}
 		for _, p := range blk.effectivePorts() {
 			_, hasProv := ports[p]
 			if (hasProv || customPorts[p]) && !seen[p] {
 				seen[p] = true
-				injected[p] = true
+				targets = append(targets, p)
+			}
+		}
+		if len(targets) == 0 {
+			continue
+		}
+		for _, p := range targets {
+			injected[p] = true
+		}
+		if blk.start == blk.end {
+			// 单行 server { ... }：把判定行展开进块内，插到行外会
+			// 落到 http 级导致 nginx -t 失败/判定失效（单行块不碰
+			// access_log，也不加拒绝日志行）。
+			var inject []string
+			for _, p := range targets {
 				inject = append(inject, "    "+provinceInjectBegin(p),
 					fmt.Sprintf("    if ($%s = 0) { return 403; }", gateGeoVar(p)),
 					"    "+provinceInjectEnd(p))
 			}
-		}
-		if len(inject) == 0 {
-			continue
-		}
-		if blk.start == blk.end {
-			// 单行 server { ... }：把判定行展开进块内，插到行外会
-			// 落到 http 级导致 nginx -t 失败/判定失效。
 			line := lines[blk.start]
 			j := strings.Index(line, "{")
 			if j < 0 {
@@ -688,6 +789,35 @@ func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]b
 			next = append(next, lines[blk.start+1:]...)
 			lines = next
 			continue
+		}
+		needLog := false
+		for _, p := range targets {
+			if logPorts[p] {
+				needLog = true
+				break
+			}
+		}
+		offLine := -1
+		if needLog {
+			offLine = serverLevelAccessLogOffLine(lines, blk)
+		}
+		var inject []string
+		restoreMarked := false
+		for _, p := range targets {
+			inject = append(inject, "    "+provinceInjectBegin(p))
+			if logPorts[p] {
+				if offLine >= 0 && !restoreMarked {
+					inject = append(inject, "    "+provinceAccessLogOffRestore)
+					restoreMarked = true
+				}
+				inject = append(inject, fmt.Sprintf("    access_log %s %s if=$%s;",
+					nginxRejectLogPath(), nginxRejectFormatName(p), nginxRejectLogVar(p)))
+			}
+			inject = append(inject, fmt.Sprintf("    if ($%s = 0) { return 403; }", gateGeoVar(p)),
+				"    "+provinceInjectEnd(p))
+		}
+		if restoreMarked {
+			lines = append(lines[:offLine], lines[offLine+1:]...)
 		}
 		next := make([]string, 0, len(lines)+len(inject))
 		next = append(next, lines[:blk.start+1]...)

@@ -1209,6 +1209,13 @@ func setPortConnLog(port int, on bool) (string, error) {
 		}
 	}
 	connLogPortKernelSync(connLogEnabledPorts())
+	// nginx 403 拒绝日志：开关变了重建 nginx 层判定配置（开了给该端口注入
+	// access_log ... if=，关了摘掉）。
+	if nginxInstalled() {
+		if err := syncNginxProvince(); err != nil {
+			warns = append(warns, "nginx 403 拒绝日志："+err.Error())
+		}
+	}
 	msg := "关闭记录"
 	if on {
 		msg = "开启记录"
@@ -1259,6 +1266,11 @@ func cleanupPortConnLogIfClosed(port int) error {
 		}
 	}
 	connLogPortKernelSync(connLogEnabledPorts())
+	if nginxInstalled() {
+		if err := syncNginxProvince(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
