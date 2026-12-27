@@ -116,6 +116,10 @@ type serverStore struct {
 	joinMu  sync.Mutex
 	local   serverStatus
 
+	// tombs 已删子机指纹墓碑（rev_tombstone.go），tombMu 护
+	tombMu sync.Mutex
+	tombs  []removedEntry
+
 	// onRemove 删除一台后回调（跨 VPS 用户立刻摘掉这台的入站）
 	onRemove func(id string)
 	// bg 后台心跳（添加 / 修改后补查一次）；测试等它结束
@@ -145,6 +149,7 @@ func newServerStore(dir string) (*serverStore, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	s.loadRemovedLocked()
 	return s, nil
 }
 
@@ -681,6 +686,7 @@ func (s *serverStore) pairInto(ctx context.Context, id, conn, name string) (pair
 	s.clients[e.ID] = agentClient{key: clientKey(e), c: c}
 	delete(s.status, e.ID)
 	s.mu.Unlock()
+	s.clearTombstone(e.FP)
 	if updated {
 		log.Printf("已更新 VPS %s（%s）", e.Name, e.addr())
 	} else {
@@ -749,16 +755,18 @@ func (s *serverStore) rename(id, name string) error {
 	return err
 }
 
-// remove 删掉一台：先写盘再改内存；在线时顺手让子机解除配对（换新令牌），
-// 子机不在线就只删本地，子机上 fanout agent reset 才彻底断开。
-func (s *serverStore) remove(id string) error {
+// remove 删掉一台：先写盘再改内存，记已删指纹墓碑，再让子机解除配对
+// （换新令牌）。返回 unpair 是否送达：没送到时子机仍信任主面板、旧 agent
+// 还会敲反向入口，调用方必须把这件事告诉用户（界面提示在子机上 reset），
+// 不能只报「已删除」。墓碑保证旧 agent 敲门被静默丢弃、不占加入窗口。
+func (s *serverStore) remove(id string) (bool, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.Lock()
 	e, ok := s.findLocked(id)
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("VPS 不存在")
+		return false, errors.New("VPS 不存在")
 	}
 	next := make([]serverEntry, 0, len(s.list))
 	for _, x := range s.list {
@@ -768,7 +776,7 @@ func (s *serverStore) remove(id string) error {
 	}
 	if err := s.commitLocked(next); err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("保存失败: %w", err)
+		return false, fmt.Errorf("保存失败: %w", err)
 	}
 	c := s.clients[id]
 	delete(s.clients, id)
@@ -778,30 +786,46 @@ func (s *serverStore) remove(id string) error {
 	delete(s.via, id)
 	s.viaMu.Unlock()
 	s.mu.Unlock()
-	if c.c == nil {
-		c.c, _ = s.newAgentClient(e)
-	}
-	if c.c != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+e.addr()+"/api/agent/unpair", nil)
-		if resp, err := c.c.Do(req); err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
+	// 先记墓碑再发 unpair：删除途中旧 agent 敲门也直接丢弃
+	s.addTombstone(e.FP, e.Name)
+	delivered := false
+	// 有可达路径才试：反向连着，或有直连地址。纯反向又没连上时无处可送。
+	if s.rev.connected(e.FP) || (e.Host != "" && e.Port > 0) {
+		if c.c == nil {
+			c.c, _ = s.newAgentClient(e)
 		}
-		cancel()
-		c.c.CloseIdleConnections()
+		if c.c != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+e.addr()+"/api/agent/unpair", nil)
+			if resp, err := c.c.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				delivered = resp.StatusCode == http.StatusOK
+			}
+			cancel()
+			c.c.CloseIdleConnections()
+		}
 	}
 	s.rev.drop(e.FP)
 	if cb != nil {
 		cb(id)
 	}
-	return nil
+	if !delivered {
+		log.Printf("VPS %s 已删除，但解除配对未送达，子机上线后还会敲门（已记墓碑静默丢弃）", e.Name)
+	}
+	return delivered, nil
 }
 
 // check 取一次 /api/agent/info 更新状态。子机是转发模式而本机面板没在跑时，
 // 子机照样回 info 但带 panel_down：此时不算在线（所有操作都会 502）。
 func (s *serverStore) check(e serverEntry) serverStatus {
 	st := serverStatus{Checked: time.Now().Unix()}
+	// 条目已删/已改就不再拨号：删除后凭旧条目信息直连子机会让「删了」
+	// 变成假象（子机仍被主面板调用），旧结果也不进状态缓存。
+	if cur, ok := s.get(e.ID); !ok || clientKey(cur) != clientKey(e) {
+		st.Error = "VPS 不存在"
+		return st
+	}
 	c, err := s.client(e)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), checkTimeout(e))
@@ -1056,13 +1080,17 @@ func registerServerRoutes(mux *http.ServeMux, store *serverStore) {
 			return
 		}
 		e, _ := store.get(b.ID)
-		err := store.remove(b.ID)
-		recordOp("删除 VPS", e.Name, err)
+		delivered, err := store.remove(b.ID)
+		detail := e.Name
+		if err == nil && !delivered {
+			detail += "（解除配对未送达）"
+		}
+		recordOp("删除 VPS", detail, err)
 		if err != nil {
 			c.fail(http.StatusOK, "%s", err.Error())
 			return
 		}
-		c.ok(nil)
+		c.ok(map[string]any{"unpair_delivered": delivered})
 	}))
 	mux.HandleFunc("/api/servers/test", post(func(c *apiCtx) {
 		var b struct{ ID string }

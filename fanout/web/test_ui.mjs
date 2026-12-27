@@ -4385,6 +4385,9 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   // VPS 卡片「终端」：不先关 VPS 弹窗（不跳回上一级），开着的弹窗藏到终端下面，关终端后回来
   const srvJs = fs.readFileSync('web/servers.js', 'utf8');
   assert(!/closeModal\('srvbox'\);\s*openTermAuth/.test(srvJs) && /data-term[^\n]*openTermAuth\(b\.dataset\.term\)/.test(srvJs), '点「终端」不先关 VPS 弹窗');
+  assert(srvJs.includes('重新加入是新身份，跨 VPS 入站选择不恢复，要重新勾选'), '删除子机确认文案写明重加入不恢复入站选择');
+  assert(srvJs.includes('unpair_delivered === false') && srvJs.includes('子机未收到解除配对，它上线后还会敲门，需在子机上 reset'), '删除未送达时明确提示 reset，不只报已删除');
+  assert((srvJs.match(/命令别外发/g) || []).length >= 2, '加入命令有效期旁提醒别外发（添加与切换两处）');
   const srvbox = el('#srvbox');
   srvbox.classList.add('modal'); srvbox.classList.add('open');
   const realQSA = ctx.document.querySelectorAll;

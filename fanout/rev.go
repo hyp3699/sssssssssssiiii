@@ -548,7 +548,7 @@ func revEndpoint(store *serverStore, next http.Handler) http.Handler {
 		}
 		e, err := store.revAdmit(r.Header, ip)
 		if err != nil {
-			agentLogDenied("反向连接拒绝 " + ip)
+			// 拒绝原因已由 revAdmit 带主机名+指纹短码记日志
 			http.NotFound(w, r)
 			return
 		}

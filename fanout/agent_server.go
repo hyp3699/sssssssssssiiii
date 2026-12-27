@@ -434,10 +434,17 @@ type pairLimiter struct {
 	ip          map[string][]time.Time
 	global      []time.Time
 	globalUntil time.Time
+	// keys/keyUntil 按身份限流（反向加入用，key = 已验证指纹或来源 IP）：
+	// 经 CDN 时来源 IP 轮换，按 IP 计数永远攒不满、失败全进全局桶，一个
+	// 已删子机的旧 agent 就能长期锁住新加入。按身份计则只锁它自己，
+	// 不占合法加入窗口，也不再喂全局锁。
+	keys     map[string][]time.Time
+	keyUntil map[string]time.Time
 }
 
 func newPairLimiter() *pairLimiter {
-	return &pairLimiter{now: time.Now, ip: map[string][]time.Time{}}
+	return &pairLimiter{now: time.Now, ip: map[string][]time.Time{},
+		keys: map[string][]time.Time{}, keyUntil: map[string]time.Time{}}
 }
 
 func pruneTimes(ts []time.Time, cut time.Time) []time.Time {
@@ -490,6 +497,64 @@ func (l *pairLimiter) fail(ip string) {
 func (l *pairLimiter) clear(ip string) {
 	l.mu.Lock()
 	delete(l.ip, ip)
+	l.mu.Unlock()
+}
+
+// allowedKey 身份 key 现在能不能尝试（key 自己的失败攒满才锁 key 自己）。
+func (l *pairLimiter) allowedKey(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if until, ok := l.keyUntil[key]; ok {
+		if now.Before(until) {
+			return false
+		}
+		delete(l.keyUntil, key)
+	}
+	cut := now.Add(-pairWindow)
+	l.keys[key] = pruneTimes(l.keys[key], cut)
+	if len(l.keys[key]) == 0 {
+		delete(l.keys, key)
+	}
+	return len(l.keys[key]) < pairIPMax
+}
+
+// failKey 记一次身份 key 的失败；攒满只锁这个 key，不进全局桶。
+func (l *pairLimiter) failKey(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	cut := now.Add(-pairWindow)
+	l.keys[key] = append(pruneTimes(l.keys[key], cut), now)
+	if len(l.keys[key]) >= pairIPMax {
+		l.keyUntil[key] = now.Add(pairGlobalLock)
+		delete(l.keys, key)
+	}
+	// map 别无限长：轮换身份刷失败时清掉过期项，仍超限就整表丢弃
+	// （丢弃只会让已锁身份提前解锁，令牌是 256 位随机、只发 HMAC，
+	// 猜不出来，限流在这里是防噪不是防爆破的唯一防线）。
+	if len(l.keys)+len(l.keyUntil) > 8192 {
+		for k, v := range l.keys {
+			if len(pruneTimes(v, cut)) == 0 {
+				delete(l.keys, k)
+			}
+		}
+		for k, until := range l.keyUntil {
+			if !now.Before(until) {
+				delete(l.keyUntil, k)
+			}
+		}
+		if len(l.keys)+len(l.keyUntil) > 8192 {
+			l.keys = map[string][]time.Time{}
+			l.keyUntil = map[string]time.Time{}
+		}
+	}
+}
+
+func (l *pairLimiter) clearKey(key string) {
+	l.mu.Lock()
+	delete(l.keys, key)
+	delete(l.keyUntil, key)
 	l.mu.Unlock()
 }
 

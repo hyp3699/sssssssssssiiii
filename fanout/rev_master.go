@@ -99,12 +99,16 @@ func joinCommand(join string) string {
 var errRevLocked = errors.New("locked")
 
 // revAdmit 反向连接的门：签名对、子机已登记（同一配对身份）就放行；新子机要用加入令牌。
-// 失败按来源 IP 计数：同一 IP 10 分钟 5 次锁定，全局 20 次锁 30 分钟（同配对）。已登记子机不受锁定影响。
+// 失败按身份计数（签名验过的指纹；签名没验过只能按来源 IP，认领的指纹不可信）：
+// 同一身份 10 分钟 5 次只锁它自己 30 分钟，不进全局桶——经 CDN 轮换 IP 的
+// 未知/已删 agent 敲门不能再锁住带有效令牌的新加入。已登记子机不受锁定影响。
+// 已删指纹（墓碑）无令牌敲门直接静默丢弃，不计失败。
 func (s *serverStore) revAdmit(h http.Header, ip string) (serverEntry, error) {
 	cert, err := s.clientCert()
 	if err != nil {
 		return serverEntry{}, err
 	}
+	host := cleanServerName(h.Get(revHdrHost))
 	g, gerr := verifyRevGate(h, certFP(cert.Certificate[0]), time.Now(), s.rev.rc)
 	if gerr == nil {
 		if e, ok := s.byFP(g.FP); ok {
@@ -118,19 +122,35 @@ func (s *serverStore) revAdmit(h http.Header, ip string) (serverEntry, error) {
 			}
 			return e, nil
 		}
+		if len(g.mac) == 0 && s.isTombstoned(g.FP) {
+			// 已删子机的旧 agent 还在敲：静默丢弃，不计失败、不占加入窗口。
+			// 带令牌的走下面正常加入（合法重加入清墓碑）。
+			agentLogDenied(fmt.Sprintf("反向连接拒绝（已删除子机）%s 主机 %s 指纹 %s", ip, host, shortFP(g.FP)))
+			return serverEntry{}, errRevGate
+		}
 	}
-	if !s.rev.lim.allowed(ip) {
+	key := "ip:" + ip
+	if gerr == nil {
+		key = "fp:" + strings.ToLower(g.FP)
+	}
+	// 带有效令牌直接放行，不看身份锁：子机拿过期令牌反复敲会把自己锁住，
+	// 用户重新生成命令后新令牌必须能立刻进来。令牌 256 位随机、只发 HMAC，
+	// 猜中才放行，错误令牌照常计数锁身份，防爆破口径不变。
+	if gerr == nil && len(g.mac) > 0 && s.consumeJoin(g) {
+		s.rev.lim.clearKey(key)
+		return s.addRevEntry(g.FP, host)
+	}
+	if !s.rev.lim.allowedKey(key) {
+		agentLogDenied(fmt.Sprintf("反向连接拒绝（尝试过多）%s 主机 %s 指纹 %s", ip, host, shortFP(g.FP)))
 		return serverEntry{}, errRevLocked
 	}
-	if gerr != nil || !s.consumeJoin(g) {
-		s.rev.lim.fail(ip)
-		if gerr == nil && len(g.mac) > 0 {
-			log.Printf("反向加入失败（令牌无效或过期）来自 %s", ip)
-		}
-		return serverEntry{}, errRevGate
+	s.rev.lim.failKey(key)
+	if gerr == nil && len(g.mac) > 0 {
+		log.Printf("反向加入失败（令牌无效或过期）来自 %s 主机 %s 指纹 %s", ip, host, shortFP(g.FP))
+	} else {
+		agentLogDenied(fmt.Sprintf("反向连接拒绝 %s 主机 %s 指纹 %s", ip, host, shortFP(g.FP)))
 	}
-	s.rev.lim.clear(ip)
-	return s.addRevEntry(g.FP, h.Get(revHdrHost))
+	return serverEntry{}, errRevGate
 }
 
 func (s *serverStore) byFP(fp string) (serverEntry, bool) {
@@ -155,6 +175,15 @@ func (s *serverStore) addRevEntry(fp, host string) (serverEntry, error) {
 		name = "VPS"
 	}
 	base := name
+	// 同名旧条目还在（多半是重装 agent 换了证书）：不自动合并——同名谁都能
+	// 声称，自动顶替会让攻击者靠主机名抢已登记子机的身份。照常加序号
+	// 登记成新的一台，并留下可识别的提示，旧条目由用户手动删。
+	sameNameOffline := ""
+	for _, x := range s.list {
+		if x.Name == base && !s.rev.connected(x.FP) && !s.status[x.ID].Online {
+			sameNameOffline = x.Name
+		}
+	}
 	for i := 2; s.nameTakenLocked(name, ""); i++ {
 		name = cleanServerName(base + "-" + strconv.Itoa(i))
 	}
@@ -163,8 +192,14 @@ func (s *serverStore) addRevEntry(fp, host string) (serverEntry, error) {
 	if err := s.commitLocked(next); err != nil {
 		return e, err
 	}
+	s.clearTombstone(fp)
 	log.Printf("已添加 VPS %s（反向）", e.Name)
-	recordOp("添加 VPS（反向）", e.Name, nil)
+	detail := e.Name
+	if sameNameOffline != "" {
+		detail += "（与离线旧条目同名，未合并，旧条目可手动删除）"
+		log.Printf("VPS %s 与离线旧条目同名，未自动合并", e.Name)
+	}
+	recordOp("添加 VPS（反向）", detail, nil)
 	return e, nil
 }
 

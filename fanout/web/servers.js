@@ -220,7 +220,7 @@ async function srvRevGen(btn){
   if(d.error) return toast(d.error, true);
   $('#srvRevCmd').textContent = d.cmd;
   const t = new Date((d.expires || 0) * 1000);
-  $('#srvRevExp').textContent = '有效至 ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ' · 一次';
+  $('#srvRevExp').textContent = '有效至 ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ' · 一次 · 命令别外发';
   $('#srvRevCmdWrap').hidden = false;
   if(btn) setTimeout(() => { if(btn.isConnected !== false) btn.textContent = '重新生成'; }, 0);
 }
@@ -275,7 +275,7 @@ async function srvRevOn(btn){
     // 子机版本旧：给命令，子机执行后升级并以同一身份反向连上
     $('#srCmd').textContent = d.cmd;
     const t = new Date((d.expires || 0) * 1000);
-    $('#srCmdExp').textContent = '有效至 ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ' · 一次';
+    $('#srCmdExp').textContent = '有效至 ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ' · 一次 · 命令别外发';
     $('#srCmdWrap').hidden = false;
     return toast('子机版本旧，在子机执行命令', true);
   }
@@ -368,10 +368,11 @@ async function srvTest(id){
 }
 
 async function srvDelete(id){
-  if(!(await confirmBox('删除 ' + srvName(id) + '？'))) return;
+  if(!(await confirmBox('删除 ' + srvName(id) + '？重新加入是新身份，跨 VPS 入站选择不恢复，要重新勾选。'))) return;
   const d = await postJSON('/api/servers/delete', {id}, 'local');
   if(d.error) return toast(d.error, true);
-  toast('已删除');
+  if(d.unpair_delivered === false) toast('已删除，子机未收到解除配对，它上线后还会敲门，需在子机上 reset', true);
+  else toast('已删除');
   if(srvCur === id) srvSwitch('local');
   loadServers();
 }

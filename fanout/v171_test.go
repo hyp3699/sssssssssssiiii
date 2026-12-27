@@ -221,7 +221,7 @@ func TestV171SaveFailureLeavesNoGhost(t *testing.T) {
 	if got, _ := m.get(e.ID); got.Name != "东京" {
 		t.Fatalf("修改失败后名称不应变: %s", got.Name)
 	}
-	if err := m.remove(e.ID); err == nil {
+	if _, err := m.remove(e.ID); err == nil {
 		t.Fatal("删除应失败")
 	}
 	if _, ok := m.get(e.ID); !ok {
@@ -280,7 +280,7 @@ func TestV171DeleteUnpairsAndForgetsXUserNodes(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.store.remove(e.ida); err != nil {
+	if _, err := e.store.remove(e.ida); err != nil {
 		t.Fatal(err)
 	}
 	v := e.m.views()[0]

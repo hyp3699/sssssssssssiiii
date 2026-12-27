@@ -247,7 +247,7 @@ func TestPairGoodTokenSingleUseAndMTLS(t *testing.T) {
 		t.Fatal("令牌只能用一次")
 	}
 	// v1.7.1：删除时子机在线就解除配对（换新令牌）；用子机上的新连接串重新添加
-	if err := m.remove(e.ID); err != nil {
+	if _, err := m.remove(e.ID); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := loadAgentState(dir); st.paired() || st.Token == "" {

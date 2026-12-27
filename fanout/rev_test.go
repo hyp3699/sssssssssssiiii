@@ -370,7 +370,7 @@ func TestRevEndToEnd(t *testing.T) {
 		t.Fatalf("令牌只能用一次: %d 台", n)
 	}
 	// 6. 删除：子机解除配对、断开
-	if err := store.remove(e.ID); err != nil {
+	if _, err := store.remove(e.ID); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := loadAgentState(dir); st.paired() || len(st.MasterURLs) != 0 {
@@ -430,7 +430,8 @@ func TestRevSwitchFromDirect(t *testing.T) {
 	}
 }
 
-// 门的失败锁定：同一 IP 错 5 次后，连正确的令牌也进不来；已登记的子机不受影响；令牌 1 小时过期。
+// 门的失败锁定（v1.9.2 身份限流）：同一身份错 5 次后只锁它自己（无/错令牌进不来），
+// 带正确令牌立刻能加入（过期令牌反复敲的子机换新命令不用等解锁）；已登记不受影响；令牌 1 小时过期。
 func TestRevAdmitLockoutAndExpiry(t *testing.T) {
 	store := mustStore(t)
 	cert, _ := store.clientCert()
@@ -447,13 +448,13 @@ func TestRevAdmitLockoutAndExpiry(t *testing.T) {
 			t.Fatal("错令牌应拒绝")
 		}
 	}
-	h, _ := signRevGate(agent, mfp, j.Token, time.Now())
-	if _, err := store.revAdmit(h, "198.51.100.9"); err == nil {
-		t.Fatal("锁定后应拒绝")
+	h, _ := signRevGate(agent, mfp, "", time.Now())
+	if _, err := store.revAdmit(h, "198.51.100.9"); err != errRevLocked {
+		t.Fatalf("身份锁定后无令牌应被锁挡: %v", err)
 	}
-	// 别的 IP 用正确令牌可以
+	// 同一身份带正确令牌立刻能加入（不看身份锁）
 	h, _ = signRevGate(agent, mfp, j.Token, time.Now())
-	e, err := store.revAdmit(h, "198.51.100.10")
+	e, err := store.revAdmit(h, "198.51.100.9")
 	if err != nil || !e.Rev || e.FP != certFP(agent.Certificate[0]) {
 		t.Fatalf("正确令牌应登记: %v %+v", err, e)
 	}
