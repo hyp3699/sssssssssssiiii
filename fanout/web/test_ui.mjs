@@ -7533,7 +7533,7 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.closeModal('nodeprov');
 }
 
-// ---- v1.8.8：连接限制保存先更新离线库；新建 cf 隧道弹窗输端口 ----
+// ---- 连接限制保存离线库口径：无库才先更新、有库直接保存；新建 cf 隧道弹窗输端口 ----
 {
   const wsNode3 = { file: 'vless-ws-3.json', kind: 'vless-ws', number: 3, tag: 'vless-ws-3', protocol: 'vless',
     port: 24444, users: [{ name: 'u1', uuid: 'x' }], tls: true, port_ok: { tcp: true, udp: false },
@@ -7564,7 +7564,7 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
-  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '节点连接限制保存前先更新离线库、成功再保存');
+  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '无离线库时保存前先更新、成功再保存');
   // 更新失败且本地一点离线库都没有：不发保存请求，弹窗保持打开
   order.length = 0;
   refreshMode = 'fail_nodb';
@@ -7575,32 +7575,31 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(JSON.stringify(order) === JSON.stringify(['refresh']), '离线库更新失败且本地无库时不保存连接限制');
   assert(el('#nodeprov').classList.contains('open'), '更新失败后连接限制弹窗保持打开');
   assert(el('#toast').textContent.includes('本地也没有离线库，未保存'), '本地无库时明确提示未保存');
-  // 更新失败但本地已有离线库：沿用旧库照常保存，并给警告 toast
+  // 服务器已有离线库：直接保存，不再先更新（下载源坏了也不受影响）
   order.length = 0;
   refreshMode = 'fail_local';
   ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: true, count: 1 } }));
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
-  assert(JSON.stringify(order) === JSON.stringify(['refresh', 'save']), '更新失败但本地已有库时照常保存');
-  assert(el('#toast').textContent.includes('已用本地旧离线库保存') && el('#toast').textContent.includes('下载失败'), '沿用旧库保存给出警告');
+  assert(JSON.stringify(order) === JSON.stringify(['save']), '已有离线库直接保存不先更新');
+  assert(el('#toast').textContent.includes('连接限制已保存') && !el('#toast').textContent.includes('离线库'), '有库直接保存无离线库警告');
   // 后台正在更新（busy）：稍等重试，更新完再保存
   order.length = 0;
   refreshMode = 'busy_once'; busyLeft = 1;
-  ctx.openNodeProvBox(wsNode3);
+  ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: false } }));
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
   assert(JSON.stringify(order) === JSON.stringify(['refresh', 'refresh', 'save']), '离线库正在更新中时稍等重试再保存');
-  // 一直忙：重试几次后按本地库保存，不卡死
+  // 一直忙但本地已有库：不走更新，直接保存不卡死
   order.length = 0;
   refreshMode = 'busy_always';
   ctx.openNodeProvBox(Object.assign({}, wsNode3, { province_db: { loaded: true, count: 1 } }));
   ctx.nodeProvSel = new Set(['广东']);
   ctx.renderNodeProvBox();
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
-  assert(order.filter(x => x === 'refresh').length === 4 && order[order.length - 1] === 'save', '一直在更新时重试 4 次后沿用本地库保存');
-  assert(el('#toast').textContent.includes('已用本地旧离线库保存'), '一直忙时也提示用了本地旧库');
+  assert(JSON.stringify(order) === JSON.stringify(['save']), '已有离线库时不等待更新直接保存');
   // 清空 / 关闭限制：不更新离线库，直接保存（GitHub 不通也能关）
   order.length = 0;
   refreshMode = 'fail_nodb';
@@ -7734,7 +7733,7 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     province_db: { loaded: true, count: 34861 }, province_settings: { offline_only: false, official_sources_only: false } };
   await el('#nProvSave').onclick({ currentTarget: el('#nProvSave') });
   ctx.fetch = realFetchFwProv;
-  assert(JSON.stringify(fwProvOrder) === JSON.stringify(['refresh', 'save']), '端口地区限制保存前先更新离线库');
+  assert(JSON.stringify(fwProvOrder) === JSON.stringify(['save']), '已有离线库时端口地区限制直接保存不先更新');
   assert(fwProvBodies.length === 1 && JSON.parse(fwProvBodies[0]).port === 443 &&
     JSON.stringify(JSON.parse(fwProvBodies[0]).provinces) === JSON.stringify(['广东']), '保存端口地区限制走 /api/firewall/provinces 且带 port/provinces');
   assert(!el('#nodeprov').classList.contains('open'), '保存后关闭 #nodeprov');

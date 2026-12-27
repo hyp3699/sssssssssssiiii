@@ -32,6 +32,7 @@ package main
 // 原有规则删空；成功后 saveNftRules() 持久化进 /etc/nftables.conf。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -44,6 +45,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -1264,6 +1266,21 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 				"province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings(),
 			})
 			return
+		}
+		// 已有可用离线库直接保存；从没更新过/库损坏才先更新，失败不保存
+		// （与节点/面板地区限制同口径；清空关闭不依赖离线库）。
+		if len(in.Provinces) > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
+			rerr := ensureProvinceDBForSave(ctx)
+			cancel()
+			if rerr != nil {
+				recordOp("端口连接地区限制", fmt.Sprintf("端口 %d", in.Port), rerr)
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"error": "更新离线库失败，未保存：" + rerr.Error(), "port_provinces": portProvincesMap(), "port_province_modes": portProvinceModesMap(), "nginx_ports": nginxPortList(),
+					"province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings(),
+				})
+				return
+			}
 		}
 		warnings, err := setPortProvinces(in.Port, in.Provinces)
 		detail := fmt.Sprintf("端口 %d", in.Port)

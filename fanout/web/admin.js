@@ -1870,7 +1870,8 @@ function portProvBoxHTML(selected, db, settings, port, risk){
 }
 
 var nodeProvSaving = false;
-// 保存连接限制前更新离线库。返回 {ok, error, localLoaded}：
+// 保存连接限制前更新离线库（仅服务器从没更新过/无可用离线库时才走；
+// 已有离线库直接保存，不再每次保存都先更新）。返回 {ok, error, localLoaded}：
 //   - 后台或别的请求正在更新（busy）：稍等重试几次，仍忙就按失败处理，
 //     由调用方决定是否沿用本地库；
 //   - localLoaded 以接口回的 province_db.loaded 或当前已知 nodeProvDB 为准。
@@ -1899,7 +1900,9 @@ function bindNodeProvFooter(){
     try{
       // 清空 / 关闭限制（未选任何省份）不依赖离线库：跳过更新直接保存，
       // 免得 GitHub 不通或后台正在更新时连“关掉限制”都做不到。
-      if(list.length){
+      // 服务器已有可用离线库也直接保存；只有从没更新过（无库/状态未知）
+      // 才先更新离线库再保存，后端同口径兜底。
+      if(list.length && !(nodeProvDB && nodeProvDB.loaded)){
         if(btn){ btn.disabled = true; btn.textContent = '更新离线库中…'; }
         const up = await nodeProvRefreshBeforeSave();
         if(!up.ok){

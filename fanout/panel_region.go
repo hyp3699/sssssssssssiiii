@@ -22,8 +22,8 @@ package main
 // 两边天然一致。空/缺失 = 不限。
 //
 // 离线分省库缺失/损坏时不判定（fail-open）并在设置页提示：库坏了不能把
-// 所有人锁死。保存启用时先更新离线库，更新失败不保存（与节点/端口连接
-// 限制同口径）。离线库未命中的 IP（新号段）放行，与节点限制同口径；
+// 所有人锁死。保存启用时已有可用离线库直接保存，从没更新过/库损坏才先更新、
+// 更新失败不保存（与节点/端口连接限制同口径）。离线库未命中的 IP（新号段）放行，与节点限制同口径；
 // 命中境外段或非允许省份才拒绝。
 
 import (
@@ -184,7 +184,7 @@ func (g *ipLogGate) allow(ip string) bool {
 }
 
 // apiPanelRegion 设置页「面板访问地区」：GET 看当前状态与本机识别结果，
-// POST 保存（provinces 空 = 关闭；启用先更新离线库；当前 IP 不在允许
+// POST 保存（provinces 空 = 关闭；无离线库才先更新；当前 IP 不在允许
 // 省份时要 confirm 二次确认，防一保存就把自己锁在外面）。
 func apiPanelRegion(a *Auth) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -232,9 +232,10 @@ func apiPanelRegion(a *Auth) http.HandlerFunc {
 			return
 		}
 		if len(norm) > 0 {
-			// 启用/改省份：先更新离线库，成功才保存（与节点/端口限制同口径）。
-			ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-			_, rerr := refreshProvinceDB(ctx)
+			// 启用/改省份：已有可用离线库直接保存；从没更新过/库损坏
+			// 才先更新，更新失败不保存（与节点/端口限制同口径）。
+			ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
+			rerr := ensureProvinceDBForSave(ctx)
 			cancel()
 			if rerr != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "更新离线库失败，未保存：" + rerr.Error()})

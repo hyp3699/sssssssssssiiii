@@ -1623,6 +1623,43 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 	return provinceDBStatusNow(), nil
 }
 
+// ensureProvinceDBForSave 保存地区限制前的离线库口径（节点/端口/面板
+// 三个入口统一）：服务器已有可用离线库（文件存在且可解析）就直接保存，
+// 不再每次保存都先更新；从没更新过（无文件）或文件损坏不可解析时，
+// 才先更新离线库，更新失败返回错误、调用方不保存。判定前作废内存
+// 缓存强制重读磁盘，避免文件已被删/损坏但缓存还显示已加载时误判有库、
+// 保存出无判定依据的限制。别的更新正在跑（busy）时等它结束再看库，
+// 那次更新失败则自己再更新一次，不把「正在更新中」当失败拦住保存。
+func ensureProvinceDBForSave(ctx context.Context) error {
+	invalidateProvinceDBCache()
+	if provinceDBCurrent().loaded {
+		return nil
+	}
+	for {
+		_, err := refreshProvinceDB(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errProvinceRefreshBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+		invalidateProvinceDBCache()
+		if provinceDBCurrent().loaded {
+			return nil
+		}
+	}
+	invalidateProvinceDBCache()
+	if !provinceDBCurrent().loaded {
+		return errors.New("离线分省库不可用")
+	}
+	return nil
+}
+
 // provinceAutoRefreshGate 限频：自动刷新失败后最多每小时重试一次。
 var provinceAutoRefreshGate rateGate
 
@@ -2039,6 +2076,18 @@ func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
 		return
+	}
+	// 已有可用离线库直接保存；从没更新过/库损坏才先更新，失败不保存
+	// （与端口/面板地区限制同口径；清空关闭不依赖离线库）。
+	if len(in.Provinces) > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
+		rerr := ensureProvinceDBForSave(ctx)
+		cancel()
+		if rerr != nil {
+			recordOp("连接限制", in.File, rerr)
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "更新离线库失败，未保存：" + rerr.Error(), "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
+			return
+		}
 	}
 	err := setNodeProvinces(in.File, in.Provinces)
 	detail := in.File
