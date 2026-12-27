@@ -39,7 +39,7 @@ async function api(path, opts){
   const d = await r.json().catch(()=>({}));
   // v1.7.21：12 小时安全验证过期了：只清本地缓存，不在后台轮询里弹窗（点按钮时自然再弹）
   if(r.status === 403 && d && d.need_unlock && typeof unlockReset === 'function') unlockReset();
-  if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
+  if(!r.ok){ const e = new Error(d.error || ('HTTP '+r.status)); e.data = d; e.status = r.status; throw e; }
   return d;
 }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
@@ -1104,6 +1104,7 @@ $('#settingsBtn').onclick = async () => {
   openModal('settings');
   loadBackendModes();
   loadPasskeys();
+  loadPanelRegion();
   try{
     const s = await api('/api/settings');
     curSettings = s;
@@ -1170,6 +1171,60 @@ $('#updApply').onclick = async e => {
     e.target.disabled = false;
     e.target.textContent = '更新到 ' + $('#updApplyVer').textContent;
   }
+};
+
+// 面板访问地区（/api/settings/panel-region）：勾选省份保存后，只有这些
+// 省份的 IP 能打开面板；不选 = 关闭。保存先更新离线库，当前 IP 不在
+// 允许省份时后端回 need_confirm，确认后带 confirm 重发。
+var PANEL_PROVINCES = ['北京','天津','河北','山西','内蒙古','辽宁','吉林','黑龙江','上海','江苏','浙江','安徽','福建','江西','山东','河南','湖北','湖南','广东','广西','海南','重庆','四川','贵州','云南','西藏','陕西','甘肃','青海','宁夏','新疆','香港','澳门','台湾'];
+var panelRegionSel = new Set();
+function renderPanelRegion(d){
+  panelRegionSel = new Set(d.provinces || []);
+  $('#panelRegionState').textContent = panelRegionSel.size ? '仅允许 ' + Array.from(panelRegionSel).join('、') : '未开启';
+  const where = d.current_country === 'FOREIGN' ? '境外' : (d.current_province || '未知地区');
+  $('#panelRegionCur').textContent = '当前 IP ' + (d.current_ip || '-') + '（' + where + '）'
+    + (d.db_loaded ? '' : ' · 离线分省库未加载，限制暂不生效');
+  $('#panelRegionGrid').innerHTML = PANEL_PROVINCES.map(p =>
+    '<button class="pchip' + (panelRegionSel.has(p) ? ' on' : '') + '" data-pprov="' + p + '">' + p + '</button>').join('');
+  document.querySelectorAll('#panelRegionGrid [data-pprov]').forEach(b => {
+    b.onclick = () => {
+      const p = b.dataset.pprov;
+      if(panelRegionSel.has(p)) panelRegionSel.delete(p); else panelRegionSel.add(p);
+      b.classList.toggle('on', panelRegionSel.has(p));
+    };
+  });
+}
+async function loadPanelRegion(){
+  try{ renderPanelRegion(await api('/api/settings/panel-region')); }
+  catch(err){ $('#panelRegionCur').textContent = '读取失败: ' + err.message; }
+}
+$('#panelRegionSave').onclick = async e => {
+  const btn = e.currentTarget;
+  const provinces = Array.from(panelRegionSel);
+  const save = confirm => api('/api/settings/panel-region', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({provinces, confirm: !!confirm}),
+  });
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try{
+    let d;
+    try{ d = await save(false); }
+    catch(err){
+      if(err && err.data && err.data.need_confirm){
+        const where = err.data.current_country === 'FOREIGN' ? '境外' : (err.data.current_province || '未知地区');
+        btn.textContent = '保存地区限制';
+        if(!(await confirmBox('你当前 IP ' + err.data.current_ip + '（' + where + '）不在允许省份，保存后你自己也打不开面板，要靠 SSH 菜单清除。仍要保存？'))){
+          btn.disabled = false; return;
+        }
+        d = await save(true);
+      } else throw err;
+    }
+    renderPanelRegion(d);
+    toast(provinces.length ? '面板地区限制已保存' : '面板地区限制已关闭');
+  }catch(err){ toast(err.message, true); }
+  btn.disabled = false;
+  btn.textContent = '保存地区限制';
 };
 
 $('#setSave').onclick = async e => {

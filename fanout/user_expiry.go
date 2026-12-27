@@ -111,6 +111,10 @@ type userLimitStore struct {
 	// 生效，与节点级 node_provinces 互相独立）：端口号字符串 → 规范省份简称列表；
 	// 空/缺失 = 不限（见 port_province_nft.go）。
 	PortProvinces map[string][]string `json:"port_provinces,omitempty"`
+	// PanelProvinces 是面板访问地区限制：只允许这些省份的 IP 打开面板
+	// （含登录页，见 panel_region.go）；空/缺失 = 不限。sb.sh 的
+	// 「清除 IP 和地区限制」清这个字段。
+	PanelProvinces []string `json:"panel_provinces,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
 	// 不再调用在线接口（不向 ipwho.is 等外发客户端 IP），直接放行。
 	// 缺失/false = 关闭，保持旧行为。

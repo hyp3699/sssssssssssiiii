@@ -511,6 +511,16 @@ const indexTemplate = `<!DOCTYPE html>
       <label class="f" style="margin-top:16px"><span>节点后端</span></label>
       <div class="hint" id="setBackendHint" hidden></div>
 
+      <div class="usec" style="margin-top:16px">
+        <h3>面板访问地区 <span class="dim" id="panelRegionState"></span></h3>
+        <div class="hint" id="panelRegionCur">读取中…</div>
+        <div class="provgrid" id="panelRegionGrid" style="margin-top:8px"></div>
+        <div class="urow" style="margin-top:8px">
+          <span class="spacer"></span>
+          <button id="panelRegionSave">保存地区限制</button>
+        </div>
+      </div>
+
       <label class="chk" style="margin-top:16px"><input type="checkbox" id="setResi"> 只用家宽节点</label>
       <div class="hint" id="setResiHint">vpngate 里混着一批它自己的机房机器，出口一眼看得出是数据中心。勾着就只挑志愿者家宽。</div>
 

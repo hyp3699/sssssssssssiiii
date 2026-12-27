@@ -13937,6 +13937,140 @@ EOF
     echo ""
 }
 
+# 清除 IP 和地区限制（救援用）：面板访问地区、端口地区限制、端口 IP 来源
+# 限制一键清掉。只清限制：端口放行本身保留，SSH 端口的放行与 IP 限制不动
+# （SSH 是救援通道，别把它的限制也清成全网可连）。
+clear_ip_region_limits() {
+    echo ""
+    yellow "将清除以下限制（端口放行本身保留，SSH 端口不动）："
+    echo "  1. 面板访问地区限制"
+    echo "  2. 端口地区限制（全部端口）"
+    echo "  3. 端口 IP 来源限制（特定 IP / 仅 CDN / 仅 IPv4 / 仅 IPv6，恢复为不限制）"
+    local confirm_clear=""
+    reading "确认清除？输入 y 继续: " confirm_clear
+    if [ "$confirm_clear" != "y" ] && [ "$confirm_clear" != "Y" ]; then
+        yellow "已取消，未做任何修改。"
+        sleep 1 && iptables_ssl
+        return
+    fi
+
+    # 1+2. 状态文件：与面板共用 user_limits.json，清 panel_provinces 与
+    # port_provinces，面板下一次请求/打开即显示已清除，不用重启。
+    local limits_file="${SB_USER_LIMITS:-/etc/sing-box/user_manager/user_limits.json}"
+    if [ -f "$limits_file" ]; then
+        python3 - "$limits_file" <<'PYEOF'
+import json, os, sys, tempfile
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as f:
+        st = json.load(f)
+except Exception as e:
+    print(f"读取 {path} 失败：{e}，状态文件未改")
+    sys.exit(1)
+if not isinstance(st, dict):
+    print("状态文件格式不对，未改")
+    sys.exit(1)
+panel = st.pop("panel_provinces", None)
+ports = st.pop("port_provinces", None)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".user_limits.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception as e:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    print(f"写回 {path} 失败：{e}")
+    sys.exit(1)
+def fmt(v):
+    return "、".join(v) if isinstance(v, list) else str(v)
+print("面板访问地区限制：" + ("已清除（原 " + fmt(panel) + "）" if panel else "原本未开启"))
+if ports and isinstance(ports, dict):
+    print("端口地区限制：已清除 " + "、".join(f"{p}（{fmt(v)}）" for p, v in sorted(ports.items())))
+else:
+    print("端口地区限制：原本未开启")
+PYEOF
+    else
+        yellow "状态文件不存在（$limits_file），面板/端口地区限制原本未开启。"
+    fi
+
+    if ! command -v nft &>/dev/null; then
+        yellow "没有 nft 命令，跳过防火墙规则清理。"
+        sleep 2 && iptables_ssl
+        return
+    fi
+    ensure_nft_env >/dev/null 2>&1
+
+    # 2. 端口地区限制的 nft 规则：清空 fanout_prov_input 链的 drop，
+    # 删掉 prov_v4_*/prov_v6_* 省份集合。
+    local prov_rules=0
+    if nft list chain inet filter fanout_prov_input >/dev/null 2>&1; then
+        prov_rules=$(nft list chain inet filter fanout_prov_input 2>/dev/null | grep -c 'drop')
+        nft flush chain inet filter fanout_prov_input 2>/dev/null
+    fi
+    local set_name
+    while read -r set_name; do
+        [ -n "$set_name" ] && nft delete set inet filter "$set_name" 2>/dev/null
+    done < <(nft list sets inet filter 2>/dev/null | awk '$1=="set" && $2 ~ /^prov_v[46]_/ {print $2}')
+    if [ "$prov_rules" -gt 0 ]; then
+        green "端口地区限制规则：已清除 $prov_rules 条 drop"
+    fi
+
+    # 3. 端口 IP 来源限制：script_input / input 里带 saddr 或 nfproto 的
+    # accept 规则，换成同端口同协议的不限制放行。先补不限制放行再删
+    # 受限规则，中间不断口；SSH 端口跳过。
+    local ssh_ports=" $(get_ssh_ports 2>/dev/null) "
+    local cleared_ports=""
+    local chain line handle proto port
+    for chain in script_input input; do
+        while read -r line; do
+            [ -z "$line" ] && continue
+            case "$line" in
+                *" saddr "*|*" nfproto "*) ;;
+                *) continue ;;
+            esac
+            case "$line" in *" accept"*) ;; *) continue ;; esac
+            handle=$(echo "$line" | grep -oE 'handle [0-9]+' | awk '{print $2}')
+            port=$(echo "$line" | grep -oE 'dport [0-9]+' | awk '{print $2}')
+            proto="tcp"
+            echo "$line" | grep -qw "udp" && proto="udp"
+            [ -z "$handle" ] || [ -z "$port" ] && continue
+            case "$ssh_ports" in
+                *" $port "*)
+                    yellow "端口 $port 是 SSH 端口，IP 限制保留未清。"
+                    continue ;;
+            esac
+            # 同端口同协议已有不限制放行就不用补
+            if ! nft list chain inet filter script_input 2>/dev/null | grep -qE "(^|[[:space:]])$proto dport $port accept"; then
+                nft insert rule inet filter script_input "$proto" dport "$port" accept comment "ScriptManaged" 2>/dev/null
+            fi
+            if nft delete rule inet filter "$chain" handle "$handle" 2>/dev/null; then
+                case " $cleared_ports " in
+                    *" $port/$proto "*) ;;
+                    *) cleared_ports="$cleared_ports $port/$proto" ;;
+                esac
+            fi
+        done < <(nft -a list chain inet filter "$chain" 2>/dev/null | grep 'dport')
+    done
+    if [ -n "$cleared_ports" ]; then
+        green "端口 IP 来源限制：已清除$cleared_ports，恢复为不限制放行"
+    else
+        echo "端口 IP 来源限制：没有需要清除的（SSH 端口除外）"
+    fi
+
+    if save_nft_rules 2>/dev/null; then
+        green "防火墙规则已保存，重启后仍生效。"
+    else
+        yellow "防火墙规则保存失败，当前规则已生效，重启后可能恢复，请检查 /etc/nftables.conf。"
+    fi
+    green "清除完成。面板地区限制立即失效，刷新页面即可打开。"
+    sleep 2 && iptables_ssl
+}
+
 # Iptables简单管理
 ipt_msg() { echo -e "${1}${2}\033[0m"; }
 iptables_ssl() {
@@ -14062,6 +14196,7 @@ iptables_ssl() {
 	green "10. 修改SSH连接端口"	
 	green "11. VPS开启秘钥登录"	
 	green "12. fail2ban"	
+	green "13. 清除IP和地区限制"
     purple "0. 回主菜单"
     skyblue "------------"
     reading "\n请输入选择: " ipt_choice
@@ -15262,6 +15397,7 @@ SRVEOF
     ;;
 	    11) setup_ssh_key_only ;;
 		12) fail2ban_manage ;;
+		13) clear_ip_region_limits ;;
         0) return ;;
         *) iptables_ssl ;;
     esac
