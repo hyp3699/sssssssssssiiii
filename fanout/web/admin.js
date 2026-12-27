@@ -1851,11 +1851,7 @@ function portProvBoxHTML(selected, db, settings, port, risk){
   const sel = new Set(selected || []);
   const chips = CN_PROVINCES.map(p => '<button class="pchip' + (sel.has(p) ? ' on' : '') + '" data-prov="' + p + '">' + p + '</button>').join('');
   const isNginx = (nodeProvNginxPorts || []).includes(Number(port)) || nodeProvModes[String(port)] === 'nginx';
-  const modeLine = '<div class="hintline">' + (isNginx
-    ? '判定方式：nginx 层判定（网页服务，套 CDN 按还原的真实 IP 判省份）'
-    : '判定方式：防火墙判定（非 nginx 网页服务，套 CDN 会挡全部回源）') + '</div>';
-  return modeLine + (risk ? '<div class="errline">' + esc(risk) + '</div>' : '')
-    + '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
+  return '<div class="sec" style="border-top:0;margin-top:0;padding-top:0"><h3>离线分省库</h3><div class="fgrp">'
     + '<div class="hintline" id="nProvDBLine">' + esc(provinceDBLine(db, true)) + '</div>'
     + ((db && db.loaded && !db.count_v6) ? '<div class="hintline bad">警告：离线库还没有 IPv6 段表，保存后 IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」补齐 IPv6。</div>' : '')
     + '<div class="rowbtn" style="margin-top:8px"><button id="nProvDBRefresh">更新离线库</button></div>'
@@ -1863,7 +1859,6 @@ function portProvBoxHTML(selected, db, settings, port, risk){
     + (settings.offline_only ? ' checked' : '') + '> 纯离线模式（全局开关，只影响节点连接限制；端口限制本来就只用离线库）</label>'
     + '<label class="chk" style="margin-top:6px"><input type="checkbox" id="nProvOfficialOnly"'
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（全局开关，禁用第三方镜像）</label>'
-    + '<div class="hintline">仅官方源：离线库只从 raw.githubusercontent.com / github.com 下载。纯离线开关对端口限制没有意义（端口限制从不查在线接口），改它只影响节点连接限制。</div>'
     + '</div></div>'
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
     + '<div class="provgrid">' + chips + '</div>'

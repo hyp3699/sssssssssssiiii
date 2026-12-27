@@ -22,11 +22,12 @@ import (
 
 // nginxProtected 是脚本拥有的配置，网页只读。
 var nginxProtected = map[string]bool{
-	"fanout-real-ip.conf":      true,
-	"fanout-province-geo.conf": true,
-	"singbox_sub.conf":         true,
-	"sing-box.conf":            true,
-	"sing-box1.conf":           true,
+	"00-fanout-reject-log.conf": true,
+	"fanout-real-ip.conf":       true,
+	"fanout-province-geo.conf":  true,
+	"singbox_sub.conf":          true,
+	"sing-box.conf":             true,
+	"sing-box1.conf":            true,
 }
 
 // isProtectedSite 判断是否为脚本的文件或用户订阅目录里的文件。
@@ -200,7 +201,7 @@ func listNginxSites() []nginxSite {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
 				continue
 			}
-			if e.Name() == "fanout-real-ip.conf" || e.Name() == "fanout-province-geo.conf" {
+			if e.Name() == "fanout-real-ip.conf" || e.Name() == "fanout-province-geo.conf" || e.Name() == "00-fanout-reject-log.conf" {
 				continue // 面板生成的 http 级配置，不是站点
 			}
 			info, err := e.Info()

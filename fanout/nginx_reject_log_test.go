@@ -42,6 +42,9 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 			t.Errorf("没开端口连接日志不应生成 %s:\n%s", banned, geoOff)
 		}
 	}
+	if got := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, nil); got != "" {
+		t.Errorf("没开端口连接日志不应生成拒绝日志格式文件内容:\n%s", got)
+	}
 
 	enablePortConnLogForTest(t, 8443)
 	geo, _, err := renderNginxProvinceGeo(map[int][]string{8443: {"广东"}}, db, nil,
@@ -49,15 +52,29 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// v1.10.2：log_format 从 geo 文件拆到 00-fanout-reject-log.conf，geo 里
+	// 不能再留 log_format（否则 fanout-panel.conf 先加载时 unknown log format）。
+	if strings.Contains(geo, "log_format fanout_reject_") {
+		t.Errorf("fanout-province-geo.conf 不应再包含 log_format fanout_reject_:\n%s", geo)
+	}
+	fmtText := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, map[int][]string{8443: {"9.9.9.9"}})
 	wantFmt := "log_format fanout_reject_8443 'ts=$time_iso8601 port=8443 client=$fanout_client_ip peer=$remote_addr prov=$fanout_prov_8443 custom=$fanout_custom_8443 host=$host uri=$request_uri';"
-	if !strings.Contains(geo, wantFmt) {
-		t.Errorf("缺每端口 log_format fanout_reject_8443:\n%s", geo)
+	if !strings.Contains(fmtText, wantFmt) {
+		t.Errorf("00-fanout-reject-log.conf 缺每端口 log_format fanout_reject_8443:\n%s", fmtText)
+	}
+	// 文件名字典序必须排在站点文件前（include conf.d/*.conf 按字典序加载）。
+	base := filepath.Base(nginxRejectLogFmtPath())
+	if !(base < "fanout-panel.conf" && base < "singbox_sub.conf") {
+		t.Errorf("拒绝日志格式文件名 %q 必须字典序小于 fanout-panel.conf 与 singbox_sub.conf", base)
+	}
+	if base != "00-fanout-reject-log.conf" {
+		t.Errorf("拒绝日志格式文件名应为 00-fanout-reject-log.conf，实际 %q", base)
 	}
 	wantMap := "map $fanout_gate_8443 $fanout_reject_log_8443 {\n    \"0\" 1;\n    default 0;\n}"
 	if !strings.Contains(geo, wantMap) {
 		t.Errorf("缺条件日志 map（门变量=0 才写）:\n%s", geo)
 	}
-	// log_format / map 必须在 gate 变量定义之后（nginx 解析 map 源变量时要求已定义）。
+	// 条件日志 map 必须在 gate 变量定义之后（map 源变量要已定义）。
 	if strings.Index(geo, wantMap) < strings.Index(geo, "map \"$fanout_exempt_uri:$fanout_prov_8443:$fanout_custom_8443\" $fanout_gate_8443") {
 		t.Errorf("条件日志 map 应排在 gate 变量定义之后:\n%s", geo)
 	}
@@ -66,23 +83,32 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(geoProv, "prov=$fanout_prov_8443 custom=1 host=$host") {
-		t.Errorf("只设地区时 custom 应记常量 1:\n%s", geoProv)
+	if !strings.Contains(geoProv, "fanout_reject_log_8443") {
+		t.Errorf("只设地区时 geo 应有条件日志 map:\n%s", geoProv)
+	}
+	fmtProv := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, nil)
+	if !strings.Contains(fmtProv, "prov=$fanout_prov_8443 custom=1 host=$host") {
+		t.Errorf("只设地区时 custom 应记常量 1:\n%s", fmtProv)
 	}
 	geoCustom, _, err := renderNginxProvinceGeo(nil, db, nil, map[int][]string{8443: {"9.9.9.9"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(geoCustom, "prov=1 custom=$fanout_custom_8443 host=$host") {
-		t.Errorf("只设特定 IP 时 prov 应记常量 1:\n%s", geoCustom)
+	if !strings.Contains(geoCustom, "fanout_reject_log_8443") {
+		t.Errorf("只设特定 IP 时 geo 应有条件日志 map:\n%s", geoCustom)
+	}
+	fmtCustom := renderNginxRejectLogFmt(nil, map[int][]string{8443: {"9.9.9.9"}})
+	if !strings.Contains(fmtCustom, "prov=1 custom=$fanout_custom_8443 host=$host") {
+		t.Errorf("只设特定 IP 时 prov 应记常量 1:\n%s", fmtCustom)
 	}
 	// 没开日志的别的受限端口不生成它的格式。
 	geoTwo, _, err := renderNginxProvinceGeo(map[int][]string{8443: {"广东"}, 9443: {"广东"}}, db, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(geoTwo, "fanout_reject_9443") {
-		t.Errorf("没开端口连接日志的端口不应生成拒绝日志格式:\n%s", geoTwo)
+	fmtTwo := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}, 9443: {"广东"}}, nil)
+	if strings.Contains(geoTwo, "fanout_reject_9443") || strings.Contains(fmtTwo, "fanout_reject_9443") {
+		t.Errorf("没开端口连接日志的端口不应生成拒绝日志格式:\n%s\n%s", geoTwo, fmtTwo)
 	}
 	// 关闭端口连接日志后不再生成。
 	connLogSetMu.Lock()
@@ -99,6 +125,9 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 	}
 	if strings.Contains(geoOff2, "log_format") {
 		t.Errorf("关闭端口连接日志后不应再生成 log_format:\n%s", geoOff2)
+	}
+	if got := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, nil); got != "" {
+		t.Errorf("关闭端口连接日志后不应再生成格式文件内容:\n%s", got)
 	}
 }
 
@@ -405,6 +434,144 @@ func TestNginxRejectLogTrimAndTail(t *testing.T) {
 	}
 }
 
+// v1.10.2：拒绝日志格式拆到 00-fanout-reject-log.conf（字典序在站点
+// 文件前），geo 不再写 log_format；关闭日志/清除限制时删除格式文件；
+// nginx -t 失败时格式文件随事务一起回滚。
+func TestNginxRejectLogFmtSyncSplitAndCleanup(t *testing.T) {
+	lp, _ := setupPortProvTest(t)
+	installSampleDB(t)
+	enablePortConnLogForTest(t, 443)
+	site := filepath.Join(lp.NginxConfDir, "fanout-panel.conf")
+	conf := "server {\n    listen 443 ssl;\n    server_name panel.example.com;\n    location / { return 200; }\n}\n"
+	if err := os.WriteFile(site, []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st := loadUserLimits()
+	st.PortProvinces = map[string][]string{"443": {"广东"}}
+	st.PortProvinceModes = map[string]string{"443": "nginx"}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncNginxProvince(); err != nil {
+		t.Fatal(err)
+	}
+	geo, err := os.ReadFile(nginxProvinceGeoConfPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(geo), "log_format fanout_reject_") {
+		t.Errorf("fanout-province-geo.conf 不应再包含 log_format fanout_reject_:\n%s", geo)
+	}
+	if !strings.Contains(string(geo), "map $fanout_gate_443 $fanout_reject_log_443") {
+		t.Errorf("geo 应保留条件日志 map:\n%s", geo)
+	}
+	base := filepath.Base(nginxRejectLogFmtPath())
+	if base != "00-fanout-reject-log.conf" {
+		t.Errorf("格式文件名应为 00-fanout-reject-log.conf，实际 %q", base)
+	}
+	if !(base < "fanout-panel.conf" && base < "singbox_sub.conf") {
+		t.Errorf("格式文件名 %q 必须字典序小于 fanout-panel.conf 与 singbox_sub.conf", base)
+	}
+	fmtBlob, err := os.ReadFile(nginxRejectLogFmtPath())
+	if err != nil {
+		t.Fatalf("应写入 00-fanout-reject-log.conf: %v", err)
+	}
+	if !strings.Contains(string(fmtBlob), "log_format fanout_reject_443 ") {
+		t.Errorf("00-fanout-reject-log.conf 缺 log_format fanout_reject_443:\n%s", fmtBlob)
+	}
+	siteBlob, _ := os.ReadFile(site)
+	if !strings.Contains(string(siteBlob), "access_log "+nginxRejectLogPath()+" fanout_reject_443 if=$fanout_reject_log_443;") {
+		t.Errorf("站点应注入重启条件拒绝日志 access_log:\n%s", siteBlob)
+	}
+
+	// 关闭端口连接日志（限制还在）→ 格式文件删除，不留空文件。
+	connLogSetMu.Lock()
+	cst := loadConnLogSettings()
+	delete(cst.Ports, "443")
+	err = saveConnLogSettings(cst)
+	connLogSetMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncNginxProvince(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nginxRejectLogFmtPath()); !os.IsNotExist(err) {
+		t.Errorf("没有端口需要写拒绝日志时应删除 00-fanout-reject-log.conf（stat err=%v）", err)
+	}
+	geo, _ = os.ReadFile(nginxProvinceGeoConfPath())
+	if strings.Contains(string(geo), "fanout_reject_log_443") {
+		t.Errorf("关闭日志后 geo 不应保留条件日志 map:\n%s", geo)
+	}
+
+	// 再开日志 + 清掉限制 → 格式文件也必须删除。
+	enablePortConnLogForTest(t, 443)
+	if err := syncNginxProvince(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nginxRejectLogFmtPath()); err != nil {
+		t.Fatalf("重新开日志后应写格式文件: %v", err)
+	}
+	st = loadUserLimits()
+	st.PortProvinces = nil
+	st.PortProvinceModes = nil
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncNginxProvince(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nginxRejectLogFmtPath()); !os.IsNotExist(err) {
+		t.Errorf("清除限制后应删除 00-fanout-reject-log.conf（stat err=%v）", err)
+	}
+}
+
+func TestNginxRejectLogFmtRollbackOnNginxTestFail(t *testing.T) {
+	lp, fake := setupPortProvTest(t)
+	installSampleDB(t)
+	enablePortConnLogForTest(t, 443)
+	site := filepath.Join(lp.NginxConfDir, "fanout-panel.conf")
+	conf := "server {\n    listen 443 ssl;\n    server_name panel.example.com;\n    location / { return 200; }\n}\n"
+	if err := os.WriteFile(site, []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st := loadUserLimits()
+	st.PortProvinces = map[string][]string{"443": {"广东"}}
+	st.PortProvinceModes = map[string]string{"443": "nginx"}
+	if err := saveUserLimits(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// 事先不存在：nginx -t 失败 → 新建的格式文件随回滚删除。
+	fake.fail = []string{"nginx -t"}
+	if err := syncNginxProvince(); err == nil {
+		t.Fatal("nginx -t 失败应报错")
+	}
+	if _, err := os.Stat(nginxRejectLogFmtPath()); !os.IsNotExist(err) {
+		t.Errorf("nginx -t 失败应回滚删除 00-fanout-reject-log.conf（stat err=%v）", err)
+	}
+	if _, err := os.Stat(nginxProvinceGeoConfPath()); !os.IsNotExist(err) {
+		t.Errorf("nginx -t 失败应回滚删除 geo 文件（stat err=%v）", err)
+	}
+	if blob, _ := os.ReadFile(site); string(blob) != conf {
+		t.Errorf("nginx -t 失败站点应回滚:\n%s", blob)
+	}
+
+	// 事先有旧内容：nginx -t 失败 → 还原旧内容，不是删掉。
+	oldFmt := "# old format file\nlog_format fanout_reject_443 'old';\n"
+	if err := os.WriteFile(nginxRejectLogFmtPath(), []byte(oldFmt), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncNginxProvince(); err == nil {
+		t.Fatal("nginx -t 失败应报错")
+	}
+	if blob, err := os.ReadFile(nginxRejectLogFmtPath()); err != nil || string(blob) != oldFmt {
+		t.Errorf("nginx -t 失败应还原旧 00-fanout-reject-log.conf（err=%v）:\n%s", err, blob)
+	}
+	fake.fail = nil
+}
+
 // SSH 菜单 13 剥注入时按标记还原 access_log off;（否则 fanout-panel.conf 会
 // 丢掉 access_log off 开始往默认 access.log 记），且完整删掉 geo 文件（含
 // log_format 与条件日志 map）。
@@ -413,9 +580,11 @@ func TestMainScriptClearsAccessLogOffRestore(t *testing.T) {
 	for _, want := range []string{
 		`if t == "# fanout-accesslog-off restore":`,
 		`out.append("    access_log off;")`,
+		`local ngx_reject_log="/etc/nginx/conf.d/00-fanout-reject-log.conf"`,
+		`if real == os.path.realpath(reject_log):`,
 	} {
 		if !strings.Contains(script, want) {
-			t.Errorf("sing-box-08.sh 清除限制应还原 access_log off;（缺 %q）", want)
+			t.Errorf("sing-box-08.sh 清除限制应还原 access_log off; 并处理 00-fanout-reject-log.conf（缺 %q）", want)
 		}
 	}
 }

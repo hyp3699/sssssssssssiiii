@@ -14037,10 +14037,12 @@ PYEOF
     local ngx_bak_dir=""
     ngx_bak_dir=$(mktemp -d /tmp/fanout-clear-nginx.XXXXXX 2>/dev/null) || ngx_bak_dir=""
     local ngx_geo="/etc/nginx/conf.d/fanout-province-geo.conf"
+    local ngx_reject_log="/etc/nginx/conf.d/00-fanout-reject-log.conf"
     local ngx_stream_limit="/etc/nginx/fanout-stream-limit.conf"
     local ngx_files=()
     local site_file
     [ -f "$ngx_geo" ] && ngx_files+=("$ngx_geo")
+    [ -f "$ngx_reject_log" ] && ngx_files+=("$ngx_reject_log")
     # stream 判定文件只在真有限制（省份/特定 IP/来源变量）时改回不限
     if [ -f "$ngx_stream_limit" ] && grep -qE 'fanout_stream_(prov|custom|src)_443' "$ngx_stream_limit" 2>/dev/null; then
         ngx_files+=("$ngx_stream_limit")
@@ -14052,10 +14054,10 @@ PYEOF
     if [ "${#ngx_files[@]}" -gt 0 ]; then
         if [ -z "$ngx_bak_dir" ] || ! command -v python3 >/dev/null 2>&1; then
             red "无法创建备份目录或缺少 python3：nginx 层判定未清（状态文件已清，面板下次对账会自动清掉 nginx 层判定）。"
-        elif python3 - "$ngx_bak_dir" "$ngx_geo" "$ngx_stream_limit" "${ngx_files[@]}" <<'PYEOF'
+        elif python3 - "$ngx_bak_dir" "$ngx_geo" "$ngx_stream_limit" "$ngx_reject_log" "${ngx_files[@]}" <<'PYEOF'
 import os, shutil, sys, tempfile
-bak, geo, stream_limit = sys.argv[1], sys.argv[2], sys.argv[3]
-files = sys.argv[4:]
+bak, geo, stream_limit, reject_log = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+files = sys.argv[5:]
 manifest = []
 def atomic_write(path, text):
     real = os.path.realpath(path)
@@ -14089,6 +14091,9 @@ try:
     for path in files:
         real = os.path.realpath(path)
         if real == os.path.realpath(geo):
+            os.remove(real)
+            continue
+        if real == os.path.realpath(reject_log):
             os.remove(real)
             continue
         if real == os.path.realpath(stream_limit):

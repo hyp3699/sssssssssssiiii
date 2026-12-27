@@ -391,7 +391,7 @@ func ensureNginxRealIPLocked() error {
 	}
 	for _, path := range nginxSiteFilesAll() {
 		canon := canonicalNginxPath(path)
-		if canon == canonicalNginxPath(nginxProvinceGeoConfPath()) || canon == canonicalNginxPath(legacy) {
+		if canon == canonicalNginxPath(nginxProvinceGeoConfPath()) || canon == canonicalNginxPath(nginxRejectLogFmtPath()) || canon == canonicalNginxPath(legacy) {
 			continue
 		}
 		blob, err := os.ReadFile(path)

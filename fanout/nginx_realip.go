@@ -59,6 +59,15 @@ func nginxProvinceGeoConfPath() string {
 	return filepath.Join(panelPaths().NginxConfDir, "fanout-province-geo.conf")
 }
 
+// nginxRejectLogFmtPath 403 拒绝日志的 log_format 定义独立文件（v1.10.2）。
+// nginx 的 log_format 必须在引用它的 access_log 之前解析，include
+// conf.d/*.conf 按文件名字典序加载；fanout-panel.conf 排在
+// fanout-province-geo.conf 前面，所以 log_format 不能放 geo 文件。
+// 00- 前缀保证排在站点文件（fanout-panel.conf / singbox_sub.conf）之前。
+func nginxRejectLogFmtPath() string {
+	return filepath.Join(panelPaths().NginxConfDir, "00-fanout-reject-log.conf")
+}
+
 // nginxSiteFilesAll 全部可能含 http server 块的站点文件。
 func nginxSiteFilesAll() []string {
 	lp := panelPaths()
@@ -623,20 +632,61 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		//   - $request_uri 原样（未解码、不含空格；$uri 会把 %20 解成空格，
 		//     能往空格分隔的日志行里塞假字段）。
 		if logEnabled[port] {
-			provExpr, customExpr := "1", "1"
-			if hasProv {
-				provExpr = "$" + provinceGeoVar(port)
-			}
-			if hasCustom {
-				customExpr = "$" + customGeoVar(port)
-			}
-			fmt.Fprintf(&b, "log_format %s 'ts=$time_iso8601 port=%d client=$fanout_client_ip peer=$remote_addr prov=%s custom=%s host=$host uri=$request_uri';\n",
-				nginxRejectFormatName(port), port, provExpr, customExpr)
+			// log_format 不写在这里：它必须在引用它的 access_log 之前解析，
+			// 独立放 00-fanout-reject-log.conf（见 renderNginxRejectLogFmt /
+			// nginxRejectLogFmtPath）。geo 文件只留条件日志 map（map 允许
+			// 源变量后定义）。
 			fmt.Fprintf(&b, "map $%s $%s {\n    \"0\" 1;\n    default 0;\n}\n",
 				gateGeoVar(port), nginxRejectLogVar(port))
 		}
 	}
 	return b.String(), warnings, nil
+}
+
+// renderNginxRejectLogFmt 生成 00-fanout-reject-log.conf 内容：开了端口连接
+// 日志的受限端口各一条 log_format fanout_reject_<端口>。没有需要写的端口
+// 返回空串（调用方据此删除文件，不留空文件）。
+func renderNginxRejectLogFmt(ports map[int][]string, custom map[int][]string) string {
+	logEnabled := nginxRejectLogEnabledPorts()
+	keySet := map[int]bool{}
+	for p := range ports {
+		keySet[p] = true
+	}
+	for p := range custom {
+		keySet[p] = true
+	}
+	keys := make([]int, 0, len(keySet))
+	for p := range keySet {
+		keys = append(keys, p)
+	}
+	sort.Ints(keys)
+	var lines []string
+	for _, port := range keys {
+		if !logEnabled[port] {
+			continue
+		}
+		_, hasProv := ports[port]
+		_, hasCustom := custom[port]
+		provExpr, customExpr := "1", "1"
+		if hasProv {
+			provExpr = "$" + provinceGeoVar(port)
+		}
+		if hasCustom {
+			customExpr = "$" + customGeoVar(port)
+		}
+		lines = append(lines, fmt.Sprintf("log_format %s 'ts=$time_iso8601 port=%d client=$fanout_client_ip peer=$remote_addr prov=%s custom=%s host=$host uri=$request_uri';",
+			nginxRejectFormatName(port), port, provExpr, customExpr))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("# fanout 生成：端口连接日志的 403 拒绝日志格式（log_format 必须在站点 access_log 之前加载，故独立为 00- 前缀文件）。勿手改。\n")
+	for _, ln := range lines {
+		b.WriteString(ln)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 func provinceInjectBegin(port int) string {
@@ -881,6 +931,7 @@ func syncNginxProvinceLocked() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	rejectFmtWant := renderNginxRejectLogFmt(ports, custom)
 	// 443 SNI 分流的 stream 层判定（偷自己 Reality / 无 SNI 分支）。
 	streamText, streamOn := streamSNIActive()
 	streamWant := ""
@@ -942,6 +993,21 @@ func syncNginxProvinceLocked() ([]string, error) {
 			warnings = append(warnings, "nginx 真实 IP 还原未刷新（"+err.Error()+"）：不影响地区/特定 IP 判定，只影响 fanout 站点日志里的来源 IP")
 		}
 	}
+	// 拒绝日志格式与 geo 同一事务：没有要写的端口就删掉旧文件（不留空
+	// 文件）；nginx -t 失败时随其他文件一起回滚（新文件删除、旧内容还原）。
+	rejectFmtPath := nginxRejectLogFmtPath()
+	if rejectFmtWant == "" {
+		if old, rerr := os.ReadFile(rejectFmtPath); rerr == nil {
+			if err := os.Remove(rejectFmtPath); err != nil && !os.IsNotExist(err) {
+				rollback()
+				return nil, err
+			}
+			changed = append(changed, change{rejectFmtPath, old, true})
+		}
+	} else if err := apply(rejectFmtPath, []byte(rejectFmtWant)); err != nil {
+		rollback()
+		return nil, err
+	}
 	if err := apply(nginxProvinceGeoConfPath(), []byte(geoWant)); err != nil {
 		rollback()
 		return nil, err
@@ -955,6 +1021,7 @@ func syncNginxProvinceLocked() ([]string, error) {
 	injectedAll := map[int]bool{}
 	for _, path := range nginxSiteFilesAll() {
 		if canonicalNginxPath(path) == canonicalNginxPath(nginxProvinceGeoConfPath()) ||
+			canonicalNginxPath(path) == canonicalNginxPath(nginxRejectLogFmtPath()) ||
 			canonicalNginxPath(path) == canonicalNginxPath(nginxRealIPConfPath()) {
 			continue
 		}

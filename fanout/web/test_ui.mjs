@@ -2249,7 +2249,7 @@ const adminJs1534 = fs.readFileSync('web/admin.js', 'utf8');
   const appJsRegion = fs.readFileSync('web/app.js', 'utf8');
   assert(appJsRegion.includes("api('/api/settings/panel-region'") && appJsRegion.includes('need_confirm') && appJsRegion.includes('loadPanelRegion()'), '面板地区保存走 panel-region 接口且处理二次确认');
   const adminJsRegion = fs.readFileSync('web/admin.js', 'utf8');
-  assert(adminJsRegion.includes('判定方式：nginx 层判定') && adminJsRegion.includes('判定方式：防火墙判定') && adminJsRegion.includes('nginx_ports'), '端口地区弹窗区分 nginx/防火墙判定方式');
+  assert(!adminJsRegion.includes('判定方式：nginx 层判定') && !adminJsRegion.includes('判定方式：防火墙判定') && adminJsRegion.includes('nginx_ports'), 'v1.10.2：端口地区弹窗不再显示判定方式提示行（nginx_ports 逻辑保留）');
   assert(webGo.includes('id="cfmanage"'), '有 Cloudflare 管理弹窗 #cfmanage');
   const cfManageHTML = webGo.slice(webGo.indexOf('<div class="modal cfmanage" id="cfmanage">'), webGo.indexOf('<div class="modal', webGo.indexOf('<div class="modal cfmanage" id="cfmanage">') + 10));
   const iCFH2 = cfManageHTML.indexOf('<h2>Cloudflare</h2>');
@@ -7757,9 +7757,11 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     provBody.includes('Docker 发布端口') && !provBody.includes('sing-box 内核') && !provBody.includes('SSH'),
     '按端口模式文案：fail-closed/豁免/CDN/DNAT 口径，无关内核升级建议与 SSH 举例已去掉');
   assert(provBody.includes('全局开关，只影响节点连接限制'), '纯离线开关标注全局/对端口无意义');
+  assert(!provBody.includes('判定方式：') && !provBody.includes('仅官方源：') && !provBody.includes('这是面板/网页服务端口：'),
+    'v1.10.2：端口地区弹窗三处提示文案已删除（判定方式 / 防锁死提示 / 仅官方源说明）');
   assert(provBody.includes('已选 2 个') && (provBody.match(/data-prov="/g) || []).length === 34, '复用 34 省多选并回显已选');
   assert(provBody.includes('id="nProvDBRefresh"') && provBody.includes('id="nProvOfflineOnly"') && provBody.includes('id="nProvOfficialOnly"'), '按端口模式复用离线库更新与两个开关');
-  assert(provBody.includes(fwRisk), '按端口模式显示防锁死醒目提示');
+  assert(!provBody.includes(fwRisk), 'v1.10.2：按端口模式弹窗不再显示防锁死提示文案');
   // 弹窗叠层：#nodeprov 后追加到 body，盖在 #fwmanage 上面
   const bodyKids = ctx.document.body.children;
   assert(bodyKids.lastIndexOf(el('#nodeprov')) > bodyKids.lastIndexOf(el('#fwmanage')), '#nodeprov 叠在 #fwmanage 上面');

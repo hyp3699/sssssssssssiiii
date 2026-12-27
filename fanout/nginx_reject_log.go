@@ -4,7 +4,7 @@ package main
 //
 // nginx 层判定（地区 / 特定 IP，见 nginx_realip.go）挡下的请求是 nginx 自己
 // return 403 生成的，内核日志里没有它。这里把 nginx 写的条件拒绝日志
-// （fanout-province-geo.conf 里的 log_format fanout_reject_<端口>，由注入到
+// （00-fanout-reject-log.conf 里的 log_format fanout_reject_<端口>，由注入到
 // server 块的 access_log <文件> fanout_reject_<端口> if=$fanout_reject_log_<端口>
 // 开启，只在门变量 = 0、真的 403 时写一行，正常请求 0 写入）tail 起来，
 // 按端口转成和内核拒绝同格式的 [拒绝] 行进该端口的 port-<端口>.deny.log，
