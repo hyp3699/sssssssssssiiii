@@ -126,7 +126,7 @@ type userLimitStore struct {
 	// PortCustomIPs 是 nginx 网页端口的「特定 IP」限制：端口号字符串 →
 	// IP/CIDR 列表。这类端口套 CDN 时防火墙看到的是边缘 IP，特定 IP
 	// 必须在 nginx 层按还原的真实 IP 判定（见 nginx_realip.go），
-	// 防火墙只留不限制放行；非 nginx 端口的特定 IP 仍在防火墙判定、
+	// 防火墙只放「特定 IP ∪ CF 段」（v1.9.9）；非 nginx 端口的特定 IP 仍在防火墙判定、
 	// 不进这个字段。空/缺失 = 无。sb.sh 清除限制时清这个字段。
 	PortCustomIPs map[string][]string `json:"port_custom_ips,omitempty"`
 	// ProvinceOfflineOnly 是连接限制的「纯离线模式」：开启后离线库未命中
@@ -259,6 +259,22 @@ func nodeIPLimitOf(file string) int {
 	return loadUserLimits().Nodes[file]
 }
 
+// refreshNodeEdgeEvidence 写路径（保存设备连接数量/省份限制前）用：
+// 节点没被识别为 CDN/隧道、而传输带不了还原字段或内核不支持时，如果
+// 还没有边缘来源证据就主动短超时读一次 clash_api /connections 刷新
+// （trusted_diag.go）。否则新节点第一次设限制时证据表永远为空
+// （pollIPLimits 在没限制/没日志时不拉连接表），拦不住首次给手动 CDN
+// 节点设限制；没有 clash_api 配置时快速跳过。展示路径不调，只读缓存。
+func refreshNodeEdgeEvidence(n *node) {
+	if n == nil || n.Tag == "" || n.Kind == wgKind {
+		return
+	}
+	if !nodeBehindProxy(n) && (!nodeTrustedSourceCapable(n) || !trustedSourceReady()) &&
+		!proxyEdgeSeenRecently(n.Tag, time.Now()) {
+		refreshProxyEdgeEvidence(time.Now())
+	}
+}
+
 // nodeIPLimitBlockReason 节点为什么不能设节点总 IP 上限（空 = 可以设）。
 // 节点总量口径不需要 auth_user：Snell / Shadowsocks 单用户方法等
 // 共享密钥入站是普通 inbounds[] 入站，来源 IP 是真实客户端地址，
@@ -297,15 +313,9 @@ func nodeLimitBlockReasonFor(n *node, label string) string {
 		}
 		return "ShadowTLS 通过 detour 改写入站 tag，节点级" + shadowLabel + "无法按该节点 tag 生效（用户级设备连接数量上限仍可用）"
 	}
-	// 边缘来源证据：节点没被识别为 CDN/隧道、而传输带不了还原字段或
-	// 内核不支持时，如果还没有证据就主动短超时读一次 clash_api
-	// /connections 刷新（trusted_diag.go）。否则新节点第一次设限制时
-	// 证据表永远为空（pollIPLimits 在没限制/没日志时不拉连接表），
-	// 拦不住首次给手动 CDN 节点设限制；没有 clash_api 配置时快速跳过。
-	if !nodeBehindProxy(n) && (!nodeTrustedSourceCapable(n) || !trustedSourceReady()) &&
-		n.Tag != "" && !proxyEdgeSeenRecently(n.Tag, time.Now()) {
-		refreshProxyEdgeEvidence(time.Now())
-	}
+	// 边缘来源证据只读缓存：列表/详情（loadNode→fillNodeRuntime）每次
+	// 都会算这里，不能在展示路径上拉 /connections（v1.9.9 修 eb8dce8
+	// 回归）。写路径（保存限制前）先调 refreshNodeEdgeEvidence 再判。
 	var reasons []string
 	if nodeBehindProxy(n) {
 		// CDN / 固定隧道 / cf 临时隧道（含非专用入站经 API 启的
@@ -357,6 +367,7 @@ func setNodeIPLimit(file string, limit int) error {
 		return err
 	}
 	if limit > 0 {
+		refreshNodeEdgeEvidence(n)
 		if reason := nodeIPLimitBlockReason(n); reason != "" {
 			return fmt.Errorf("%s", reason)
 		}

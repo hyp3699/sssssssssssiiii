@@ -222,7 +222,13 @@ func TestDeleteOnlineUnpairDelivered(t *testing.T) {
 	if !delivered {
 		t.Fatal("在线删除 unpair 应送达并报告已送达")
 	}
-	st, _ := loadAgentState(dir)
+	// 子机落盘清配对与回 200 有先后（慢机/满载 CI 上不止几毫秒）：
+	// 等事件（状态文件清好）而不是固定时间窗。
+	var st agentState
+	revWait(t, "子机清配对落盘", func() bool {
+		st, _ = loadAgentState(dir)
+		return !st.paired() && len(st.MasterURLs) == 0 && st.JoinToken == "" && st.Token != ""
+	})
 	if st.paired() || len(st.MasterURLs) != 0 || st.JoinToken != "" {
 		t.Fatalf("unpair 后子机应清配对/地址/令牌: paired=%v urls=%v", st.paired(), st.MasterURLs)
 	}

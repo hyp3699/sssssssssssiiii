@@ -307,6 +307,7 @@ func setNodeProvinces(file string, provinces []string) error {
 		return err
 	}
 	if len(norm) > 0 {
+		refreshNodeEdgeEvidence(n)
 		if reason := nodeProvinceLimitBlockReason(n); reason != "" {
 			return fmt.Errorf("%s", reason)
 		}
@@ -1624,40 +1625,94 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 }
 
 // ensureProvinceDBForSave 保存地区限制前的离线库口径（节点/端口/面板
-// 三个入口统一）：服务器已有可用离线库（文件存在且可解析）就直接保存，
-// 不再每次保存都先更新；从没更新过（无文件）或文件损坏不可解析时，
-// 才先更新离线库，更新失败返回错误、调用方不保存。判定前作废内存
-// 缓存强制重读磁盘，避免文件已被删/损坏但缓存还显示已加载时误判有库、
-// 保存出无判定依据的限制。别的更新正在跑（busy）时等它结束再看库，
-// 那次更新失败则自己再更新一次，不把「正在更新中」当失败拦住保存。
-func ensureProvinceDBForSave(ctx context.Context) error {
+// 三个入口统一）：服务器已有完整可用离线库（文件存在且可解析、有
+// IPv6 段表、没过期）就直接保存，不再每次保存都先更新；从没更新过
+// （无文件）、文件损坏、缺 IPv6 表或已过期时先更新离线库：
+//   - 更新成功：保存；
+//   - 更新失败但磁盘上仍有可解析的旧库（缺 IPv6 / 过期）：照常保存，
+//     返回警告明说（IPv6 来源可能全拒/新号段认不准，请稍后更新）；
+//   - 更新失败且没有可用库：返回错误，调用方不保存。
+//
+// 判定前作废内存缓存强制重读磁盘，避免文件已被删/损坏但缓存还显示
+// 已加载时误判有库。别的更新正在跑（busy）时等它结束再看库，那次
+// 更新失败则自己再更新一次，不把「正在更新中」当失败拦住保存。
+func ensureProvinceDBForSave(ctx context.Context) (string, error) {
 	invalidateProvinceDBCache()
-	if provinceDBCurrent().loaded {
-		return nil
+	if provinceDBUsableForSave() {
+		return "", nil
 	}
+	var lastErr error
 	for {
 		_, err := refreshProvinceDB(ctx)
 		if err == nil {
+			lastErr = nil
 			break
 		}
 		if !errors.Is(err, errProvinceRefreshBusy) {
-			return err
+			lastErr = err
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			lastErr = ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
+		if lastErr != nil {
+			break
+		}
 		invalidateProvinceDBCache()
-		if provinceDBCurrent().loaded {
-			return nil
+		if provinceDBUsableForSave() {
+			return "", nil
 		}
 	}
 	invalidateProvinceDBCache()
-	if !provinceDBCurrent().loaded {
-		return errors.New("离线分省库不可用")
+	db := provinceDBCurrent()
+	if db == nil || !db.loaded {
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", errors.New("离线分省库不可用")
 	}
-	return nil
+	if lastErr != nil {
+		return provinceDBIncompleteWarn(lastErr), nil
+	}
+	// 更新「成功」但 IPv6 那半失败（沿用旧表/无表）：库可用，照常保存，
+	// 缺 IPv6 表时明说。
+	if st := provinceDBStatusNow(); st.CountV6 == 0 {
+		return "离线分省库没有 IPv6 段表（IPv6 更新失败）：IPv6 来源可能全部被拒，请稍后点「更新离线库」", nil
+	}
+	return "", nil
+}
+
+// provinceDBUsableForSave 离线库完整可用：已加载、有 IPv6 段表、没过期。
+func provinceDBUsableForSave() bool {
+	st := provinceDBStatusNow()
+	return st.Loaded && st.CountV6 > 0 && !st.Stale
+}
+
+// provinceDBIncompleteWarn 更新失败但沿用旧库保存时的警告。
+func provinceDBIncompleteWarn(err error) string {
+	st := provinceDBStatusNow()
+	var why []string
+	if st.CountV6 == 0 {
+		why = append(why, "没有 IPv6 段表（IPv6 来源可能全部被拒）")
+	}
+	if st.Stale {
+		why = append(why, "已超过 7 天未更新（新号段可能认不准）")
+	}
+	msg := "离线分省库更新失败（" + err.Error() + "），已按现有离线库保存"
+	if len(why) > 0 {
+		msg += "：现有库" + strings.Join(why, "、")
+	}
+	return msg + "，请稍后点「更新离线库」"
+}
+
+// provinceDBInUse 有没有哪处限制在用离线分省库：节点连接限制、端口
+// 地区限制（nft 判定与 nginx http/stream 层判定共用 port_provinces）、
+// 面板访问地区（v1.9.9 补：以前只看前两个，只开面板地区时库永不自动更新）。
+func provinceDBInUse() bool {
+	return len(nodeAllowedProvinces()) > 0 || len(portAllowedProvinces()) > 0 ||
+		len(cleanProvinceNames(loadUserLimits().PanelProvinces)) > 0
 }
 
 // provinceAutoRefreshGate 限频：自动刷新失败后最多每小时重试一次。
@@ -1669,7 +1724,7 @@ var provinceAutoRefreshGate rateGate
 // 不等满 7 天：updated 已刷新成现在，按 stale 判要等一周 IPv6 才重试，
 // 期间端口限制 IPv6 全拒/节点 IPv6 只靠在线复核；改为 6 小时后重试。
 func maybeAutoRefreshProvinceDB() {
-	if len(nodeAllowedProvinces()) == 0 && len(portAllowedProvinces()) == 0 {
+	if !provinceDBInUse() {
 		return
 	}
 	st := provinceDBStatusNow()
@@ -2077,12 +2132,17 @@ func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误", "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
 		return
 	}
-	// 已有可用离线库直接保存；从没更新过/库损坏才先更新，失败不保存
-	// （与端口/面板地区限制同口径；清空关闭不依赖离线库）。
+	// 已有完整可用离线库直接保存；从没更新过/库损坏/缺 IPv6/过期才
+	// 先更新，更新失败且无可用库不保存（与端口/面板地区限制同口径；
+	// 清空关闭不依赖离线库）。
+	saveWarn := ""
 	if len(in.Provinces) > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
-		rerr := ensureProvinceDBForSave(ctx)
+		dbWarn, rerr := ensureProvinceDBForSave(ctx)
 		cancel()
+		if dbWarn != "" {
+			saveWarn = dbWarn
+		}
 		if rerr != nil {
 			recordOp("连接限制", in.File, rerr)
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "更新离线库失败，未保存：" + rerr.Error(), "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()})
@@ -2104,6 +2164,9 @@ func apiNodeProvinces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"ok": true, "province_db": provinceDBStatusNow(), "province_settings": loadProvinceSettings()}
+	if saveWarn != "" {
+		resp["warnings"] = []string{saveWarn}
+	}
 	if n, _, nerr := loadNode(in.File); nerr == nil {
 		resp["node"] = n
 	}

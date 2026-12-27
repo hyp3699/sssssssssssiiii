@@ -23,7 +23,7 @@ func TestEnsureProvinceDBForSave(t *testing.T) {
 		fetches++
 		return sample(c, src)
 	}
-	if err := ensureProvinceDBForSave(ctx); err != nil {
+	if _, err := ensureProvinceDBForSave(ctx); err != nil {
 		t.Fatalf("无库时应先更新离线库: %v", err)
 	}
 	if fetches == 0 {
@@ -39,7 +39,7 @@ func TestEnsureProvinceDBForSave(t *testing.T) {
 		fetches++
 		return nil, errors.New("下载源不可用")
 	}
-	if err := ensureProvinceDBForSave(ctx); err != nil {
+	if _, err := ensureProvinceDBForSave(ctx); err != nil {
 		t.Fatalf("有库时应直接放行保存: %v", err)
 	}
 	if fetches != 0 {
@@ -55,7 +55,7 @@ func TestEnsureProvinceDBForSave(t *testing.T) {
 		fetches++
 		return sample(c, src)
 	}
-	if err := ensureProvinceDBForSave(ctx); err != nil {
+	if _, err := ensureProvinceDBForSave(ctx); err != nil {
 		t.Fatalf("库损坏时应先更新: %v", err)
 	}
 	if fetches == 0 || !provinceDBCurrent().loaded {
@@ -69,7 +69,7 @@ func TestEnsureProvinceDBForSave(t *testing.T) {
 	provinceFetch = func(c context.Context, src string) ([]byte, error) {
 		return nil, errors.New("下载失败")
 	}
-	if err := ensureProvinceDBForSave(ctx); err == nil {
+	if _, err := ensureProvinceDBForSave(ctx); err == nil {
 		t.Fatal("无库且更新失败应报错")
 	}
 	if provinceDBCurrent().loaded {

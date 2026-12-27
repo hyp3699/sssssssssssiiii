@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,6 +99,45 @@ func joinCommand(join string) string {
 
 var errRevLocked = errors.New("locked")
 
+// errRevThrottled 反向敲门超过宽松节流桶（只节流，不锁定）。
+var errRevThrottled = errors.New("throttled")
+
+const (
+	revThrottlePerIP  = 30  // 每来源 IP 每分钟
+	revThrottleGlobal = 300 // 全局每分钟
+)
+
+// revThrottle 反向配对敲门的宽松节流：固定 1 分钟窗口计数，到窗口
+// 重置，不留锁定状态。只计「未登记、无有效令牌」的敲门。
+type revThrottle struct {
+	mu      sync.Mutex
+	window  time.Time
+	global  int
+	perIP   map[string]int
+	dropped int
+}
+
+func (t *revThrottle) allow(ip string, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.perIP == nil || now.Sub(t.window) >= time.Minute || now.Before(t.window) {
+		if t.dropped > 0 {
+			log.Printf("反向连接敲门节流：上一分钟静默丢弃 %d 次", t.dropped)
+		}
+		t.window = now
+		t.global = 0
+		t.perIP = map[string]int{}
+		t.dropped = 0
+	}
+	if t.global >= revThrottleGlobal || t.perIP[ip] >= revThrottlePerIP {
+		t.dropped++
+		return false
+	}
+	t.global++
+	t.perIP[ip]++
+	return true
+}
+
 // revAdmit 反向连接的门：签名对、子机已登记（同一配对身份）就放行；新子机要用加入令牌。
 // 失败按身份计数（签名验过的指纹；签名没验过只能按来源 IP，认领的指纹不可信）：
 // 同一身份 10 分钟 5 次只锁它自己 30 分钟，不进全局桶——经 CDN 轮换 IP 的
@@ -139,6 +179,13 @@ func (s *serverStore) revAdmit(h http.Header, ip string) (serverEntry, error) {
 	if gerr == nil && len(g.mac) > 0 && s.consumeJoin(g) {
 		s.rev.lim.clearKey(key)
 		return s.addRevEntry(g.FP, host)
+	}
+	// 宽松节流（v1.9.9）：未登记、无有效令牌的敲门按来源 IP 与全局
+	// 各一个分钟桶，超了静默丢弃——只节流不锁定、不计失败、不记逐条
+	// 日志（每次换自签证书就是新身份，身份锁拦不住刷日志/验签开销）。
+	// 已登记子机与带有效令牌的加入在上面就放行了，不受影响。
+	if !s.rev.thr.allow(ip, s.rev.lim.now()) {
+		return serverEntry{}, errRevThrottled
 	}
 	if !s.rev.lim.allowedKey(key) {
 		agentLogDenied(fmt.Sprintf("反向连接拒绝（尝试过多）%s 主机 %s 指纹 %s", ip, host, shortFP(g.FP)))

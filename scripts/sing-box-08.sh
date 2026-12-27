@@ -13937,6 +13937,24 @@ EOF
     echo ""
 }
 
+# fanout_restore_nginx_backup 按备份清单把 nginx 文件原样还原（原子替换）。
+fanout_restore_nginx_backup() {
+    local bak="$1"
+    [ -n "$bak" ] && [ -f "$bak/manifest" ] || return 0
+    python3 - "$bak/manifest" <<'PYEOF'
+import os, shutil, sys, tempfile
+for line in open(sys.argv[1], encoding="utf-8").read().splitlines():
+    if "\t" not in line:
+        continue
+    real, src = line.split("\t", 1)
+    d = os.path.dirname(real) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fanout-restore.")
+    os.close(fd)
+    shutil.copy2(src, tmp)
+    os.replace(tmp, real)
+PYEOF
+}
+
 # 清除 IP 和地区限制（救援用）：面板访问地区、端口地区限制、端口 IP 来源
 # 限制一键清掉。只清限制：端口放行本身保留，SSH 端口的放行与 IP 限制不动
 # （SSH 是救援通道，别把它的限制也清成全网可连）。
@@ -14009,47 +14027,110 @@ PYEOF
         yellow "状态文件不存在（$limits_file），面板/端口地区限制原本未开启。"
     fi
 
-    # 2. nginx 层地区判定：删 geo 配置、剥掉站点里的判定注入块，重载 nginx。
-    # 放在 nft 检查之前：没有 nft 命令时也要清这一层，不能提前返回。
+    # 2. nginx 层地区判定：删 geo 配置、剥掉站点里的判定注入块、443 SNI
+    # 分流的 stream 层判定改回不限，重载 nginx。放在 nft 检查之前：没有
+    # nft 命令时也要清这一层，不能提前返回。改之前把要动的文件全部备份，
+    # 写文件走临时文件 + os.replace 原子替换；nginx -t 不过就全部还原，
+    # 不把 nginx 留在坏配置上。
     local nginx_changed=0
     local nginx_reload_failed=0
-    if [ -f /etc/nginx/conf.d/fanout-province-geo.conf ]; then
-        rm -f /etc/nginx/conf.d/fanout-province-geo.conf
-        nginx_changed=1
-    fi
+    local ngx_bak_dir=""
+    ngx_bak_dir=$(mktemp -d /tmp/fanout-clear-nginx.XXXXXX 2>/dev/null) || ngx_bak_dir=""
+    local ngx_geo="/etc/nginx/conf.d/fanout-province-geo.conf"
+    local ngx_stream_limit="/etc/nginx/fanout-stream-limit.conf"
+    local ngx_files=()
     local site_file
+    [ -f "$ngx_geo" ] && ngx_files+=("$ngx_geo")
+    # stream 判定文件只在真有限制（省份/特定 IP/来源变量）时改回不限
+    if [ -f "$ngx_stream_limit" ] && grep -qE 'fanout_stream_(prov|custom|src)_443' "$ngx_stream_limit" 2>/dev/null; then
+        ngx_files+=("$ngx_stream_limit")
+    fi
     for site_file in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
         [ -f "$site_file" ] || continue
-        if grep -q '# fanout-province-' "$site_file" 2>/dev/null; then
-            python3 - "$site_file" <<'PYEOF'
-import sys
-path = sys.argv[1]
-lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
-out, skip = [], False
-for ln in lines:
-    t = ln.strip()
-    if t.startswith("# fanout-province-") and t.endswith(" begin"):
-        skip = True
-        continue
-    if skip:
-        if t.startswith("# fanout-province-") and t.endswith(" end"):
-            skip = False
-        continue
-    out.append(ln)
-open(path, "w", encoding="utf-8").write("\n".join(out))
-PYEOF
-            nginx_changed=1
-        fi
+        grep -q '# fanout-province-' "$site_file" 2>/dev/null && ngx_files+=("$site_file")
     done
+    if [ "${#ngx_files[@]}" -gt 0 ]; then
+        if [ -z "$ngx_bak_dir" ] || ! command -v python3 >/dev/null 2>&1; then
+            red "无法创建备份目录或缺少 python3：nginx 层判定未清（状态文件已清，面板下次对账会自动清掉 nginx 层判定）。"
+        elif python3 - "$ngx_bak_dir" "$ngx_geo" "$ngx_stream_limit" "${ngx_files[@]}" <<'PYEOF'
+import os, shutil, sys, tempfile
+bak, geo, stream_limit = sys.argv[1], sys.argv[2], sys.argv[3]
+files = sys.argv[4:]
+manifest = []
+def atomic_write(path, text):
+    real = os.path.realpath(path)
+    d = os.path.dirname(real) or "."
+    st = os.stat(real)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fanout-clear.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, st.st_mode & 0o7777)
+        os.replace(tmp, real)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+try:
+    # 先全部备份（备份不全就一个都不改）
+    for i, path in enumerate(files):
+        real = os.path.realpath(path)
+        dst = os.path.join(bak, "%d.bak" % i)
+        shutil.copy2(real, dst)
+        manifest.append(real + "\t" + dst)
+    with open(os.path.join(bak, "manifest"), "w", encoding="utf-8") as f:
+        f.write("\n".join(manifest) + "\n")
+except Exception as e:
+    print("备份 nginx 文件失败：%s，未改动" % e)
+    sys.exit(1)
+try:
+    for path in files:
+        real = os.path.realpath(path)
+        if real == os.path.realpath(geo):
+            os.remove(real)
+            continue
+        if real == os.path.realpath(stream_limit):
+            # 分流配置 include 了它，不能删：改回不限（变量仍有定义）
+            atomic_write(real, "# fanout 生成：443 SNI 分流 stream 层判定，已由 SSH 菜单清除限制（不限）。\n"
+                         "geo $remote_addr $fanout_stream_allow_443 {\n    default 1;\n}\n")
+            continue
+        lines = open(real, encoding="utf-8", errors="replace").read().split("\n")
+        out, skip = [], False
+        for ln in lines:
+            t = ln.strip()
+            if t.startswith("# fanout-province-") and t.endswith(" begin"):
+                skip = True
+                continue
+            if skip:
+                if t.startswith("# fanout-province-") and t.endswith(" end"):
+                    skip = False
+                continue
+            out.append(ln)
+        atomic_write(real, "\n".join(out))
+except Exception as e:
+    print("改写 nginx 文件失败：%s" % e)
+    sys.exit(2)
+PYEOF
+        then
+            nginx_changed=1
+        else
+            fanout_restore_nginx_backup "$ngx_bak_dir"
+            red "nginx 层判定清除失败，已还原改动前的文件。"
+        fi
+    fi
     if [ "$nginx_changed" -eq 1 ]; then
         if nginx -t >/dev/null 2>&1; then
             systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || true
-            green "nginx 层地区判定：已清除并重载"
+            green "nginx 层地区/特定 IP 判定：已清除并重载"
         else
             nginx_reload_failed=1
-            yellow "nginx 配置校验未通过，未重载；请检查 nginx -t 输出。"
+            fanout_restore_nginx_backup "$ngx_bak_dir"
+            yellow "清除后 nginx 配置校验未通过，已还原改动前的 nginx 文件（nginx 层判定仍在，面板下次对账会按已清空的状态自动清掉）；请检查 nginx -t 输出。"
         fi
     fi
+    [ -n "$ngx_bak_dir" ] && rm -rf "$ngx_bak_dir"
 
     # 没有 nft 时状态文件与 nginx 层已清（见上），只剩防火墙规则：
     # 不报全清，装好 nftables 后重跑本菜单补清。
@@ -16985,19 +17066,23 @@ FANOUTNGX
 }
 
 # 新建 nginx 配置默认带真实 IP 还原：只信任 Cloudflare 官方段来源。
+# v1.9.9 起改 server 级：指令写进 /etc/nginx/fanout-real-ip-cf.conf（不在
+# conf.d，不会被 http 级自动带上），只给面板站点 $FANOUT_NGX 的 server 块
+# 按标记注入 include，用户自己的站点不受影响；以前写的 http 级
+# conf.d/fanout-real-ip.conf（fanout 生成的）顺手删掉。块里已有
+# real_ip_header/set_real_ip_from、listen 带 proxy_protocol（SNI 分流后端）
+# 或只听回环的不注入。nginx -t 不过全部还原。
 fanout_write_real_ip_conf() {
-    local conf="/etc/nginx/conf.d/fanout-real-ip.conf"
-    # 已有别的 real_ip_header 配置（非 proxy_protocol）就不重复写。
-    # 扫描时排除自己生成的 fanout-real-ip.conf，否则第二次调用会把
-    # 自己写的 real_ip_header 当成用户配置，CF 段永远刷不了。
-    if grep -rhsE --exclude='fanout-real-ip.conf' '^[[:space:]]*real_ip_header[[:space:]]' /etc/nginx/conf.d/ /etc/nginx/sites-enabled/ 2>/dev/null | grep -qv 'proxy_protocol'; then
-        return 0
-    fi
+    local snippet="/etc/nginx/fanout-real-ip-cf.conf"
+    local legacy="/etc/nginx/conf.d/fanout-real-ip.conf"
+    local site="${FANOUT_NGX:-/etc/nginx/conf.d/fanout-panel.conf}"
+    command -v python3 >/dev/null 2>&1 || return 0
     local tmp
     tmp=$(mktemp) || return 0
     if python3 - "$tmp" <<'PYEOF'
 import ipaddress, sys, urllib.request
-out = ["# fanout 生成：Cloudflare 回源真实 IP 还原，只信任 CF 官方段来源。"]
+out = ["# fanout 生成：Cloudflare 回源真实 IP 还原片段（server 级 include），只信任 CF 官方段来源。",
+       "# 直连伪造 CF-Connecting-IP 不认。段随面板 CF 段同步刷新，勿手改。"]
 try:
     for url in ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"):
         data = urllib.request.urlopen(url, timeout=10).read().decode().split()
@@ -17006,22 +17091,132 @@ try:
             out.append(f"set_real_ip_from {net};")
 except Exception:
     sys.exit(1)
-if len(out) < 5:
+if len(out) < 6:
     sys.exit(1)
 out.append("real_ip_header CF-Connecting-IP;")
 open(sys.argv[1], "w").write("\n".join(out) + "\n")
 PYEOF
     then
-        mkdir -p /etc/nginx/conf.d
-        cp -f "$tmp" "$conf"
-        if ! nginx -t >/dev/null 2>&1; then
-            rm -f "$conf"
-            yellow "真实 IP 还原配置未通过 nginx -t，已跳过（面板启动时会自动补）。"
-        fi
+        :
+    elif [ ! -f "$snippet" ]; then
+        rm -f "$tmp"
+        yellow "拉取 Cloudflare IP 段失败，真实 IP 还原稍后由面板补上。"
+        return 0
     else
-        yellow "拉取 Cloudflare IP 段失败，真实 IP 还原配置稍后由面板补上。"
+        cp -f "$snippet" "$tmp"
     fi
+    local bak
+    bak=$(mktemp -d /tmp/fanout-realip.XXXXXX) || { rm -f "$tmp"; return 0; }
+    if ! python3 - "$bak" "$tmp" "$snippet" "$legacy" "$site" <<'PYEOF'
+import os, shutil, sys, tempfile, re
+bak, src, snippet, legacy, site = sys.argv[1:6]
+manifest = []
+def backup(path):
+    i = len(manifest)
+    if os.path.exists(path):
+        dst = os.path.join(bak, "%d.bak" % i)
+        shutil.copy2(os.path.realpath(path), dst)
+        manifest.append(os.path.realpath(path) + "\t" + dst)
+    else:
+        manifest.append(path + "\t-")
+def atomic_write(path, text, mode=0o644):
+    real = os.path.realpath(path)
+    d = os.path.dirname(real) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fanout-realip.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, real)
+BEGIN, END = "# fanout-realip begin", "# fanout-realip end"
+def inject(text):
+    lines = [l for l in text.split("\n")]
+    # 先剥旧注入
+    out, skip = [], False
+    for l in lines:
+        t = l.strip()
+        if t == BEGIN:
+            skip = True
+            continue
+        if skip:
+            if t == END:
+                skip = False
+            continue
+        out.append(l)
+    lines = out
+    blocks, depth, cur = [], 0, None
+    for i, l in enumerate(lines):
+        t = l.strip()
+        if t.startswith("#"):
+            continue
+        if cur is None and depth == 0 and re.match(r"^server\s*\{", t):
+            cur = [i, None]
+        depth += t.count("{") - t.count("}")
+        if cur is not None and depth == 0:
+            cur[1] = i
+            blocks.append(cur)
+            cur = None
+    for start, end in reversed(blocks):
+        if start == end:
+            continue
+        body = [lines[k].strip() for k in range(start, end + 1)]
+        listens = [b for b in body if re.match(r"^listen\s", b)]
+        if any("proxy_protocol" in b for b in listens):
+            continue
+        if any(re.match(r"^(real_ip_header|set_real_ip_from)\s", b) for b in body):
+            continue
+        if listens and all(re.match(r"^listen\s+(127\.0\.0\.1|\[::1\]|localhost)[:\s;]", b) for b in listens):
+            continue
+        lines[start + 1:start + 1] = ["    " + BEGIN, "    include " + snippet + ";", "    " + END]
+    return "\n".join(lines)
+try:
+    backup(snippet)
+    atomic_write(snippet, open(src, encoding="utf-8").read())
+    if os.path.exists(legacy) and open(legacy, encoding="utf-8", errors="replace").read().startswith("# fanout 生成：Cloudflare 回源真实 IP 还原"):
+        backup(legacy)
+        os.remove(os.path.realpath(legacy))
+    if os.path.exists(site):
+        text = open(site, encoding="utf-8", errors="replace").read()
+        nxt = inject(text)
+        if nxt != text:
+            backup(site)
+            atomic_write(site, nxt)
+finally:
+    with open(os.path.join(bak, "manifest"), "w", encoding="utf-8") as f:
+        f.write("\n".join(manifest) + "\n")
+PYEOF
+    then
+        fanout_realip_restore "$bak"
+        yellow "真实 IP 还原配置写入失败，已还原（面板启动时会自动补）。"
+    elif ! nginx -t >/dev/null 2>&1; then
+        fanout_realip_restore "$bak"
+        yellow "真实 IP 还原配置未通过 nginx -t，已还原（面板启动时会自动补）。"
+    fi
+    rm -rf "$bak"
     rm -f "$tmp"
+}
+
+# fanout_realip_restore 按清单还原真实 IP 还原改动（原来没有的文件删掉）。
+fanout_realip_restore() {
+    local bak="$1"
+    [ -f "$bak/manifest" ] || return 0
+    python3 - "$bak/manifest" <<'PYEOF'
+import os, shutil, sys, tempfile
+lines = [l for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if "\t" in l]
+for line in reversed(lines):
+    real, src = line.split("\t", 1)
+    if src == "-":
+        try:
+            os.remove(real)
+        except OSError:
+            pass
+        continue
+    d = os.path.dirname(real) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fanout-restore.")
+    os.close(fd)
+    shutil.copy2(src, tmp)
+    os.replace(tmp, real)
+PYEOF
 }
 
 fanout_remove_domain() {

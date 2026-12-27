@@ -254,12 +254,22 @@ func TestNginxOrGeoRenderAndInject(t *testing.T) {
 	}
 	conf := "server {\n    listen 443 ssl;\n    location / { return 200; }\n}\n"
 	out := string(injectProvinceChecksBytes([]byte(conf), ports, map[int]bool{443: true}, nil))
-	if !strings.Contains(out, "if ($fanout_allow_443 = 0) { return 403; }") {
-		t.Errorf("或模式注入应判合并变量:\n%s", out)
+	if !strings.Contains(out, "if ($fanout_gate_443 = 0) { return 403; }") {
+		t.Errorf("注入应判门变量:\n%s", out)
 	}
-	out = string(injectProvinceChecksBytes([]byte(conf), ports, nil, nil))
-	if !strings.Contains(out, "if ($fanout_prov_443 = 0) { return 403; }") {
-		t.Errorf("与模式注入应判地区变量:\n%s", out)
+	geoOr, _, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, nil, map[int]bool{443: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(geoOr, `map "$fanout_exempt_uri:$fanout_allow_443:1" $fanout_gate_443`) {
+		t.Errorf("或模式门变量应看合并变量:\n%s", geoOr)
+	}
+	geoAnd, _, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(geoAnd, `map "$fanout_exempt_uri:$fanout_prov_443:1" $fanout_gate_443`) {
+		t.Errorf("与模式门变量应看地区变量:\n%s", geoAnd)
 	}
 	// 仅 IPv4 / 仅 CDN 来源变量
 	geo, _, err = renderNginxProvinceGeo(ports, provinceDBCurrent(),

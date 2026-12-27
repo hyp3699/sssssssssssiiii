@@ -403,6 +403,18 @@ func saveCloudflareRanges(v4, v6 []string) error {
 		if err := ensureNginxRealIP(); err != nil {
 			log.Printf("CF 段更新后刷新 nginx 真实 IP 还原配置失败: %v", err)
 		}
+		// 判定 geo 的可信对端段、stream/http 来源段、特定 IP 端口防火墙
+		// 「特定 IP ∪ CF 段」都跟着刷新。
+		if len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0 {
+			if err := syncNginxProvince(); err != nil {
+				log.Printf("CF 段更新后重建 nginx 层判定失败: %v", err)
+			}
+		}
+		for port, ips := range nginxCustomPorts() {
+			if err := ensureNginxCustomFirewall(port, ips); err != nil {
+				log.Printf("CF 段更新后刷新端口 %d 防火墙放行失败: %v", port, err)
+			}
+		}
 	}()
 	return nil
 }

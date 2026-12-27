@@ -23,7 +23,7 @@ func TestSNIBackendRecognizedAs443(t *testing.T) {
 	}
 	out, injected := injectProvinceChecks([]byte(sniBackendSite),
 		map[int][]string{443: {"上海"}}, nil, map[int]bool{443: true})
-	if !injected[443] || !strings.Contains(string(out), "if ($fanout_prov_443 = 0) { return 403; }") {
+	if !injected[443] || !strings.Contains(string(out), "if ($fanout_gate_443 = 0) { return 403; }") {
 		t.Fatalf("判定应注入 SNI 后端块:\n%s", out)
 	}
 }
@@ -68,7 +68,7 @@ func TestNginxSiteFilesOnlyConf(t *testing.T) {
 func TestNginxServerBlocksSpacingForms(t *testing.T) {
 	multi := "server  {\n    listen 8443 ssl;\n    location / { return 200; }\n}\n"
 	out, injected := injectProvinceChecks([]byte(multi), map[int][]string{8443: {"上海"}}, nil, nil)
-	if !injected[8443] || !strings.Contains(string(out), "fanout_prov_8443") {
+	if !injected[8443] || !strings.Contains(string(out), "fanout_gate_8443") {
 		t.Fatalf("多空格 server 块应注入:\n%s", out)
 	}
 	single := "server { listen 8443 ssl; location / { return 200; } }\n"
@@ -116,25 +116,41 @@ func TestUDPRetainedDropScript(t *testing.T) {
 	}
 }
 
-// P1-2：旧 nft 特定 IP 规则（ScriptManaged）迁移为 nginx 判定。
+// P1-2：旧 nft 特定 IP 规则（ScriptManaged）迁移为 nginx 判定——v1.9.9
+// 起只迁确有 CDN 回源的端口、只迁一次，防火墙保留「特定 IP ∪ CF 段」。
 func TestMigrateOldCustomIPRule(t *testing.T) {
 	chain := "\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\"\n"
 	chainA := "\t\tip saddr 1.2.3.4 tcp dport 443 accept comment \"ScriptManaged\" # handle 7\n"
 	lp, fake := setupFwTest(t, chain, chainA)
 	site := filepath.Join(lp.NginxConfDir, "panel.conf")
-	if err := os.WriteFile(site, []byte(sniBackendSite), 0644); err != nil {
+	if err := os.WriteFile(site, []byte(strings.Replace(sniBackendSite, "    location", "    server_name panel.example.com;\n    location", 1)), 0644); err != nil {
 		t.Fatal(err)
 	}
+	oldLookup := lookupHostIPs
+	lookupHostIPs = func(name string) []string {
+		if name == "panel.example.com" {
+			return []string{"104.16.1.1"} // 小黄云
+		}
+		return nil
+	}
+	t.Cleanup(func() { lookupHostIPs = oldLookup })
 	migrateNginxPortLimits()
 	if ips := portCustomIPsOf(443); len(ips) != 1 || ips[0] != "1.2.3.4" {
 		t.Fatalf("应迁移到 port_custom_ips，实际 %v", ips)
 	}
-	if !fake.has("nft add rule inet filter script_input tcp dport 443 accept") {
-		t.Errorf("防火墙应改不限制放行: %v", fake.calls)
+	if fake.has("nft add rule inet filter script_input tcp dport 443 accept") {
+		t.Errorf("防火墙不应改成不限制放行: %v", fake.calls)
+	}
+	if !fake.has("nft add rule inet filter script_input ip saddr 1.2.3.4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr 104.16.0.0/13 tcp dport 443 accept") {
+		t.Errorf("防火墙应保留特定 IP ∪ CF 段: %v", fake.calls)
 	}
 	blob, _ := os.ReadFile(site)
-	if !strings.Contains(string(blob), "fanout_custom_443") {
+	if !strings.Contains(string(blob), "fanout_gate_443") {
 		t.Errorf("判定应注入 SNI 后端块:\n%s", blob)
+	}
+	if !pathExists(nginxCustomMigratedMarker()) {
+		t.Fatal("一次性迁移做完应写标记")
 	}
 	// 幂等：再跑不重复迁移
 	migrateNginxPortLimits()

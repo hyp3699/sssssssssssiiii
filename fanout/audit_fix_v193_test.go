@@ -433,12 +433,19 @@ func TestNodeLimitBlockReasonRefreshesEdgeEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &node{Kind: "vless-tcp", Protocol: "vless", Transport: "tcp", Tag: "vless-tcp-1", File: "vless-tcp-1.json"}
+	// 展示路径（列表/详情）只读缓存，不拉 /connections（v1.9.9）
+	if r := nodeLimitBlockReasonFor(n, "设备连接数量"); r != "" {
+		t.Fatalf("展示路径不应主动拉连接表: %q", r)
+	}
+	// 写路径先刷新证据再判
+	refreshNodeEdgeEvidence(n)
 	if r := nodeLimitBlockReasonFor(n, "设备连接数量"); !strings.Contains(r, "Cloudflare 边缘") {
-		t.Fatalf("首次评估应主动刷新 /connections 并识别出边缘来源: %q", r)
+		t.Fatalf("写路径应主动刷新 /connections 并识别出边缘来源: %q", r)
 	}
 	// 没配置 clash_api 时快速跳过不报错
 	_ = os.Remove(lp.MainConfig)
 	resetProxyEdgeSeen()
+	refreshNodeEdgeEvidence(n)
 	if r := nodeLimitBlockReasonFor(n, "设备连接数量"); r != "" {
 		t.Fatalf("没有 clash_api 时不应报错/拦截: %q", r)
 	}

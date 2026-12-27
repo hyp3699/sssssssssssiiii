@@ -1221,7 +1221,8 @@ $('#panelRegionSave').onclick = async e => {
       } else throw err;
     }
     renderPanelRegion(d);
-    toast(provinces.length ? '面板地区限制已保存' : '面板地区限制已关闭');
+    const pw = (d && d.warnings) || [];
+    toast((provinces.length ? '面板地区限制已保存' : '面板地区限制已关闭') + (pw.length ? '；警告：' + pw.join('；') : ''), !!pw.length);
   }catch(err){ toast(err.message, true); }
   btn.disabled = false;
   btn.textContent = '保存地区限制';

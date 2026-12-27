@@ -325,6 +325,7 @@ type revHub struct {
 	m    map[string]*revSess
 	rc   *replayCache
 	lim  *pairLimiter
+	thr  revThrottle
 	onUp func(fp string)
 }
 

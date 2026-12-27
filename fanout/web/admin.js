@@ -1942,7 +1942,9 @@ function bindNodeProvFooter(){
       if(!cur) return;
       const r = await postJSON('/api/nodes/provinces', {file: cur.file, provinces: list});
       if(r.error){ toast(r.error, true); return; }
-      toast((list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭') + (staleWarn ? '；警告：' + staleWarn : ''), !!staleWarn);
+      const nwarns = (r.warnings || []).slice();
+      if(staleWarn) nwarns.unshift(staleWarn);
+      toast((list.length ? ('连接限制已保存：仅 ' + list.join('、')) : '连接限制已关闭') + (nwarns.length ? '；警告：' + nwarns.join('；') : ''), !!nwarns.length);
       if(r.province_db) nodeProvDB = r.province_db;
       if(typeof nodesState !== 'undefined' && r.province_db) nodesState.province_db = r.province_db;
       if(r.province_settings){ nodeProvSettings = r.province_settings; if(typeof nodesState !== 'undefined') nodesState.province_settings = nodeProvSettings; }

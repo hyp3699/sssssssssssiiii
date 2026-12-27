@@ -6,8 +6,9 @@ package main
 // 边缘 IP，判不了真实地区。真实 IP 还原口径：
 //   - 经本机 nginx 可信反代（X-Fanout-Proxy 密钥）进来时，nginx 写的
 //     X-Real-IP 是它看到的对端：对端在 Cloudflare 官方段内（套 CDN 回源）
-//     或是回环（cloudflared 隧道回源到本机 nginx）时，才采信
-//     CF-Connecting-IP 里的真实客户端 IP；
+//     时采信 CF-Connecting-IP 里的真实客户端 IP；对端是回环时只有本机
+//     确有 cloudflared 隧道回源到面板站点端口才采信（v1.9.9，见
+//     tunnel_ports.go），否则按回环豁免；
 //   - 直连 nginx 的对端不在 CF 段也不是回环，CF-Connecting-IP 是客户端
 //     自己带的，一律不认，按 X-Real-IP（真实来源）判定；
 //   - 不经可信反代时用连接来源 IP，对端在 CF 段内才采信 CF 头。
@@ -72,7 +73,7 @@ func panelRealIP(a *Auth, r *http.Request) string {
 	if a != nil && a.trustedProxy(r) {
 		peer := strings.TrimSpace(r.Header.Get("X-Real-IP"))
 		if net.ParseIP(peer) != nil {
-			if cfValid && (isCloudflareEdgeIP(peer) || isLoopbackSourceIP(peer)) {
+			if cfValid && (isCloudflareEdgeIP(peer) || (isLoopbackSourceIP(peer) && panelTunnelTrusted())) {
 				return cfIP
 			}
 			return peer
@@ -85,10 +86,39 @@ func panelRealIP(a *Auth, r *http.Request) string {
 	if cfValid && isCloudflareEdgeIP(host) {
 		return cfIP
 	}
+	// 直连面板端口的回环请求：只有本机确有 cloudflared 隧道回源到面板
+	// 端口时才采信 CF 头；其余回环（本机进程、代理用户经 direct 出站）
+	// 不认 CF 头，按回环豁免——伪造头只会把自己从豁免变成按伪造 IP 判，
+	// 拿不到更多权限，面板登录仍是最后一道门。
+	if cfValid && isLoopbackSourceIP(host) && webSettingsCur.Port > 0 && tunnelTargetsAny(webSettingsCur.Port) {
+		return cfIP
+	}
 	if a != nil {
 		return a.clientIP(r)
 	}
 	return host
+}
+
+// panelTunnelTrusted 经 nginx 反代、对端是回环时能不能采信 CF 头：
+// 本机 cloudflared 隧道回源到面板站点（fanout-panel.conf）服务的端口
+// 才算（v1.9.9；以前回环一律采信，本机任意进程都能带这个头）。
+func panelTunnelTrusted() bool {
+	tp := tunnelTargetPorts()
+	if len(tp) == 0 {
+		return false
+	}
+	blob, err := os.ReadFile(panelNginxConf)
+	if err != nil {
+		return false
+	}
+	for _, blk := range nginxServerBlocks(strings.Split(string(blob), "\n")) {
+		for _, p := range blk.effectivePorts() {
+			if tp[p] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // panelRegionVerdict 判定一个真实 IP 能不能打开面板。
@@ -231,12 +261,14 @@ func apiPanelRegion(a *Auth) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		dbWarn := ""
 		if len(norm) > 0 {
 			// 启用/改省份：已有可用离线库直接保存；从没更新过/库损坏
 			// 才先更新，更新失败不保存（与节点/端口限制同口径）。
 			ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
-			rerr := ensureProvinceDBForSave(ctx)
+			dw, rerr := ensureProvinceDBForSave(ctx)
 			cancel()
+			dbWarn = dw
 			if rerr != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "更新离线库失败，未保存：" + rerr.Error()})
 				return
@@ -265,7 +297,11 @@ func apiPanelRegion(a *Auth) http.HandlerFunc {
 			return
 		}
 		recordOp("面板访问地区", panelRegionOpText(norm, ip), nil)
-		writeJSON(w, http.StatusOK, state())
+		out := state()
+		if dbWarn != "" {
+			out["warnings"] = []string{dbWarn}
+		}
+		writeJSON(w, http.StatusOK, out)
 	}
 }
 

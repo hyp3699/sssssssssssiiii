@@ -771,6 +771,9 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 		if !portHasAcceptRule(port) {
 			return nil, fmt.Errorf("端口 %d 还没放行：请先在「已放行端口」里放行该端口，再设置连接地区限制", port)
 		}
+		if err := streamJudgeNotReadyErr(port); err != nil {
+			return nil, err
+		}
 		db := provinceDBCurrent()
 		if _, _, err := provinceRangesToCIDRs(db, norm); err != nil {
 			return nil, err
@@ -993,10 +996,16 @@ func portProvinceKernelInSync() bool {
 
 // maybeReconcilePortProvinceNft 分钟对账：状态与内核不一致才全量重建。
 func maybeReconcilePortProvinceNft() {
+	// server 级真实 IP 注入自愈（脚本重写面板站点会冲掉注入；没变不动）
+	if nginxInstalled() {
+		if err := ensureNginxRealIP(); err != nil {
+			log.Printf("nginx 真实 IP 还原对账失败: %v", err)
+		}
+	}
 	migrateNginxPortLimits()
 	// nginx 判定对账：有 nginx 判定端口，或状态被外部清除后还留着
 	// 或模式地区 accept 残留时同步自愈。
-	needNginxSync := len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0
+	needNginxSync := len(nginxProvincePorts()) > 0 || len(nginxCustomPorts()) > 0 || streamLimitResidual()
 	if !needNginxSync {
 		for _, port := range orRegionAcceptPorts() {
 			if len(portAllowedProvincesOf(port)) == 0 {
@@ -1010,13 +1019,12 @@ func maybeReconcilePortProvinceNft() {
 			log.Printf("端口地区限制 nginx 判定对账失败: %v", err)
 		}
 	}
-	// 特定 IP nginx 判定端口的防火墙放行被外部删掉时补回不限制放行
-	// （判定在 nginx 层；放行没了会被拦截默认丢弃，站点打不开）。
-	for port := range nginxCustomPorts() {
-		if haveCmd("nft") && !portHasAcceptRule(port) {
-			if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
-				log.Printf("补回端口 %d 放行规则失败: %v", port, err)
-			}
+	// 特定 IP nginx 判定端口的防火墙 TCP 放行对成「特定 IP ∪ CF 段」：
+	// 被外部删掉时补回、CF 段刷新后跟上、v1.9.6–v1.9.8 改成的不限制放行
+	// 收紧回来（判定在 nginx 层，CF 回源要能进来；其余来源防火墙先挡）。
+	for port, ips := range nginxCustomPorts() {
+		if err := ensureNginxCustomFirewall(port, ips); err != nil {
+			log.Printf("对账端口 %d 特定 IP 防火墙放行失败: %v", port, err)
 		}
 	}
 	if len(portAllowedProvinces()) == 0 && !haveCmd("nft") {
@@ -1107,7 +1115,7 @@ func portProvinceRiskHintWith(port int, process string, tcpIP, udpIP ipRestrict,
 		parts = append(parts, "该端口的 nginx 站点已不存在或未识别：地区/特定 IP 限制判定无处注入、当前未生效，请恢复站点或关闭限制")
 	}
 	if nginxListensOnPort(port) && nginxHasForeignRealIPHeader() {
-		parts = append(parts, "已有别的 real_ip_header 配置，fanout 真实 IP 还原未写入：nginx 层判定可能不准")
+		parts = append(parts, "nginx 主配置或站点里有别的 real_ip_header：nginx 层判定可能不准，请检查")
 	}
 	if strings.Contains(low, "cloudflared") {
 		parts = append(parts, "该端口由 cloudflared 隧道进程监听：隧道流量来源是本机回环（豁免不判定），连接地区限制对经隧道进来的连接不起作用")
@@ -1267,12 +1275,15 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		// 已有可用离线库直接保存；从没更新过/库损坏才先更新，失败不保存
-		// （与节点/面板地区限制同口径；清空关闭不依赖离线库）。
+		// 已有完整可用离线库直接保存；从没更新过/库损坏/缺 IPv6/过期才
+		// 先更新，更新失败且无可用库不保存（与节点/面板地区限制同口径；
+		// 清空关闭不依赖离线库）。
+		dbWarn := ""
 		if len(in.Provinces) > 0 {
 			ctx, cancel := context.WithTimeout(r.Context(), 330*time.Second)
-			rerr := ensureProvinceDBForSave(ctx)
+			dw, rerr := ensureProvinceDBForSave(ctx)
 			cancel()
+			dbWarn = dw
 			if rerr != nil {
 				recordOp("端口连接地区限制", fmt.Sprintf("端口 %d", in.Port), rerr)
 				writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -1283,6 +1294,9 @@ func apiFirewallProvinces(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		warnings, err := setPortProvinces(in.Port, in.Provinces)
+		if dbWarn != "" {
+			warnings = append([]string{dbWarn}, warnings...)
+		}
 		detail := fmt.Sprintf("端口 %d", in.Port)
 		if err == nil {
 			if norm := portAllowedProvincesOf(in.Port); len(norm) > 0 {

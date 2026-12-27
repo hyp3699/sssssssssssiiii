@@ -1,30 +1,29 @@
 package main
 
-// nginx 真实 IP 还原 + nginx 层端口地区判定（v1.9.4）。
+// nginx 层端口地区/特定 IP 判定（v1.9.4 起；v1.9.9 重整）。
 //
-// 真实 IP 还原：一份 http 级配置 conf.d/fanout-real-ip.conf，面板生成的
-// 全部 http 站点（面板站、订阅站、偷自己伪装站、WARP 订阅站、反代站）
-// 都继承：set_real_ip_from 只填 Cloudflare 官方回源段（与 CDN 节点
-// trusted_source_peers 同一份数据，段刷新后本文件跟着重写），
-// real_ip_header CF-Connecting-IP。只信任 CF 段来源：直连伪造
-// CF-Connecting-IP 不认，$remote_addr 仍是真实来源。CF-Connecting-IP
-// 是单个 IP，real_ip_recursive 不需要（那是给 XFF 链的）。
-// 不覆盖的：stream/SNI 分流（stream 上下文，PROXY protocol 路径不动）、
-// SNI 后端 server 块（自带 real_ip_header proxy_protocol + 回环
-// set_real_ip_from，server 级定义覆盖 http 级继承）、cloudflared 隧道
-// 回源（对端回环不在 CF 段，不还原，面板层按回环规则采信 CF 头）。
-// 已有用户自己的 real_ip_header 配置时不写，免得重复指令让 nginx 起不来。
+// 真实 IP 还原 v1.9.9 起改 server 级、只进 fanout 自己的站点，见
+// nginx_realip_server.go（以前的 http 级 conf.d/fanout-real-ip.conf
+// 会影响用户站点，启动时删掉）。
 //
-// nginx 层端口地区判定：端口上是 nginx http 站点时，地区限制改走
-// nginx 判定（geo 按还原后的 $remote_addr 查省份 CIDR，不在允许省份
-// return 403），套 CDN 也能判；非 nginx 端口保持 nftables 判定。
+// nginx 层判定：端口上是 nginx http 站点时，地区/特定 IP 限制走 nginx
+// 判定（geo 按真实客户端 IP 查省份 CIDR / 特定 IP），套 CDN 也能判；
+// 非 nginx 端口保持 nftables 判定。真实客户端 IP 只在原始对端是 CF
+// 官方段时采信 CF-Connecting-IP；回环对端只对本机确有 cloudflared
+// 隧道回源的端口采信（tunnel_ports.go），其余回环按豁免段处理。
+// 每个端口合成一个门变量 $fanout_gate_<端口>（与/或组合、判定豁免
+// 路径 /_fo/rev、/sub-json/、/sub-warp/、/.well-known/acme-challenge/
+// 都在 geo 文件里算好），判定行只有一句 if。443 SNI 分流时不经 http
+// 层的 Reality/无 SNI 分支在 stream 层判（stream_limit.go）。
 // geo 配置 conf.d/fanout-province-geo.conf 由离线库生成，判定行以
-// 标记块注入监听该端口的 server 块。保存/清除/离线库刷新都会重新
-// 生成，nginx -t 校验失败回滚全部文件。
+// 标记块注入监听该端口的 server 块。保存/清除/离线库刷新/CF 段刷新
+// 都会重新生成，nginx -t 校验失败回滚全部文件。
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -33,98 +32,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 var nginxRealIPMu sync.Mutex
 
+// nginxRealIPConfPath 旧版（v1.9.4–v1.9.8）http 级真实 IP 还原配置的路径。
+// v1.9.9 起改 server 级片段（见 nginx_realip_server.go），启动时把我们
+// 写的这份删掉，免得影响用户自己的站点。
 func nginxRealIPConfPath() string {
 	return filepath.Join(panelPaths().NginxConfDir, "fanout-real-ip.conf")
 }
 
 func nginxProvinceGeoConfPath() string {
 	return filepath.Join(panelPaths().NginxConfDir, "fanout-province-geo.conf")
-}
-
-// renderNginxRealIPConf 生成 http 级 real_ip 配置（只认合法 CIDR）。
-func renderNginxRealIPConf(ranges []string) string {
-	var b strings.Builder
-	b.WriteString("# fanout 生成：Cloudflare 回源真实 IP 还原，只信任 CF 官方段来源。\n")
-	b.WriteString("# 直连伪造 CF-Connecting-IP 不认。段随面板 CF 段同步刷新，勿手改。\n")
-	seen := map[string]bool{}
-	for _, s := range ranges {
-		s = strings.TrimSpace(s)
-		p, err := netip.ParsePrefix(s)
-		if err != nil || seen[s] {
-			continue
-		}
-		seen[s] = true
-		fmt.Fprintf(&b, "set_real_ip_from %s;\n", p.Masked().String())
-	}
-	b.WriteString("real_ip_header CF-Connecting-IP;\n")
-	return b.String()
-}
-
-// nginxHasForeignRealIPHeader 已有别的配置文件写了 real_ip_header
-// （用户自己的还原配置）：再写一份会重复指令、nginx 起不来，跳过。
-func nginxHasForeignRealIPHeader() bool {
-	ours := nginxRealIPConfPath()
-	for _, path := range nginxSiteFilesAll() {
-		if canonicalNginxPath(path) == canonicalNginxPath(ours) {
-			continue
-		}
-		blob, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		for _, ln := range strings.Split(string(blob), "\n") {
-			t := strings.TrimSpace(ln)
-			if strings.HasPrefix(t, "#") {
-				continue
-			}
-			if strings.HasPrefix(t, "real_ip_header ") || strings.HasPrefix(t, "real_ip_header\t") {
-				// SNI 后端块的 proxy_protocol 是 server 级覆盖，不冲突
-				if strings.Contains(t, "proxy_protocol") {
-					continue
-				}
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ensureNginxRealIP 写/刷新 real_ip 配置并 reload；内容没变不动，
-// nginx -t 不过回滚。没装 nginx 或已有用户配置时静默跳过。
-func ensureNginxRealIP() error {
-	if !nginxInstalled() {
-		return nil
-	}
-	nginxRealIPMu.Lock()
-	defer nginxRealIPMu.Unlock()
-	return ensureNginxRealIPLocked()
-}
-
-func ensureNginxRealIPLocked() error {
-	if nginxHasForeignRealIPHeader() {
-		log.Printf("已有 real_ip_header 配置，跳过 fanout 真实 IP 还原配置")
-		return nil
-	}
-	path := nginxRealIPConfPath()
-	want := renderNginxRealIPConf(cloudflareTrustedPeers())
-	if blob, err := os.ReadFile(path); err == nil && string(blob) == want {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	if err := writeVerified(path, []byte(want), 0644, nginxTest); err != nil {
-		return fmt.Errorf("真实 IP 还原配置未通过 nginx -t，已回滚: %w", err)
-	}
-	if err := nginxReloadTested(); err != nil {
-		return err
-	}
-	log.Printf("nginx 真实 IP 还原配置已更新（%s）", path)
-	return nil
 }
 
 // nginxSiteFilesAll 全部可能含 http server 块的站点文件。
@@ -345,7 +266,7 @@ func customGeoVar(port int) string   { return "fanout_custom_" + strconv.Itoa(po
 
 // nginxCustomPorts nginx 网页端口的「特定 IP」限制（状态
 // port_custom_ips）：套 CDN 时防火墙看到边缘 IP，特定 IP 只能在
-// nginx 层按还原的真实 IP 判定，防火墙只留不限制放行。
+// nginx 层按还原的真实 IP 判定，防火墙只放「特定 IP ∪ CF 段」（v1.9.9）。
 func nginxCustomPorts() map[int][]string {
 	out := map[int][]string{}
 	for ps, ips := range loadUserLimits().PortCustomIPs {
@@ -493,12 +414,33 @@ func renderSourceGeo(b *strings.Builder, port int, r ipRestrict) {
 		provinceGeoVar(port), sourceGeoVar(port), allowGeoVar(port))
 }
 
-// renderNginxProvinceGeo 生成 geo 配置：每个 nginx 判定端口一个变量，
-// 允许省份 CIDR 与豁免段（回环/私网/链路本地）=1，其余 default 0。
-// orSrc 里的端口是或模式双设，另加来源变量与或合并变量。custom 是
-// nginx 端口特定 IP 限制，按还原的真实 IP 判定（豁免段同样放行，
-// 本机/内网管理不锁死）；与地区双设且或模式时或合并看 custom 变量。
+func gateGeoVar(port int) string { return "fanout_gate_" + strconv.Itoa(port) }
+
+// nginxJudgeExemptURIs nginx 层判定豁免的路径（与面板层豁免同口径）：
+// 子机反向连接 /_fo/rev（门签名 + mTLS 自带认证）、订阅拉取
+// /sub-json/、/sub-warp/（拉订阅的客户端在哪都能更新）、证书续期
+// HTTP-01 /.well-known/acme-challenge/（CA 验证机在境外）。按规范化后
+// 的 $uri 匹配（已解码、合并斜杠），不认原始 $request_uri。
+var nginxJudgeExemptURIs = []string{
+	`~^/_fo/rev(/|$)`,
+	`~^/sub-json/`,
+	`~^/sub-warp/`,
+	`~^/\.well-known/acme-challenge/`,
+}
+
+// renderNginxProvinceGeo 同 renderNginxProvinceGeoT，没有隧道回源端口。
 func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool) (string, []string, error) {
+	return renderNginxProvinceGeoT(ports, db, orSrc, custom, orPorts, nil)
+}
+
+// renderNginxProvinceGeoT 生成 geo 配置：每个 nginx 判定端口一个地区
+// 变量（允许省份 CIDR 与豁免段=1）、可选特定 IP 变量与或合并变量，
+// 最后合成一个门变量 $fanout_gate_<端口>（判定豁免路径直接放行），
+// 判定行只看门变量。orSrc 里的端口是或模式双设，另加来源变量；
+// custom 是 nginx 端口特定 IP 限制，按还原的真实 IP 判定（豁免段同样
+// 放行，本机/内网管理不锁死）。tunnel 是本机 cloudflared 隧道回源的
+// 端口：只有这些端口的回环对端才采信 CF-Connecting-IP。
+func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool, tunnel map[int]bool) (string, []string, error) {
 	if len(ports) == 0 && len(custom) == 0 {
 		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil, nil
 	}
@@ -515,14 +457,22 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 		keys = append(keys, p)
 	}
 	sort.Ints(keys)
+	anyTunnel := false
+	for _, p := range keys {
+		if tunnel[p] {
+			anyTunnel = true
+		}
+	}
 	var b strings.Builder
 	b.WriteString("# fanout 生成：端口地区限制（nginx 判定），按还原后的真实 IP 查省份。勿手改。\n")
-	// 判定用真实客户端 IP $fanout_client_ip：对端在 CF 官方段（SNI
-	// 后端还原出的边缘 IP）或回环（cloudflared 隧道回源）时采信
-	// CF-Connecting-IP，其余用 $remote_addr（直连真实来源、或直连
-	// nginx 时 real_ip 已还原的客户端 IP）。直连伪造 CF 头对端不在
-	// 可信段，不认。来源判定用原始对端 $fanout_peer_ip。
-	b.WriteString("geo $remote_addr $fanout_peer_trusted {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n")
+	// 判定用真实客户端 IP $fanout_client_ip：对端在 CF 官方段（直连
+	// CF 回源、SNI 后端经 PROXY 头还原出的边缘 IP）时采信
+	// CF-Connecting-IP，其余用 $remote_addr。直连伪造 CF 头对端不在
+	// 可信段，不认。回环对端只在本机确有 cloudflared 隧道回源到该端口
+	// 时采信（$fanout_client_ip_tun），否则按回环本身（豁免段）处理：
+	// 本机进程/代理用户经 direct 出站连回环带的 CF 头不认。
+	// 来源判定用原始对端 $fanout_peer_ip。
+	b.WriteString("geo $remote_addr $fanout_peer_trusted {\n    default 0;\n")
 	seenCF := map[string]bool{}
 	for _, cidr := range cloudflareTrustedPeers() {
 		if seenCF[cidr] || !validIPOrCIDR(cidr) {
@@ -533,10 +483,25 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 	}
 	b.WriteString("}\n")
 	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $remote_addr;\n}\n")
+	if anyTunnel {
+		b.WriteString("geo $remote_addr $fanout_peer_lo {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n}\n")
+		b.WriteString("map \"$fanout_peer_trusted$fanout_peer_lo:$http_cf_connecting_ip\" $fanout_client_ip_tun {\n    \"~^(10|01):(.+)$\" $2;\n    default $remote_addr;\n}\n")
+	}
 	b.WriteString("map $realip_remote_addr $fanout_peer_ip {\n    \"\" $remote_addr;\n    \"~^127\\.\" $remote_addr;\n    \"~^::1$\" $remote_addr;\n    default $realip_remote_addr;\n}\n")
+	b.WriteString("map $uri $fanout_exempt_uri {\n    default 0;\n")
+	for _, re := range nginxJudgeExemptURIs {
+		fmt.Fprintf(&b, "    \"%s\" 1;\n", re)
+	}
+	b.WriteString("}\n")
 	for _, port := range keys {
-		if provs, ok := ports[port]; ok {
-			v4, v6, err := provinceRangesToCIDRs(db, provs)
+		clientVar := "fanout_client_ip"
+		if tunnel[port] {
+			clientVar = "fanout_client_ip_tun"
+		}
+		_, hasProv := ports[port]
+		_, hasCustom := custom[port]
+		if hasProv {
+			v4, v6, err := provinceRangesToCIDRs(db, ports[port])
 			if err != nil {
 				return "", nil, err
 			}
@@ -549,16 +514,16 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 			if len(v6) == 0 {
 				warnings = append(warnings, "所选省份在离线分省库里没有 IPv6 段（或离线库还没有 IPv6 表）：IPv6 来源将被全部拒绝（回环/私网除外），请先点「更新离线库」")
 			}
-			fmt.Fprintf(&b, "geo $fanout_client_ip $%s {\n    default 0;\n", provinceGeoVar(port))
+			fmt.Fprintf(&b, "geo $%s $%s {\n    default 0;\n", clientVar, provinceGeoVar(port))
 			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), append(v4, v6...)...) {
 				fmt.Fprintf(&b, "    %s 1;\n", cidr)
 			}
 			b.WriteString("}\n")
 		}
-		if ips, ok := custom[port]; ok {
-			fmt.Fprintf(&b, "geo $fanout_client_ip $%s {\n    default 0;\n", customGeoVar(port))
+		if hasCustom {
+			fmt.Fprintf(&b, "geo $%s $%s {\n    default 0;\n", clientVar, customGeoVar(port))
 			seen := map[string]bool{}
-			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), ips...) {
+			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), custom[port]...) {
 				if seen[cidr] || !validIPOrCIDR(cidr) {
 					continue
 				}
@@ -566,7 +531,7 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 				fmt.Fprintf(&b, "    %s 1;\n", cidr)
 			}
 			b.WriteString("}\n")
-			if _, hasProv := ports[port]; hasProv && orPorts[port] {
+			if hasProv && orPorts[port] {
 				fmt.Fprintf(&b, "map \"$%s:$%s\" $%s {\n    \"0:0\" 0;\n    default 1;\n}\n",
 					provinceGeoVar(port), customGeoVar(port), allowGeoVar(port))
 			}
@@ -574,6 +539,18 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 		if r, ok := orSrc[port]; ok {
 			renderSourceGeo(&b, port, r)
 		}
+		c1, c2 := "1", "1"
+		if hasProv {
+			c1 = "$" + provinceGeoVar(port)
+			if orPorts[port] {
+				c1 = "$" + allowGeoVar(port)
+			}
+		}
+		if hasCustom && !orPorts[port] {
+			c2 = "$" + customGeoVar(port)
+		}
+		fmt.Fprintf(&b, "map \"$fanout_exempt_uri:%s:%s\" $%s {\n    \"~^1:\" 1;\n    \"0:1:1\" 1;\n    default 0;\n}\n",
+			c1, c2, gateGeoVar(port))
 	}
 	return b.String(), warnings, nil
 }
@@ -606,11 +583,11 @@ func stripProvinceInjections(lines []string) []string {
 	return out
 }
 
-// injectProvinceChecks 给服务 ports 中端口的 server 块注入判定行
-// （先剥旧注入再按当前 ports 注入，幂等；SNI 后端块按对外 443 注入）。
-// orPorts 里的端口是或模式双设，判定行看或合并变量（地区与来源都
-// 为 0 才 403）；customPorts 是 nginx 特定 IP 判定端口，与模式另加
-// 一条 custom 判定行。返回新内容与实际注入到的端口集合。
+// injectProvinceChecks 给服务 ports（地区）或 customPorts（特定 IP）中
+// 端口的 server 块注入判定行（先剥旧注入再按当前状态注入，幂等；
+// SNI 后端块按对外 443 注入）。判定行只看门变量 $fanout_gate_<端口>
+// （与/或组合、豁免路径都已在 geo 文件里合成），orPorts 只为兼容
+// 旧调用保留。返回新内容与实际注入到的端口集合。
 func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) ([]byte, map[int]bool) {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
@@ -625,20 +602,9 @@ func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]b
 			if (hasProv || customPorts[p]) && !seen[p] {
 				seen[p] = true
 				injected[p] = true
-				inject = append(inject, "    "+provinceInjectBegin(p))
-				if hasProv {
-					varName := provinceGeoVar(p)
-					if orPorts[p] {
-						varName = allowGeoVar(p)
-					}
-					inject = append(inject,
-						fmt.Sprintf("    if ($%s = 0) { return 403; }", varName))
-				}
-				if customPorts[p] && !orPorts[p] {
-					inject = append(inject,
-						fmt.Sprintf("    if ($%s = 0) { return 403; }", customGeoVar(p)))
-				}
-				inject = append(inject, "    "+provinceInjectEnd(p))
+				inject = append(inject, "    "+provinceInjectBegin(p),
+					fmt.Sprintf("    if ($%s = 0) { return 403; }", gateGeoVar(p)),
+					"    "+provinceInjectEnd(p))
 			}
 		}
 		if len(inject) == 0 {
@@ -712,12 +678,39 @@ func syncNginxProvinceLocked() ([]string, error) {
 	for p := range custom {
 		customPorts[p] = true
 	}
-	geoWant, warnings, err := renderNginxProvinceGeo(ports, provinceDBCurrent(), orSrc, custom, orPorts)
+	tunnel := map[int]bool{}
+	for p := range tunnelTargetPorts() {
+		if _, ok := ports[p]; ok {
+			tunnel[p] = true
+		} else if _, ok := custom[p]; ok {
+			tunnel[p] = true
+		}
+	}
+	geoWant, warnings, err := renderNginxProvinceGeoT(ports, provinceDBCurrent(), orSrc, custom, orPorts, tunnel)
 	if err != nil {
 		return nil, err
 	}
+	// 443 SNI 分流的 stream 层判定（偷自己 Reality / 无 SNI 分支）。
+	streamText, streamOn := streamSNIActive()
+	streamWant := ""
+	if streamOn && streamJudgeInstalled(streamText) {
+		sw, serr := renderStreamLimitCurrent()
+		if serr != nil {
+			return nil, serr
+		}
+		streamWant = sw
+	} else if streamOn && streamConfHasJudgedBranches(streamText) {
+		// 保存入口已先拦（streamJudgeNotReadyErr）；这里只可能是分流
+		// 配置被外部改回旧形态，不因此挡住其他端口的同步，明说即可。
+		_, has443Prov := ports[streamJudgePort]
+		_, has443Custom := custom[streamJudgePort]
+		if has443Prov || has443Custom {
+			warnings = append(warnings, errStreamJudgeNotReady.Error())
+			log.Printf("%v", errStreamJudgeNotReady)
+		}
+	}
 	if (len(ports) > 0 || len(custom) > 0) && nginxHasForeignRealIPHeader() {
-		warnings = append(warnings, "已有别的 real_ip_header 配置，fanout 真实 IP 还原未写入：nginx 层判定可能不准，请检查该配置是否正确还原 CF-Connecting-IP")
+		warnings = append(warnings, "nginx 主配置或站点里有别的 real_ip_header：fanout 判定按原始对端是否在 CF 段采信 CF-Connecting-IP，那份配置若把来源改成别的头，判定可能不准，请检查")
 	}
 	type change struct {
 		path string
@@ -749,13 +742,24 @@ func syncNginxProvinceLocked() ([]string, error) {
 		changed = append(changed, change{path, old, had})
 		return nil
 	}
-	// 先确保 real_ip 在（判定靠它还原），再 geo 与注入
+	// 先刷新 server 级真实 IP 还原（只影响 fanout 自己的站点）。失败只
+	// 记警告不挡判定：geo 判定按原始对端是否在 CF 段决定采信
+	// CF-Connecting-IP（$fanout_peer_trusted），不依赖 real_ip 模块。
 	if err := ensureNginxRealIPLocked(); err != nil {
-		return nil, err
+		log.Printf("nginx 真实 IP 还原刷新失败（不影响地区/特定 IP 判定）: %v", err)
+		if len(ports) > 0 || len(custom) > 0 {
+			warnings = append(warnings, "nginx 真实 IP 还原未刷新（"+err.Error()+"）：不影响地区/特定 IP 判定，只影响 fanout 站点日志里的来源 IP")
+		}
 	}
 	if err := apply(nginxProvinceGeoConfPath(), []byte(geoWant)); err != nil {
 		rollback()
 		return nil, err
+	}
+	if streamWant != "" {
+		if err := apply(nginxStreamLimitConfPath(), []byte(streamWant)); err != nil {
+			rollback()
+			return nil, err
+		}
 	}
 	injectedAll := map[int]bool{}
 	for _, path := range nginxSiteFilesAll() {
@@ -838,18 +842,167 @@ func portCustomRuleScriptManaged(port int) bool {
 	return false
 }
 
+// nginxCustomFirewallIPs nginx 网页端口特定 IP 限制的防火墙 TCP 放行
+// 来源：特定 IP ∪ Cloudflare 官方回源段（v1.9.9；以前改成不限制放行，
+// 443 对全网开放，SNI 分流时 Reality/无 SNI 直连完全不受限）。CF 段
+// 进来的回源由 nginx 层按 CF-Connecting-IP 判，其余来源防火墙先挡。
+func nginxCustomFirewallIPs(ips []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, ip := range append(append([]string{}, ips...), cloudflareTrustedPeers()...) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || seen[ip] || !validIPOrCIDR(ip) {
+			continue
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	return out
+}
+
+// nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好「特定 IP ∪ CF 段」。
+func nginxCustomFirewallInSync(port int, ips []string) bool {
+	want := map[string]bool{}
+	for _, ip := range nginxCustomFirewallIPs(ips) {
+		want[ip] = true
+	}
+	for _, ap := range parseAllowedPorts(nftChain("inet filter script_input")) {
+		if ap.Port != port || !ap.TCP {
+			continue
+		}
+		if ap.TCPIP.Mode != ipModeCustom {
+			return false
+		}
+		got := map[string]bool{}
+		for _, ip := range strings.Fields(ap.TCPIP.Detail) {
+			got[ip] = true
+		}
+		if len(got) != len(want) {
+			return false
+		}
+		for ip := range want {
+			if !got[ip] {
+				// nft 可能把 1.2.3.4/32 显示成 1.2.3.4
+				if strings.HasSuffix(ip, "/32") && got[strings.TrimSuffix(ip, "/32")] {
+					continue
+				}
+				if strings.HasSuffix(ip, "/128") && got[strings.TrimSuffix(ip, "/128")] {
+					continue
+				}
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// ensureNginxCustomFirewall 把 nginx 特定 IP 端口的防火墙 TCP 放行对成
+// 「特定 IP ∪ CF 段」（放行被外部删掉时补回、CF 段刷新后跟上）。
+func ensureNginxCustomFirewall(port int, ips []string) error {
+	if !haveCmd("nft") || nginxCustomFirewallInSync(port, ips) {
+		return nil
+	}
+	_, err := allowPortIPSync(port, "tcp", ipModeCustom, nginxCustomFirewallIPs(ips), nil)
+	return err
+}
+
+// nginxCustomMigratedMarker 特定 IP 一次性迁移做完的标记：之后脚本
+// （SSH 菜单）写的 ScriptManaged 白名单按用户意图保持防火墙判定，
+// 不再每分钟被转成 nginx 层判定。
+func nginxCustomMigratedMarker() string {
+	return filepath.Join(panelPaths().UserManagerDir, ".nginx_custom_ip_migrated")
+}
+
+// nginxPortServerNames 服务该端口（含 SNI 分流映射的 443）的 server_name。
+func nginxPortServerNames(port int) []string {
+	seen := map[string]bool{}
+	var out []string
+	nameRe := regexp.MustCompile(`(?:^|[;{]\s*)server_name\s+([^;]+);`)
+	for _, path := range nginxSiteFilesAll() {
+		blob, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(blob), "\n")
+		for _, blk := range nginxServerBlocks(lines) {
+			hit := false
+			for _, p := range blk.effectivePorts() {
+				if p == port {
+					hit = true
+				}
+			}
+			if !hit {
+				continue
+			}
+			for i := blk.start; i <= blk.end && i < len(lines); i++ {
+				for _, m := range nameRe.FindAllStringSubmatch(strings.TrimSpace(lines[i]), -1) {
+					for _, n := range strings.Fields(m[1]) {
+						n = strings.ToLower(strings.Trim(n, "."))
+						if n == "" || n == "_" || strings.ContainsAny(n, "*~$") || seen[n] {
+							continue
+						}
+						seen[n] = true
+						out = append(out, n)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// lookupHostIPs 解析域名（测试可替换）。
+var lookupHostIPs = func(name string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupHost(ctx, name)
+	if err != nil {
+		return nil
+	}
+	return addrs
+}
+
+// portHasCDNSources 该端口实际有 CDN 回源：端口上有开了 CDN 的节点，
+// 或服务该端口的站点域名解析到 Cloudflare 段（小黄云）。只有这种端口
+// 的旧 nft 特定 IP 才需要迁到 nginx 层（不迁 CDN 回源会被防火墙挡）；
+// 没有 CDN 的保持纯防火墙按对端判定。
+func portHasCDNSources(port int) bool {
+	if len(portCDNNodeTags(port)) > 0 {
+		return true
+	}
+	names := nginxPortServerNames(port)
+	if len(names) > 20 {
+		names = names[:20]
+	}
+	for _, n := range names {
+		for _, ip := range lookupHostIPs(n) {
+			if a, err := netip.ParseAddr(ip); err == nil && isCloudflareEdgeIP(a.Unmap().String()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // migrateNginxPortLimits 旧规则迁移（P1-2）：nginx 网页端口（含 SNI
-// 分流 443）上升级前写的 nft 特定 IP / 地区 drop 会挡 CF 回源，
-// 自动转 nginx 层判定：特定 IP 转 port_custom_ips + 防火墙改不限制
-// 放行，地区限制 mode 转 nginx + UDP 保留 nft drop。幂等；失败
-// 记日志且不丢放行（状态回滚、旧规则保留），下次对账重试。
+// 分流 443）上升级前写的 nft 地区 drop 会挡 CF 回源，自动转 nginx 层
+// 判定（地区限制 mode 转 nginx + UDP 保留 nft drop），幂等、每分钟对账。
+// 443 是 SNI 分流且 stream 层判定还没装上时不迁移（Reality/无 SNI 分支
+// 不经 http 层，迁了就没人判），保持 nft 判定。旧 nft 特定 IP 白名单
+// 只做一次性迁移（migrateNginxCustomIPsOnce）。失败记日志且不丢放行
+// （状态回滚、旧规则保留），下次对账重试。
 func migrateNginxPortLimits() {
 	if !nginxInstalled() {
 		return
 	}
 	portProvMu.Lock()
 	defer portProvMu.Unlock()
+	streamOK := streamJudgeReady()
 	for port := range nginxHTTPPorts() {
+		if port == streamJudgePort && !streamOK {
+			continue
+		}
 		if provs := portAllowedProvincesOf(port); len(provs) > 0 && portProvinceModeOf(port) != "nginx" {
 			if err := setPortProvinceStateMode(port, provs, "nginx"); err != nil {
 				log.Printf("端口 %d 地区限制迁移 nginx 判定失败: %v", port, err)
@@ -872,7 +1025,23 @@ func migrateNginxPortLimits() {
 			_ = syncNginxProvince()
 			log.Printf("端口 %d 地区限制已迁移为 nginx 层判定（UDP 保持防火墙判定）", port)
 		}
-		if len(portCustomIPsOf(port)) > 0 || !haveCmd("nft") {
+	}
+	migrateNginxCustomIPsOnce(streamOK)
+}
+
+// migrateNginxCustomIPsOnce 旧 nft 特定 IP 白名单一次性迁移：只迁
+// 面板/脚本写的（ScriptManaged）、端口确有 CDN 回源的；迁移后防火墙
+// 保持「特定 IP ∪ CF 段」，不再改成不限制。做完写标记，以后脚本再写
+// 的白名单不动（尊重用户在 SSH 菜单里的选择）。有端口因 443 stream
+// 判定未就绪或迁移失败而推迟时不写标记，下次对账再试。调用方持
+// portProvMu。
+func migrateNginxCustomIPsOnce(streamOK bool) {
+	if !haveCmd("nft") || pathExists(nginxCustomMigratedMarker()) {
+		return
+	}
+	deferred := false
+	for port := range nginxHTTPPorts() {
+		if len(portCustomIPsOf(port)) > 0 {
 			continue
 		}
 		var ips []string
@@ -884,22 +1053,36 @@ func migrateNginxPortLimits() {
 		if len(ips) == 0 || !portCustomRuleScriptManaged(port) {
 			continue
 		}
+		if port == streamJudgePort && !streamOK {
+			deferred = true // stream 判定装上后再判（期间保持 nft 判定）
+			continue
+		}
+		if !portHasCDNSources(port) {
+			log.Printf("端口 %d 特定 IP 没有 CDN 回源，保持防火墙按对端判定，不迁移", port)
+			continue
+		}
 		if err := setPortCustomIPsState(port, ips); err != nil {
 			log.Printf("端口 %d 特定 IP 迁移失败: %v", port, err)
+			deferred = true
 			continue
 		}
 		if err := syncNginxProvince(); err != nil {
 			_ = setPortCustomIPsState(port, nil)
 			_ = syncNginxProvince()
 			log.Printf("端口 %d 特定 IP 迁移 nginx 判定失败，已回滚: %v", port, err)
+			deferred = true
 			continue
 		}
-		if _, err := allowPortIPSync(port, "tcp", ipModeNone, nil, nil); err != nil {
-			// 状态与 nginx 判定已生效，旧 saddr 规则还在（fail-closed
-			// 不丢放行面）；下次对账 allowPortIPSync 会再试改不限制。
-			log.Printf("端口 %d 特定 IP 已迁移 nginx 判定，但防火墙改不限制放行失败: %v", port, err)
+		if err := ensureNginxCustomFirewall(port, ips); err != nil {
+			// 状态与 nginx 判定已生效，旧 saddr 规则还在（CF 回源暂被挡，
+			// fail-closed 不放大放行面）；分钟对账 ensureNginxCustomFirewall 再试。
+			log.Printf("端口 %d 特定 IP 已迁移 nginx 判定，但防火墙改「特定 IP ∪ CF 段」失败: %v", port, err)
 			continue
 		}
-		log.Printf("端口 %d 特定 IP 已迁移为 nginx 层判定（套 CDN 按真实 IP 判）", port)
+		log.Printf("端口 %d 特定 IP 已迁移为 nginx 层判定（防火墙保留特定 IP ∪ CF 段）", port)
+	}
+	if !deferred {
+		_ = os.MkdirAll(filepath.Dir(nginxCustomMigratedMarker()), 0755)
+		_ = os.WriteFile(nginxCustomMigratedMarker(), []byte("v1.9.9\n"), 0644)
 	}
 }

@@ -975,6 +975,7 @@ func cfTunnelIngress(cr *cfCreds, account, id string) ([]any, error) {
 		return nil, nil
 	}
 	ingress, _ := inner["ingress"].([]any)
+	recordLocalTunnelIngress(id, ingress)
 	return ingress, nil
 }
 
@@ -984,6 +985,7 @@ func cfPutTunnelIngress(cr *cfCreds, account, id string, ingress []any) error {
 		map[string]any{"config": map[string]any{"ingress": ingress}})
 	if err == nil {
 		cfInvalidateTunnelsCache() // 隧道列表带 ingress 域名，路由变了清缓存
+		recordLocalTunnelIngress(id, ingress)
 	}
 	return err
 }

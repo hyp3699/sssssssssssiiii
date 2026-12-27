@@ -32,12 +32,12 @@ func TestRenderCustomIPGeoUsesRealIP(t *testing.T) {
 func TestInjectCustomIPCheckOnly(t *testing.T) {
 	site := "server {\n    listen 443 ssl;\n    server_name x;\n}\n"
 	out := string(injectProvinceChecksBytes([]byte(site), nil, nil, map[int]bool{443: true}))
-	if !strings.Contains(out, "if ($fanout_custom_443 = 0) { return 403; }") {
+	if !strings.Contains(out, "if ($fanout_gate_443 = 0) { return 403; }") {
 		t.Errorf("只设特定 IP 应注入判定行:\n%s", out)
 	}
 	// 清除后注入剥干净
 	out2 := string(injectProvinceChecksBytes([]byte(out), nil, nil, nil))
-	if strings.Contains(out2, "fanout_custom_443") || strings.Contains(out2, "fanout-province-") {
+	if strings.Contains(out2, "fanout_gate_443") || strings.Contains(out2, "fanout-province-") {
 		t.Errorf("清除后不应残留注入:\n%s", out2)
 	}
 }
@@ -65,11 +65,16 @@ func TestSetCustomIPNginxPort(t *testing.T) {
 	if got := portCustomIPsOf(443); len(got) != 1 || got[0] != "1.2.3.4" {
 		t.Errorf("状态未落盘: %v", got)
 	}
-	if fake.has("nft add rule inet filter script_input ip saddr 1.2.3.4 tcp dport 443 accept") {
-		t.Errorf("nginx 端口不应再写防火墙 saddr 规则（CDN 回源会被挡）: %v", fake.calls)
+	// v1.9.9：防火墙只放「特定 IP ∪ CF 段」，不再改成不限制放行
+	if !fake.has("nft add rule inet filter script_input ip saddr 1.2.3.4 tcp dport 443 accept") ||
+		!fake.has("nft add rule inet filter script_input ip saddr 104.16.0.0/13 tcp dport 443 accept") {
+		t.Errorf("nginx 端口防火墙应写特定 IP ∪ CF 段: %v", fake.calls)
+	}
+	if fake.has("nft add rule inet filter script_input tcp dport 443 accept") {
+		t.Errorf("nginx 端口防火墙不应改成不限制放行: %v", fake.calls)
 	}
 	blob, _ := os.ReadFile(site)
-	if !strings.Contains(string(blob), "fanout_custom_443") {
+	if !strings.Contains(string(blob), "fanout_gate_443") {
 		t.Errorf("站点未注入特定 IP 判定:\n%s", blob)
 	}
 	// 列表显示仍是特定 IP
@@ -90,7 +95,7 @@ func TestSetCustomIPNginxPort(t *testing.T) {
 		t.Error("改回不限制后状态应清掉")
 	}
 	blob, _ = os.ReadFile(site)
-	if strings.Contains(string(blob), "fanout_custom_443") {
+	if strings.Contains(string(blob), "fanout_gate_443") {
 		t.Errorf("改回不限制后注入应清掉:\n%s", blob)
 	}
 }
@@ -129,13 +134,20 @@ func TestCustomPlusProvinceCombine(t *testing.T) {
 	if !strings.Contains(geo, "map \"$fanout_prov_443:$fanout_custom_443\" $fanout_allow_443") {
 		t.Errorf("或模式应合并地区与特定 IP:\n%s", geo)
 	}
+	// 门变量：或模式只看合并变量，与模式地区与特定 IP 都要过
+	if !strings.Contains(geo, `map "$fanout_exempt_uri:$fanout_allow_443:1" $fanout_gate_443`) {
+		t.Errorf("或模式门变量应只看合并变量:\n%s", geo)
+	}
+	geo, _, err = renderNginxProvinceGeo(ports, provinceDBCurrent(), nil, custom, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(geo, `map "$fanout_exempt_uri:$fanout_prov_443:$fanout_custom_443" $fanout_gate_443`) {
+		t.Errorf("与模式门变量应两条都看:\n%s", geo)
+	}
 	conf := "server {\n    listen 443 ssl;\n}\n"
 	out := string(injectProvinceChecksBytes([]byte(conf), ports, map[int]bool{443: true}, map[int]bool{443: true}))
-	if !strings.Contains(out, "if ($fanout_allow_443 = 0)") || strings.Contains(out, "if ($fanout_custom_443 = 0)") {
-		t.Errorf("或模式只判合并变量:\n%s", out)
-	}
-	out = string(injectProvinceChecksBytes([]byte(conf), ports, nil, map[int]bool{443: true}))
-	if !strings.Contains(out, "if ($fanout_prov_443 = 0)") || !strings.Contains(out, "if ($fanout_custom_443 = 0)") {
-		t.Errorf("与模式两条都判:\n%s", out)
+	if strings.Count(out, "if ($fanout_gate_443 = 0) { return 403; }") != 1 {
+		t.Errorf("注入只判门变量一条:\n%s", out)
 	}
 }

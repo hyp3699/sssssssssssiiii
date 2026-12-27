@@ -437,6 +437,13 @@ type nginxTextRepl struct {
 // 返回改写后的文本与每条原 listen 的原文（撤分流时逆回去用，顺序与
 // 出现的 443 listen 一致）。没有 443 ssl listen 时原样返回。
 func rewrite443SitesInText(text string, httpsPort int, label string) (string, []string, error) {
+	// 要挪的块先剥掉 server 级真实 IP 注入（与 real_ip_header
+	// proxy_protocol 重复），没有 443 listen 时原样不动。
+	if stripped := stripRealIPFrom443Blocks(text, httpsPort); stripped != text {
+		if parsed, err := parseNginxConf(stripped); err == nil && len(nginxHTTPListens(parsed)) > 0 {
+			text = stripped
+		}
+	}
 	parsed, err := parseNginxConf(text)
 	if err != nil {
 		return "", nil, fmt.Errorf("解析 nginx 配置 %s 失败（%v），不敢自动改，请先修好配置或节点改非 443 端口", label, err)
@@ -918,6 +925,11 @@ func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, realit
 	if wrap {
 		indent = "    "
 	}
+	if withSelfSteal {
+		// 443 stream 层判定（v1.9.9）：判定文件定义 $fanout_stream_allow_443，
+		// 只管无 SNI / 偷自己域名两条不经 http 层的分支。
+		fmt.Fprintf(&b, "%sinclude %s;\n", indent, nginxStreamLimitConfPath())
+	}
 	fmt.Fprintf(&b, "%smap $ssl_preread_server_name $fanout_selfsteal_backend {\n", indent)
 	if withSelfSteal {
 		// 无 SNI（按 IP 直连的扫描）转伪装站。map 里空串要写 ""：
@@ -931,10 +943,28 @@ func buildNginxStreamConf(st selfStealState, withSelfSteal, routeReality, realit
 	}
 	fmt.Fprintf(&b, "%s    default 127.0.0.1:%d;\n", indent, st.HTTPSPort)
 	fmt.Fprintf(&b, "%s}\n", indent)
+	upstreamVar := "$fanout_selfsteal_backend"
+	if withSelfSteal {
+		// 不经 http 层的分支按判定结果放行，不允许的转到全 down 的
+		// upstream：nginx 不发起连接，直接关掉客户端连接。
+		fmt.Fprintf(&b, "%smap $ssl_preread_server_name $%s {\n", indent, streamJudgedVar)
+		fmt.Fprintf(&b, "%s    \"\" 1;\n", indent)
+		fmt.Fprintf(&b, "%s    ~*^%s\\.?$ 1;\n", indent, domainRe)
+		fmt.Fprintf(&b, "%s    default 0;\n", indent)
+		fmt.Fprintf(&b, "%s}\n", indent)
+		fmt.Fprintf(&b, "%smap \"$%s:$%s\" $%s {\n", indent, streamJudgedVar, streamAllowVar, streamUpstreamVar)
+		fmt.Fprintf(&b, "%s    \"1:0\" %s;\n", indent, streamDenyUpstream)
+		fmt.Fprintf(&b, "%s    default $fanout_selfsteal_backend;\n", indent)
+		fmt.Fprintf(&b, "%s}\n", indent)
+		fmt.Fprintf(&b, "%supstream %s {\n", indent, streamDenyUpstream)
+		fmt.Fprintf(&b, "%s    server 127.0.0.1:1 down;\n", indent)
+		fmt.Fprintf(&b, "%s}\n", indent)
+		upstreamVar = "$" + streamUpstreamVar
+	}
 	fmt.Fprintf(&b, "%sserver {\n", indent)
 	fmt.Fprintf(&b, "%s    listen 443;\n", indent)
 	fmt.Fprintf(&b, "%s    listen [::]:443;\n", indent)
-	fmt.Fprintf(&b, "%s    proxy_pass $fanout_selfsteal_backend;\n", indent)
+	fmt.Fprintf(&b, "%s    proxy_pass %s;\n", indent, upstreamVar)
 	fmt.Fprintf(&b, "%s    proxy_protocol on;\n", indent)
 	fmt.Fprintf(&b, "%s    ssl_preread on;\n", indent)
 	fmt.Fprintf(&b, "%s    proxy_connect_timeout 5s;\n", indent)
@@ -1529,6 +1559,14 @@ func prepareNginxSNIForm(st *selfStealState, withSelfSteal, routeReality bool, r
 	}
 	streamPath := nginxStreamConfFile()
 	streamConf := buildNginxStreamConf(*st, withSelfSteal, routeReality, proxyForm, wrap, support.LoadModules)
+	if withSelfSteal {
+		// 分流配置 include 了 stream 判定文件：同一事务带上，include 不落空。
+		if limit, changed := streamLimitForSNIPlan(); changed {
+			plan.Changes = append(plan.Changes, nginxFileChange{
+				Path: nginxStreamLimitConfPath(), Data: []byte(limit), Mode: 0644,
+			})
+		}
+	}
 	oldStream, readErr := os.ReadFile(streamPath)
 	if readErr != nil || string(oldStream) != streamConf {
 		plan.Changes = append(plan.Changes, nginxFileChange{
