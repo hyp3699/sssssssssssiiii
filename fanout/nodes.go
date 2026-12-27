@@ -2247,7 +2247,7 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
-	if err := applySingboxReload(); err != nil {
+	if err := applySingboxReloadSync(); err != nil {
 		// 配置已经写好、check 通过，重载失败不算致命：把原因带回去让界面显示
 		n.Remark = err.Error()
 	}
@@ -2936,6 +2936,42 @@ func isCDNNegated(remark string) bool {
 	return cdnNegRe.MatchString(l)
 }
 
+// cdnLinkDomain 判断一行分享链接是不是 CDN 变体行（与 nodeCDNDomains 同一套
+// 口径：非 vmess 看 fragment 备注，vmess 解 base64 看 ps），是就返回它的 CDN
+// 域名（sni 优先，为空退回 host；多 host 取第一个）。enableCDN 去重旧行、
+// disableCDN 删除对应行与 nodeCDNDomains 共用它，避免备注写法/ vmess 编码
+// 让「关掉 CDN 却删不掉链接行」。
+func cdnLinkDomain(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ""
+	}
+	var dom string
+	if strings.HasPrefix(line, "vmess://") {
+		if vm, ok := decodeVmess(line); ok {
+			if ps, _ := vm["ps"].(string); isCDNRemark(ps) {
+				dom, _ = vm["sni"].(string)
+				if strings.TrimSpace(dom) == "" {
+					dom, _ = vm["host"].(string)
+				}
+			}
+		}
+	} else if isCDNRemark(fragmentOf(line)) {
+		dom = queryValue(line, "sni")
+		if strings.TrimSpace(dom) == "" {
+			dom = queryValue(line, "host")
+		}
+	}
+	if u, err := unescapePath(dom); err == nil {
+		dom = u
+	}
+	// host 可能写成逗号分隔多个（ws 多 Host），取第一个。
+	if i := strings.IndexByte(dom, ','); i >= 0 {
+		dom = dom[:i]
+	}
+	return strings.TrimSpace(dom)
+}
+
 // nodeCDNDomains 找 CDN 链接行里的域名（与脚本 get_inbound_cdn_domain 一致，
 // 但备注认得更宽，见 isCDNRemark）。域名取 sni；sni 为空（Cloudflare 非 TLS
 // 端口 80/8080/2052… 的 security=none 链接只带 host=）退回 host 参数，vmess
@@ -2944,33 +2980,7 @@ func nodeCDNDomains(n *node) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, line := range n.Links {
-		if !strings.Contains(strings.ToLower(line), "cdn") && !strings.HasPrefix(line, "vmess://") {
-			continue
-		}
-		var dom string
-		if strings.HasPrefix(line, "vmess://") {
-			if vm, ok := decodeVmess(line); ok {
-				if ps, _ := vm["ps"].(string); isCDNRemark(ps) {
-					dom, _ = vm["sni"].(string)
-					if strings.TrimSpace(dom) == "" {
-						dom, _ = vm["host"].(string)
-					}
-				}
-			}
-		} else if isCDNRemark(fragmentOf(line)) {
-			dom = queryValue(line, "sni")
-			if strings.TrimSpace(dom) == "" {
-				dom = queryValue(line, "host")
-			}
-		}
-		if u, err := unescapePath(dom); err == nil {
-			dom = u
-		}
-		// host 可能写成逗号分隔多个（ws 多 Host），取第一个。
-		if i := strings.IndexByte(dom, ','); i >= 0 {
-			dom = dom[:i]
-		}
-		dom = strings.TrimSpace(dom)
+		dom := cdnLinkDomain(line)
 		if dom != "" && !seen[dom] {
 			seen[dom] = true
 			out = append(out, dom)

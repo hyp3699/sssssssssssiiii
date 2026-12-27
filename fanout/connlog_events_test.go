@@ -221,10 +221,10 @@ func TestConnLogSummary(t *testing.T) {
 		sum.Counts["到期"] != 1 || sum.Counts["丢弃"] != 0 || sum.DropPkts != 15 {
 		t.Fatalf("计数: %+v drop=%d", sum.Counts, sum.DropPkts)
 	}
-	if len(sum.TopIPs) != 3 || sum.TopIPs[0].IP != "1.1.1.1" || sum.TopIPs[0].Count != 3 || sum.TopIPs[0].Place != "境外" {
+	if len(sum.TopIPs) != 3 || sum.TopIPs[0].IP != "1.1.1.1" || sum.TopIPs[0].Count != 4 || sum.TopIPs[0].Place != "境外" {
 		t.Fatalf("来源 IP 排行: %+v", sum.TopIPs)
 	}
-	if sum.Places[0].Place != "境外" || sum.Places[0].Count != 4 || sum.Places[1].Place != "江苏" {
+	if sum.Places[0].Place != "境外" || sum.Places[0].Count != 5 || sum.Places[1].Place != "江苏" || sum.Places[1].Count != 1 {
 		t.Fatalf("来源地: %+v", sum.Places)
 	}
 	// 接口
@@ -251,5 +251,34 @@ func TestConnLogSummary(t *testing.T) {
 	sum, _ = connLogSummarize([]string{p443, connLogDenyPath(p443)}, now)
 	if len(sum.TopIPs) != 10 || sum.Counts["连接"] != 15 {
 		t.Fatalf("只留前 10: %d", len(sum.TopIPs))
+	}
+}
+
+// [到期] / [超流量] 行的来源 IP（断开来源 / 最近来源，多个以、分隔）也要进
+// 24 小时汇总的 TopIP / 来源地。
+func TestConnLogSummaryCountsExpiryQuotaSources(t *testing.T) {
+	lp, _ := setupConnLogTest(t)
+	writeTestNode(t, lp, "vless-ws-1.json", vlessWSSample)
+	path, _ := connLogNodePath("vless-ws-1.json")
+	now := time.Now()
+	ts := func(d time.Duration) string { return connLogTime(now.Add(-d)) }
+	connLogEmit(path, []string{
+		ts(2*time.Minute) + " [到期] 用户 u1 原因：到期停用 断开来源 198.51.100.1、198.51.100.2",
+		ts(2*time.Minute) + " [超流量] 用户 u2 原因：流量用完 最近来源 203.0.113.7",
+		ts(time.Minute) + " [到期] 用户 u3 原因：到期停用 来源 IP 未知（没有在线连接）",
+	})
+	sum, err := connLogSummarize([]string{path, connLogDenyPath(path)}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Counts["到期"] != 2 || sum.Counts["超流量"] != 1 {
+		t.Fatalf("计数: %+v", sum.Counts)
+	}
+	got := map[string]int{}
+	for _, it := range sum.TopIPs {
+		got[it.IP] = it.Count
+	}
+	if got["198.51.100.1"] != 1 || got["198.51.100.2"] != 1 || got["203.0.113.7"] != 1 || len(got) != 3 {
+		t.Fatalf("[到期]/[超流量] 来源 IP 应进 TopIP: %+v", sum.TopIPs)
 	}
 }

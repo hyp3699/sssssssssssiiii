@@ -81,6 +81,9 @@ func deleteNodeWith(file string, removeCDN bool, cr *cfCreds) error {
 		if err := cleanupPortProvincesIfClosed(n.Port); err != nil {
 			log.Printf("删节点后清理端口 %d 地区限制失败: %v", n.Port, err)
 		}
+		if err := cleanupPortConnLogIfClosed(n.Port); err != nil {
+			log.Printf("删节点后清理端口 %d 连接日志规则失败: %v", n.Port, err)
+		}
 	}
 	// 只清别的入站里没有的用户；占位用户不动（与脚本 delete_inbound 一致）。
 	// WireGuard 用户即 peer：订阅用户还挂在别的入站上，不能连带清他的
@@ -172,6 +175,11 @@ func setNodePort(file string, newPort int) (*node, error) {
 	}
 	oldProv := portAllowedProvincesOf(n.Port)
 	newProv := portAllowedProvincesOf(newPort)
+	if len(newProv) > 0 && len(n.CDNDomains) > 0 {
+		// 反向互斥：带 CDN 的节点改到已设端口地区限制的端口，CDN 回源
+		// （境外边缘 IP）会被 nft drop 全部丢弃，改之前就拒绝。
+		return nil, fmt.Errorf("新端口 %d 已设置连接地区限制（仅 %s）：该节点已开 CDN，CDN 回源来源是 Cloudflare 边缘 IP（多为境外），会被地区限制全部丢弃；请先在「已放行端口」里关闭端口 %d 的连接地区限制，或先关闭该节点的 CDN 再改端口", newPort, strings.Join(newProv, "、"), newPort)
+	}
 	ib["listen_port"] = newPort
 	if n.Quick {
 		// 临时隧道入站只听回环：改端口也保持 127.0.0.1，不因改端口暴露。
@@ -195,6 +203,9 @@ func setNodePort(file string, newPort int) (*node, error) {
 		// 443 已无 accept 时清残留，还有放行则保留在 443。
 		if err := cleanupPortProvincesIfClosed(443); err != nil {
 			log.Printf("改端口后清理 443 地区限制失败: %v", err)
+		}
+		if err := cleanupPortConnLogIfClosed(443); err != nil {
+			log.Printf("改端口后清理 443 连接日志规则失败: %v", err)
 		}
 	}
 	// 端口跳跃的 dnat 目标跟着换成新端口，否则跳跃区间还转到旧端口
@@ -223,7 +234,9 @@ func setNodePort(file string, newPort int) (*node, error) {
 			}
 		}
 	} else {
-		reloadErr = applySingboxReload()
+		// 非隧道节点也同步重载：reloadErr 会写进 Remark 给用户看，
+		// 走排队重载就永远拿不到真实错误。
+		reloadErr = applySingboxReloadSync()
 	}
 
 	n, _, err = loadNode(file)
@@ -1243,7 +1256,7 @@ func setNodeOptions(file string, opts nodeOptions) (*node, error) {
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
-	reloadErr := applySingboxReload()
+	reloadErr := applySingboxReloadSync()
 	out, _, err := loadNode(file)
 	if err != nil {
 		return nil, err

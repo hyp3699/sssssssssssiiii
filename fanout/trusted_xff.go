@@ -63,7 +63,7 @@ func nodeBehindProxy(n *node) bool {
 		return true
 	}
 	for _, l := range n.Links {
-		if strings.Contains(l, "Tunnel-") || isQuickLink(l) {
+		if strings.Contains(linkRemark(l), "Tunnel-") || isQuickLink(l) {
 			return true
 		}
 	}
@@ -78,7 +78,8 @@ func nodeProxyKinds(n *node) []string {
 	}
 	quick, fixed := n.Quick, false
 	for _, l := range n.Links {
-		if strings.Contains(l, "Tunnel-") {
+		remark := linkRemark(l)
+		if strings.Contains(remark, "Tunnel-") {
 			fixed = true
 		}
 		if isQuickLink(l) {

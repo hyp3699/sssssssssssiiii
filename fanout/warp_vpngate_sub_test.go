@@ -176,7 +176,7 @@ func TestBuildVPNGateSubLinesGroupsNoPanel(t *testing.T) {
 	}
 }
 
-// endpoints 订阅（普通 WARP MASQUE 身份）：WARP 直连 + 官方展开 42 条 +
+// endpoints 订阅（普通 WARP MASQUE 身份）：WARP 直连 + 官方展开 28 条 +
 // 只取 WarpIPv6+WarpIPv4 两组并按 endpoint 去重，绝不能混入 ZeroTrust
 // 端点；名字带国家/组/地址且唯一。
 func TestBuildWarpEndpointsSubLinesNormalPoolOnly(t *testing.T) {
@@ -198,8 +198,8 @@ func TestBuildWarpEndpointsSubLinesNormalPoolOnly(t *testing.T) {
 		ZTIPv4: []warpEndpointItem{{Endpoint: "103.192.212.176:443", Country: "日本"}},
 	}
 	lines := buildWarpEndpointsSubLines(warp, &groups)
-	if len(lines) != 45 { // 1 直连 + 42 官方展开 + 2 个普通 WARP 去重端点
-		t.Fatalf("应 1 直连 + 42 官方 + 2 普通 WARP 端点 = 45 行，得到 %d", len(lines))
+	if len(lines) != 31 { // 1 直连 + 28 官方展开 + 2 个普通 WARP 去重端点
+		t.Fatalf("应 1 直连 + 28 官方 + 2 普通 WARP 端点 = 31 行，得到 %d", len(lines))
 	}
 	docs := decodeThroneLines(t, lines)
 	names := map[string]bool{}
@@ -364,8 +364,8 @@ func TestWarpEndpointsSubBuiltinPoolsSeparated(t *testing.T) {
 		}
 	}
 	normalLines := buildWarpEndpointsSubLines(normal, &cache.Groups)
-	if len(normalLines) != 1+42+len(normalItems) {
-		t.Fatalf("普通 WARP 应 1 直连 + 42 官方 + %d 端点，得到 %d", len(normalItems), len(normalLines))
+	if len(normalLines) != 1+28+len(normalItems) {
+		t.Fatalf("普通 WARP 应 1 直连 + 28 官方 + %d 端点，得到 %d", len(normalItems), len(normalLines))
 	}
 	ztLines := buildWarpEndpointsSubLines(zt, &cache.Groups)
 	if len(ztLines) != 1+len(ztItems) {
@@ -482,8 +482,8 @@ func TestWarpSubHandlerEmitsBothKindsWithoutPanelNodes(t *testing.T) {
 	if strings.Contains(body2, "vless://") || strings.Contains(body2, "面板节点-") {
 		t.Fatalf("endpoints 订阅不应含面板节点:\n%s", body2)
 	}
-	if n := strings.Count(strings.TrimSpace(body2), "\n") + 1; n != 68 {
-		t.Fatalf("普通 WARP 身份 endpoints 订阅应 1 直连 + 42 官方 + 25 端点 = 68 行，得到 %d", n)
+	if n := strings.Count(strings.TrimSpace(body2), "\n") + 1; n != 54 {
+		t.Fatalf("普通 WARP 身份 endpoints 订阅应 1 直连 + 28 官方 + 25 端点 = 54 行，得到 %d", n)
 	}
 	if strings.Contains(body2, "ZeroTrust") || strings.Contains(body2, "103.192.212.176:443") {
 		t.Fatalf("普通 WARP 身份 endpoints 订阅不应含 ZeroTrust 端点:\n%s", body2)
@@ -799,7 +799,7 @@ func TestVPNGateSubStatusFreshDoesNotGenerateToken(t *testing.T) {
 }
 
 // WARP端点 状态按所选 WARP 身份给对应池的条数与文案：普通 WARP MASQUE
-// 官方 42 + 端点池 25 = 67 条、ZeroTrust 16 条（不加官方）；切换进入
+// 官方 28 + 端点池 25 = 53 条、ZeroTrust 16 条（不加官方）；切换进入
 // 节点后接口返回的统计立即跟着换。
 func TestWarpEndpointsSubPayloadFollowsSelectedWarpIdentity(t *testing.T) {
 	setupPanel(t)
@@ -845,12 +845,12 @@ func TestWarpEndpointsSubPayloadFollowsSelectedWarpIdentity(t *testing.T) {
 			}
 		}
 	}
-	check(selectWarp("w1"), "warp", "普通 WARP 端点", 67,
-		map[string]int{"official": 42, "warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
+	check(selectWarp("w1"), "warp", "普通 WARP 端点", 53,
+		map[string]int{"official": 28, "warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
 	check(selectWarp("w2"), "zerotrust", "ZeroTrust 端点", 16,
 		map[string]int{"official": 0, "warp_ipv6": 0, "warp_ipv4": 0, "zt_ipv6": 12, "zt_ipv4": 4})
-	check(selectWarp("w1"), "warp", "普通 WARP 端点", 67,
-		map[string]int{"official": 42, "warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
+	check(selectWarp("w1"), "warp", "普通 WARP 端点", 53,
+		map[string]int{"official": 28, "warp_ipv6": 24, "warp_ipv4": 1, "zt_ipv6": 0, "zt_ipv4": 0})
 }
 
 // 从节点进入订阅：GET ?warp_id= 只读预览对应端点池（不写状态文件、不生成
@@ -897,10 +897,10 @@ func TestVPNGateSubWarpIDPreviewReadOnlyAndBindOnEnable(t *testing.T) {
 			t.Fatalf("节点信息不对，期望 %s/%v: %+v", name, zt, out)
 		}
 	}
-	// GET 带 warp_id 只读预览：普通节点 67 条（官方 42 + 池 25）/
+	// GET 带 warp_id 只读预览：普通节点 53 条（官方 28 + 池 25）/
 	// ZeroTrust 节点 16 条，均不落盘。
 	out := preview(warpSubKindEndpoints, "w1")
-	assertPool(out, "warp", "普通 WARP 端点", "WARP", false, 67)
+	assertPool(out, "warp", "普通 WARP 端点", "WARP", false, 53)
 	if out["has_token"] != false || out["url"] != "" {
 		t.Fatalf("只读预览不应生成令牌/链接: %+v", out)
 	}
@@ -938,7 +938,7 @@ func TestVPNGateSubWarpIDPreviewReadOnlyAndBindOnEnable(t *testing.T) {
 	}
 	// 不带 warp_id 的 GET 用已绑定节点（w3）；带 w1 的 GET 只预览不覆盖状态。
 	assertPool(preview(warpSubKindEndpoints, ""), "zerotrust", "ZeroTrust 端点", "ZT", true, 16)
-	assertPool(preview(warpSubKindEndpoints, "w1"), "warp", "普通 WARP 端点", "WARP", false, 67)
+	assertPool(preview(warpSubKindEndpoints, "w1"), "warp", "普通 WARP 端点", "WARP", false, 53)
 	if st := loadWarpSubLocked(warpSubKindEndpoints); st.WarpID != "w3" {
 		t.Fatalf("只读预览不应改掉已绑定节点: %+v", st)
 	}
@@ -950,7 +950,7 @@ func TestVPNGateSubWarpIDPreviewReadOnlyAndBindOnEnable(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &reset); err != nil {
 		t.Fatalf("重置返回不是 JSON: %s", rr.Body.String())
 	}
-	assertPool(reset, "warp", "普通 WARP 端点", "WARP", false, 67)
+	assertPool(reset, "warp", "普通 WARP 端点", "WARP", false, 53)
 	if reset["warp_id"] != "w1" || reset["has_token"] != true {
 		t.Fatalf("重置应绑定 w1 并保留新令牌: %+v", reset)
 	}
@@ -1045,9 +1045,9 @@ func TestBuildWarpEndpointsSubLinesWGOfficial(t *testing.T) {
 	}
 }
 
-// 官方展开（MASQUE 身份）：H2 14 条锁定 http_version 2、H3 28 条锁定
+// 官方展开（MASQUE 身份）：H2 14 条锁定 http_version 2、H3 14 条锁定
 // http_version 3，两者 disable_version_fallback 均为 true；H2 主机位
-// 避开 .1，H3 只用固定 4 个地址；顺序为直连 → 官方 → 端点池。
+// 避开 .1，H3 只用服务 MASQUE 证书的固定 2 个 .2 地址；顺序为直连 → 官方 → 端点池。
 func TestBuildWarpEndpointsSubLinesMasqueOfficial(t *testing.T) {
 	warp := &warpIdentity{
 		ID: "w1", Name: "WARP-MASQUE", Type: "masque",
@@ -1058,8 +1058,8 @@ func TestBuildWarpEndpointsSubLinesMasqueOfficial(t *testing.T) {
 		WarpIPv4: []warpEndpointItem{{Endpoint: "47.236.6.10:8883", Country: "新加坡"}},
 	}
 	lines := buildWarpEndpointsSubLines(warp, &groups)
-	if len(lines) != 1+42+1 {
-		t.Fatalf("应 1 直连 + 42 官方 + 1 端点池 = 44 行，得到 %d", len(lines))
+	if len(lines) != 1+28+1 {
+		t.Fatalf("应 1 直连 + 28 官方 + 1 端点池 = 30 行，得到 %d", len(lines))
 	}
 	docs := decodeThroneLines(t, lines)
 	if tag, _ := docs[0]["tag"].(string); tag != "WARP直连-WARP-MASQUE" {
@@ -1072,7 +1072,7 @@ func TestBuildWarpEndpointsSubLinesMasqueOfficial(t *testing.T) {
 	h3Hosts := map[string]int{}
 	h3Ports := map[int]int{}
 	names := map[string]bool{}
-	for i, doc := range docs[1 : 1+42] {
+	for i, doc := range docs[1 : 1+28] {
 		tag, _ := doc["tag"].(string)
 		if names[tag] {
 			t.Fatalf("官方命名重复: %q", tag)
@@ -1122,13 +1122,18 @@ func TestBuildWarpEndpointsSubLinesMasqueOfficial(t *testing.T) {
 		if h2Ports[port] != 2 {
 			t.Errorf("H2 端口 %d 应有 2 条，得到 %d", port, h2Ports[port])
 		}
-		if h3Ports[port] != 4 {
-			t.Errorf("H3 端口 %d 应有 4 条，得到 %d", port, h3Ports[port])
+		if h3Ports[port] != 2 {
+			t.Errorf("H3 端口 %d 应有 2 条，得到 %d", port, h3Ports[port])
 		}
 	}
-	for _, host := range []string{"162.159.198.1", "162.159.198.2", "162.159.199.1", "162.159.199.2"} {
+	for _, host := range []string{"162.159.198.2", "162.159.199.2"} {
 		if h3Hosts[host] != 7 {
 			t.Errorf("H3 地址 %s 应有 7 条，得到 %d", host, h3Hosts[host])
+		}
+	}
+	for _, bad := range []string{"162.159.198.1", "162.159.199.1"} {
+		if h3Hosts[bad] != 0 {
+			t.Errorf("不服务 MASQUE 证书的 %s 应已剔除，得到 %d 条", bad, h3Hosts[bad])
 		}
 	}
 }
@@ -1141,8 +1146,8 @@ func TestWarpOfficialEndpointCount(t *testing.T) {
 	if got := warpOfficialEndpointCount(wg); got != 64 {
 		t.Errorf("WG 官方应 64 条，得到 %d", got)
 	}
-	if got := warpOfficialEndpointCount(masque); got != 42 {
-		t.Errorf("MASQUE 官方应 42 条，得到 %d", got)
+	if got := warpOfficialEndpointCount(masque); got != 28 {
+		t.Errorf("MASQUE 官方应 28 条，得到 %d", got)
 	}
 	if got := warpOfficialEndpointCount(zt); got != 0 {
 		t.Errorf("ZeroTrust 官方应 0 条，得到 %d", got)

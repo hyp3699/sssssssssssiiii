@@ -15,6 +15,8 @@ package main
 //     字段、或内核不支持新字段时直接拒绝，存量限制给警告。
 
 import (
+	"io"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -156,6 +158,49 @@ func noteProxyEdgeConns(conns []clashConn, now time.Time) {
 	}
 }
 
+// proxyEdgeRefresh 限流：一次列表/批量评估里多个节点都没证据时不要
+// 每个都拉一遍 /connections（2 秒内只拉一次，测试可重置）。
+var proxyEdgeRefresh struct {
+	sync.Mutex
+	at time.Time
+}
+
+// refreshProxyEdgeEvidence 主动读一次 clash_api /connections 刷新边缘
+// 来源证据（nodeLimitBlockReasonFor 评估用）。clash_api 没配置时立刻返回，
+// 不发请求不报错；短超时 1.5 秒，失败静默（下一次评估再试）。
+func refreshProxyEdgeEvidence(now time.Time) {
+	addr, secret, ok := clashAPIConf()
+	if !ok {
+		return
+	}
+	st := &proxyEdgeRefresh
+	st.Lock()
+	if !st.at.IsZero() && now.Sub(st.at) < 2*time.Second && now.Sub(st.at) >= 0 {
+		st.Unlock()
+		return
+	}
+	st.at = now
+	st.Unlock()
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/connections", nil)
+	if err != nil {
+		return
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	blob, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	noteProxyEdgeConns(parseClashConns(blob), now)
+}
+
 // proxyEdgeSeenRecently 该入站 tag 最近一小时见没见过 Cloudflare 边缘来源。
 func proxyEdgeSeenRecently(tag string, now time.Time) bool {
 	if tag == "" {
@@ -171,6 +216,9 @@ func resetProxyEdgeSeen() {
 	proxyEdgeSeen.Lock()
 	proxyEdgeSeen.m = nil
 	proxyEdgeSeen.Unlock()
+	proxyEdgeRefresh.Lock()
+	proxyEdgeRefresh.at = time.Time{}
+	proxyEdgeRefresh.Unlock()
 }
 
 // docHasTrustedSource 入站文档里带得了还原字段的入站是否都已带上

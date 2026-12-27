@@ -26,10 +26,10 @@ func setupConnLogTest(t *testing.T) (panelLayout, *fakeExec) {
 		connLogSync, connLogMaxBytes = oldSync, oldMax
 		connLogProcTCP, connLogProcTCP6, connLogProcConntrack = oldTCP, oldTCP6, oldCT
 		connLogNodeReset()
-		connLogPortLines(nil, nil, false, false, time.Now())
+		connLogPortLines(nil, nil, portConnReadOK{}, false, time.Now())
 	})
 	connLogNodeReset()
-	connLogPortLines(nil, nil, false, false, time.Now())
+	connLogPortLines(nil, nil, portConnReadOK{}, false, time.Now())
 	return lp, fake
 }
 

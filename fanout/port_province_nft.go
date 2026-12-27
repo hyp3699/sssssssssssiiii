@@ -986,6 +986,27 @@ func portProvinceCDNBlock(port int) error {
 	return nil
 }
 
+// nodeCDNPortProvinceConflict 节点的入站端口（含 SNI 分流时的对外
+// PublicPort）里第一个设置了连接地区限制的端口及其允许省份（无冲突返回
+// 0, nil）。enableCDN 与 setNodePort（带 CDN 域名）用它与端口地区限制做
+// 反向互斥：CDN 回源来源是境外边缘 IP，会被端口省份限制全部丢弃。
+func nodeCDNPortProvinceConflict(n *node) (int, []string) {
+	if n == nil {
+		return 0, nil
+	}
+	seen := map[int]bool{}
+	for _, p := range []int{n.Port, n.PublicPort} {
+		if p <= 0 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if provs := portAllowedProvincesOf(p); len(provs) > 0 {
+			return p, provs
+		}
+	}
+	return 0, nil
+}
+
 // ---- HTTP：GET/POST /api/firewall/provinces ----
 
 // apiFirewallProvinces 读取/设置端口级连接地区限制（nftables 防火墙层）。

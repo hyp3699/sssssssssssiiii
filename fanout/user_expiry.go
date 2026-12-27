@@ -279,6 +279,15 @@ func nodeLimitBlockReasonFor(n *node, label string) string {
 		}
 		return "ShadowTLS 通过 detour 改写入站 tag，节点级" + shadowLabel + "无法按该节点 tag 生效（用户级设备连接数量上限仍可用）"
 	}
+	// 边缘来源证据：节点没被识别为 CDN/隧道、而传输带不了还原字段或
+	// 内核不支持时，如果还没有证据就主动短超时读一次 clash_api
+	// /connections 刷新（trusted_diag.go）。否则新节点第一次设限制时
+	// 证据表永远为空（pollIPLimits 在没限制/没日志时不拉连接表），
+	// 拦不住首次给手动 CDN 节点设限制；没有 clash_api 配置时快速跳过。
+	if !nodeBehindProxy(n) && (!nodeTrustedSourceCapable(n) || !trustedSourceReady()) &&
+		n.Tag != "" && !proxyEdgeSeenRecently(n.Tag, time.Now()) {
+		refreshProxyEdgeEvidence(time.Now())
+	}
 	var reasons []string
 	if nodeBehindProxy(n) {
 		// CDN / 固定隧道 / cf 临时隧道（含非专用入站经 API 启的
@@ -991,7 +1000,10 @@ func reconcileUserLimits(now time.Time) error {
 	}
 	if changedConf {
 		_ = refreshUserSubs()
-		if err := applySingboxReload(); err != nil && firstErr == nil {
+		// 对账锁内同步重载：后面的 kickExpiredConnections 必须等新配置（已
+		// 摘除到期用户）真正生效后才能踢，否则旧 sing-box 仍留着该用户配置，
+		// 重载前还能重连；没有前端 ack 可等的后台对账也不能只排进延时队列。
+		if err := applySingboxReloadSync(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1226,8 +1238,9 @@ func setUserLimit(name, expireAt string, ipLimit int) error {
 }
 
 // singboxReloadCall 是 syncLimiterAndReload* 里真正让内核重载的入口；
-// 单测可替换它来断言是否触发了 reload。
-var singboxReloadCall = applySingboxReload
+// 单测可替换它来断言是否触发了 reload。调用方依赖返回值回滚（重载失败
+// 把限制/配置改回去），必须是同步重载；排队版的重载只返回「已排队」。
+var singboxReloadCall = applySingboxReloadSync
 
 // syncLimiterAndReload 重建 00-limiter.json（check 不过回滚），内容有变化才 reload。
 func syncLimiterAndReload() error { return syncLimiterAndReloadForce(false) }
@@ -1313,7 +1326,9 @@ func ensureClashAPI() error {
 	if err := writeSingboxConf(lp.MainConfig, append(blob, '\n'), 0600); err != nil {
 		return err
 	}
-	return applySingboxReload()
+	// 必须同步重载完成再返回：调用方（如 setNodeIPLimit / 到期即断）马上
+	// 就要连新的 127.0.0.1:9095，排队重载的话此时 clash_api 还没监听。
+	return applySingboxReloadSync()
 }
 
 // clashConn 是一条活跃连接（只取 IP 限制要用的字段）。
@@ -1813,21 +1828,25 @@ func pollIPLimits() bool {
 	if resp.StatusCode != http.StatusOK {
 		return true
 	}
+	now := time.Now()
 	conns := parseClashConns(blob)
 	// 边缘来源证据：设连接限制 / 设备连接数量时判「流量明显经 CDN」。
-	noteProxyEdgeConns(conns, time.Now())
+	noteProxyEdgeConns(conns, now)
 	var kick []string
 	var reasons map[string]string
 	if judge {
 		var online map[string][]string
-		kick, online, reasons = pollLimitKicksDetail(conns, limits, nodeLimits, provAllowed, globalIPSlots, time.Now())
+		kick, online, reasons = pollLimitKicksDetail(conns, limits, nodeLimits, provAllowed, globalIPSlots, now)
 		onlineIPsCache.Lock()
 		onlineIPsCache.ips = online
-		onlineIPsCache.at = time.Now()
+		onlineIPsCache.at = now
 		onlineIPsCache.Unlock()
 	}
 	// 记日志不阻塞踢人：写盘交给后台写入协程，失败只打日志。
-	connLogNodeObserve(conns, logTags, reasons, time.Now())
+	// 这里不传 reasons：[踢出] 行只在下面 DELETE 成功后再写（connLogNodeKicked），
+	// 失败时不假记已踢。
+	connLogNodeObserve(conns, logTags, nil, now)
+	var kickedOK []string
 	for _, id := range kick {
 		req, err := http.NewRequest(http.MethodDelete, base+"/connections/"+id, nil)
 		if err != nil {
@@ -1837,8 +1856,15 @@ func pollIPLimits() bool {
 			req.Header.Set("Authorization", "Bearer "+secret)
 		}
 		if resp, err := clashHTTPClient.Do(req); err == nil {
+			ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 			resp.Body.Close()
+			if ok {
+				kickedOK = append(kickedOK, id)
+			}
 		}
+	}
+	if len(kickedOK) > 0 {
+		connLogNodeKicked(logTags, reasons, kickedOK, time.Now())
 	}
 	if len(kick) > 0 {
 		log.Printf("IP 限制：断开 %d 条超限连接", len(kick))
@@ -1988,12 +2014,7 @@ func startUserLimitLoop() {
 					maybeAutoRefreshProvinceDB()
 					maybeReconcilePortProvinceNft()
 					connLogQuotaCheck(now)
-					if len(connLogEnabledPorts()) > 0 && haveCmd("nft") {
-						if err := reconcileConnLogNft(); err != nil {
-							log.Printf("端口连接日志 nft 规则对账失败: %v", err)
-						}
-						connLogPortDropStats(now)
-					}
+					connLogMinuteReconcile(now)
 				case <-poll.C:
 					pollIPLimits()
 				case now := <-portLog.C:

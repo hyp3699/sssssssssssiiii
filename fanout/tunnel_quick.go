@@ -1106,17 +1106,7 @@ func stripQuickLinks(n *node) error {
 
 // isQuickLink 备注里含「临时隧道」或旧版 QuickTunnel- 的链接。
 func isQuickLink(line string) bool {
-	remark := ""
-	if strings.HasPrefix(line, "vmess://") {
-		if vm, ok := decodeVmess(line); ok {
-			remark, _ = vm["ps"].(string)
-		}
-	} else if i := strings.Index(line, "#"); i >= 0 {
-		remark = line[i+1:]
-		if unescaped, err := unescapePath(remark); err == nil {
-			remark = unescaped
-		}
-	}
+	remark := linkRemark(line)
 	return strings.Contains(remark, "临时隧道") || strings.Contains(remark, "QuickTunnel-")
 }
 
@@ -1395,7 +1385,7 @@ func quickSwitchProtocol(file, target string) (*node, error) {
 	_ = writeFileAtomic(filepath.Join(lp.URLDir, fmt.Sprintf("%s-%d.txt", target, number)), nil, 0644)
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
-	if err := applySingboxReload(); err != nil {
+	if err := applySingboxReloadSync(); err != nil {
 		return rollback(fmt.Errorf("重载 sing-box 失败：%v", err))
 	}
 
@@ -1636,6 +1626,12 @@ func enableCDN(cr *cfCreds, file, zoneName, prefix string) (string, string, erro
 	if n.Path == "" {
 		return "", "", fmt.Errorf("入站没有 WS/XHTTP 路径")
 	}
+	// 端口级连接地区限制与 CDN 互斥（反向）：CDN 回源来源是 Cloudflare
+	// 边缘 IP（多为境外），该端口设了省份白名单会把回源全部丢弃，不能开。
+	// 与 setPortProvinces 里的 portProvinceCDNBlock 同一口径。
+	if p, provs := nodeCDNPortProvinceConflict(n); len(provs) > 0 {
+		return "", "", fmt.Errorf("端口 %d 已设置连接地区限制（仅 %s）：CDN 回源来源是 Cloudflare 边缘 IP（多为境外），会被地区限制全部丢弃，不能开启 CDN；请先在「已放行端口」里关闭端口 %d 的连接地区限制", p, strings.Join(provs, "、"), p)
+	}
 	if cr == nil {
 		return "", "", fmt.Errorf("先配置 Cloudflare 凭证")
 	}
@@ -1719,13 +1715,14 @@ func enableCDN(cr *cfCreds, file, zoneName, prefix string) (string, string, erro
 	urlFile := nodeURLFile(n)
 	blob, _ := os.ReadFile(urlFile)
 	body := strings.TrimRight(string(blob), "\n")
-	// 先删掉同一个域名的旧 _cdn 链接
+	// 先删掉同一个域名的旧 CDN 链接（解析匹配，与 nodeCDNDomains 同口径：
+	// 备注写法 HK-cdn / 东京 CDN / vmess base64 行都认）
 	var kept []string
 	for _, line := range strings.Split(body, "\n") {
 		if line == "" {
 			continue
 		}
-		if strings.Contains(line, "_cdn") && strings.Contains(line, "sni="+domain) {
+		if strings.EqualFold(cdnLinkDomain(line), domain) {
 			continue
 		}
 		kept = append(kept, line)
@@ -1764,7 +1761,7 @@ func disableCDN(cr *cfCreds, file, domain string) error {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if strings.Contains(line, "_cdn") && strings.Contains(line, "sni="+domain) {
+		if strings.EqualFold(cdnLinkDomain(line), domain) {
 			continue
 		}
 		kept = append(kept, line)
@@ -1847,7 +1844,7 @@ func enableFixedTunnel(cr *cfCreds, file, zoneName, prefix string) (string, stri
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if strings.Contains(line, "Tunnel-") {
+		if strings.Contains(linkRemark(line), "Tunnel-") {
 			continue
 		}
 		kept = append(kept, line)

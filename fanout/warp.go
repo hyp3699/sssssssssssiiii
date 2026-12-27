@@ -186,7 +186,7 @@ func (w *warpIdentity) revocable() bool {
 // WARP 的 H2 是普通 CONNECT + cf-connect-proto: cf-connect-ip 方言，
 // 不是 RFC extended CONNECT（边缘不声明 ENABLE_CONNECT_PROTOCOL），
 // sing-box 1.15 warp 模式与 Throne 都认；H2 端点是 162.159.198.0/24
-// 整段 :443（.1 除外），H3 只有 .1/.2 与 2606:4700:103::1/::2。
+// 整段 :443（.1 除外），H3 只有 .2（.1 证书不是 MASQUE 边缘）与 2606:4700:103::1/::2。
 const (
 	warpMasqueEndpoint   = "162.159.198.2:443"
 	warpMasqueSNI        = "consumer-masque.cloudflareclient.com"
@@ -205,8 +205,10 @@ var warpMasquePresets = []string{
 }
 
 // ZeroTrust MASQUE 预设走 197 段（与普通 198 段不互通，混用连不上）。
+// 只留证书 CN=masque.cloudflareclient.com 的 .2；197.3 与 .1 一样是普通 CDN 边缘
+// （证书 CN=cloudflareclient.com），已剔除。
 var warpZTMasquePresets = []string{
-	"162.159.197.2:443", "162.159.197.3:443", "162.159.197.2:8443",
+	"162.159.197.2:443", "162.159.197.2:8443",
 	"162.159.197.2:4443", "162.159.197.2:8095",
 }
 
@@ -1873,7 +1875,7 @@ func warpMasqueProbeCandidatesFor(current string, sampled []string, zeroTrust bo
 	base := []string{current, "162.159.198.2:443", "162.159.198.3:443",
 		"162.159.198.2:8443", "162.159.198.2:4443", "162.159.198.2:8095"}
 	if zeroTrust {
-		base = []string{current, "162.159.197.2:443", "162.159.197.3:443",
+		base = []string{current, "162.159.197.2:443",
 			"162.159.197.2:8443", "162.159.197.2:4443", "162.159.197.2:8095"}
 	}
 	out := []string{}

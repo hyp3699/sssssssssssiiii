@@ -580,9 +580,10 @@ var (
 	// MASQUE H2 官方网段（198/199 两段随机抽主机位，避开 .1——.1 是普通
 	// CDN 边缘、H2 不可用）× 7 个端口 = 14 条。
 	warpOfficialMasqueH2Ranges = []string{"162.159.198", "162.159.199"}
-	// MASQUE H3 官方地址（固定 4 个）× 7 个端口 = 28 条。
+	// MASQUE H3 官方地址（只留服务 masque.cloudflareclient.com 证书的 .2；.1 是
+	// 普通 CDN 边缘，证书 CN=cloudflareclient.com，跑不了 MASQUE）× 7 个端口 = 14 条。
 	warpOfficialMasqueH3Hosts = []string{
-		"162.159.198.1", "162.159.198.2", "162.159.199.1", "162.159.199.2",
+		"162.159.198.2", "162.159.199.2",
 	}
 	warpOfficialMasquePorts = []int{443, 500, 1701, 4500, 4443, 8443, 8095}
 )

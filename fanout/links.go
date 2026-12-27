@@ -107,6 +107,26 @@ func splitShareLink(line string) *parsedShareLink {
 	return sl
 }
 
+// linkRemark 取一行分享链接的备注（统一口径）：vmess 解 base64 JSON 取 ps，
+// 其余取 # 后的 fragment 并做 %xx 解码；解析不了的退回 # 后原文。
+// nodeBehindProxy / nodeProxyKinds / isPreservedLinkLine / enableFixedTunnel
+// 去重等都要能认出 base64 的 vmess 备注（如 Tunnel-vmess-ws），共用这一份。
+func linkRemark(line string) string {
+	remark := ""
+	if sl := splitShareLink(line); sl != nil {
+		remark = sl.Fragment
+		if sl.Scheme == "vmess" {
+			remark = str(sl.Vmess["ps"])
+		}
+	} else {
+		remark = fragmentOf(line)
+	}
+	if u, err := unescapePath(remark); err == nil {
+		remark = u
+	}
+	return remark
+}
+
 func quoteKV(list []linkKV, skipKeys ...string) string {
 	skip := map[string]bool{}
 	for _, k := range skipKeys {

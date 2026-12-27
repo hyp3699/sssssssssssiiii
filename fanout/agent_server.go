@@ -695,6 +695,9 @@ func agentStandalone(workDir string, o agentRunOpts) (http.Handler, func(), erro
 	if err != nil {
 		return nil, nil, err
 	}
+	// 上一个面板/agent 崩溃时留下的连接日志 journalctl 子进程（已过继给
+	// 1 号）收掉，与 main() 启动一致。
+	connLogKillOrphans()
 	if err := initInstance(workDir); err != nil {
 		unlock()
 		return nil, nil, err
@@ -708,6 +711,8 @@ func agentStandalone(workDir string, o agentRunOpts) (http.Handler, func(), erro
 	}
 	configureSingBox(o.sbBin, o.sbConf, o.sbService)
 	configurePanel(workDir)
+	// 连接日志旧格式迁移提前到 HTTP 服务启动前（同 main）。
+	connLogSplitLegacy()
 	// 独立模式不走 initPanelCore，Web 设置没加载时 getWebSettings().Port
 	// 恒为 0，写用户 nginx 片段会把 -json 反代写成 127.0.0.1:0，
 	// 整份 nginx 配置失效。这里补加载（端口取 settings.json/默认 8899）。
@@ -751,6 +756,7 @@ func agentStandalone(workDir string, o agentRunOpts) (http.Handler, func(), erro
 	var once sync.Once
 	return mux, func() {
 		once.Do(func() {
+			connLogStopFollowers()
 			mgr.Shutdown()
 			closePanel()
 			unlock()

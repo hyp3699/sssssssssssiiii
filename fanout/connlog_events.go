@@ -490,6 +490,32 @@ func connLogLineTime(l string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// connLogUserEventIPs 取 [到期] / [超流量] 行里的来源 IP：connLogUserEvent
+// 写的「断开来源 a、b」或「最近来源 a、b」（以、分隔，在行尾）。
+// 没有返回 nil。
+func connLogUserEventIPs(line string) []string {
+	for _, key := range []string{"断开来源 ", "最近来源 "} {
+		i := strings.Index(line, key)
+		if i < 0 {
+			continue
+		}
+		rest := line[i+len(key):]
+		if j := strings.IndexByte(rest, ' '); j >= 0 {
+			rest = rest[:j]
+		}
+		var out []string
+		for _, s := range strings.Split(rest, "、") {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
 // connLogSummarize 读两份日志算 [now-24h, now] 的汇总。
 func connLogSummarize(paths []string, now time.Time) (connLogSummary, error) {
 	since := now.Add(-24 * time.Hour)
@@ -530,6 +556,24 @@ func connLogSummarize(paths []string, now time.Time) (connLogSummary, error) {
 			}
 			sum.Lines++
 			sum.Counts[cat]++
+			if cat == "到期" || cat == "超流量" {
+				// 这两类行没有「来源 X（地区）」格式，来源 IP 在
+				// 「断开来源 / 最近来源」里，地区现场按离线库算。
+				for _, raw := range connLogUserEventIPs(l) {
+					ip := connLogSplitSource(raw)
+					if _, ok := parseSourceIP(ip); !ok {
+						continue
+					}
+					ipCount[ip]++
+					place := ipPlace[ip]
+					if place == "" {
+						place = connLogPlace(ip)
+						ipPlace[ip] = place
+					}
+					placeCount[place]++
+				}
+				continue
+			}
 			m := connLogSrcRe.FindStringSubmatch(l)
 			if m == nil || m[1] == "未知" || strings.HasPrefix(m[1], "未知") {
 				continue

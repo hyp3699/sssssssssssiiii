@@ -391,7 +391,7 @@ func rebuildNodeLinkFile(oldNode *node, file string) (*node, error) {
 	n.CDNDomains = nodeCDNDomains(n)
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
-	if err := applySingboxReload(); err != nil {
+	if err := applySingboxReloadSync(); err != nil {
 		n.Remark = err.Error()
 	}
 	return n, nil
@@ -406,10 +406,7 @@ func isPreservedLinkLine(line string) bool {
 	if sl == nil {
 		return strings.Contains(line, "_cdn") || strings.Contains(line, "Tunnel-")
 	}
-	frag := sl.Fragment
-	if sl.Scheme == "vmess" {
-		frag = str(sl.Vmess["ps"])
-	}
+	frag := linkRemark(line)
 	if (strings.Contains(frag, "_cdn") && !isCDNNegated(frag)) || strings.Contains(frag, "Tunnel-") || isCDNRemark(frag) {
 		return true
 	}

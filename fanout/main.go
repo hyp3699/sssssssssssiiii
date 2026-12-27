@@ -99,6 +99,10 @@ func main() {
 
 	configureSingBox(*sbBin, *sbConf, *sbService)
 	configurePanel(*workDir)
+	// 连接日志旧格式迁移要赶在 HTTP 服务和后台对账之前：否则启动窗口里
+	// 用户开启节点日志写入拒绝行会先生成 .deny.log，迁移看到它就跳过，
+	// 旧拒绝行永远留在「连接」页。
+	connLogSplitLegacy()
 	if p, err := openPanel(); err != nil {
 		log.Printf("sing-box 后端暂不可用（可在 Web 界面查看原因）: %v", err)
 	} else {
@@ -232,6 +236,9 @@ func main() {
 		// mgr.Shutdown()（最长 10 秒）——面板更新重启时新进程要马上
 		// 重新监听同一个端口。
 		stopSpeedtestServer()
+		// 先停掉连接日志的两个后台读取器（journalctl / kmsg 子进程），
+		// 别留到下次启动才收尸。
+		connLogStopFollowers()
 		log.Println("正在清理所有隧道...")
 		// 清理有上限：停服务时如果正好在 systemctl reload sing-box，systemd 会让那个
 		// reload 排在 fanout 停止之后，两边互等到 TimeoutStopSec 被 SIGKILL（更新时卡 30 秒）。

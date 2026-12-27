@@ -27,6 +27,60 @@ var reloadFallbackDelay = 5 * time.Second
 // singboxReloadNowFn 是真正执行重载的函数，测试里替换。
 var singboxReloadNowFn = applySingboxReloadNow
 
+// singboxReloadExecMu 串行化所有真正执行的重载：排队机制的后台协程与
+// 同步重载（applySingboxReloadSync）可能同时触发，两个 systemctl reload /
+// SIGHUP 并行没有意义、还可能交错。
+var singboxReloadExecMu sync.Mutex
+
+// applySingboxReloadSync 立即重载并等待结果（不排队）。
+// 用于依赖重载成败做回滚或后续动作的调用点（到期停用后立即踢连接、
+// 补开 clash_api 后立即用它、quickSwitch 失败回滚、节点新建/改端口/换证书
+// 失败时把原因写进 Remark）。成功时把当前排队中的代数一并记为已完成并
+// 撤掉兜底定时器：配置已经生效，之后面板发来的 ack/超时不用再重载一次
+// （重载会掐断经本机节点访问面板的连接）。失败时保留排队状态与兜底，
+// 并把原因记进重载状态供界面提示。
+func applySingboxReloadSync() error {
+	sbReload.mu.Lock()
+	gen := sbReload.gen
+	pending := gen > sbReload.done
+	if pending && sbReload.timer != nil {
+		sbReload.timer.Stop()
+		sbReload.timer = nil
+	}
+	sbReload.mu.Unlock()
+
+	singboxReloadExecMu.Lock()
+	err := singboxReloadNowFn()
+	singboxReloadExecMu.Unlock()
+
+	sbReload.mu.Lock()
+	if err != nil {
+		sbReload.lastErr = err.Error()
+		log.Printf("sing-box 重载失败: %v", err)
+		// 失败时恢复之前停掉的兜底定时器：排队的配置还没生效，别因
+		// 为这次同步重载失败就再也不重载（等 ack/超时再试）。
+		if pending && sbReload.ready < sbReload.gen && sbReload.timer == nil {
+			g := sbReload.gen
+			sbReload.timer = time.AfterFunc(reloadFallbackDelay, func() {
+				sbReload.markReady(g)
+			})
+		}
+	} else {
+		sbReload.lastErr = ""
+		// 这次同步重载用的就是盘上最新配置：把当前这一代（连同之前排队的）
+		// 记为已完成，ack/超时不再重复重载。期间若又排了新一代（gen 变了），
+		// 那条配置是本次重载之后才写盘的，留给它的 ack/超时。
+		if gen > sbReload.ready {
+			sbReload.ready = gen
+		}
+		if gen > sbReload.done {
+			sbReload.done = gen
+		}
+	}
+	sbReload.mu.Unlock()
+	return err
+}
+
 type singboxReloadMgr struct {
 	mu      sync.Mutex
 	gen     int64 // 已排队的最新一代
@@ -91,15 +145,21 @@ func (m *singboxReloadMgr) run() {
 		}
 		m.mu.Unlock()
 
+		singboxReloadExecMu.Lock()
 		err := singboxReloadNowFn()
+		singboxReloadExecMu.Unlock()
 
 		m.mu.Lock()
-		m.done = target
-		if err != nil {
-			m.lastErr = err.Error()
-			log.Printf("sing-box 重载失败: %v", err)
-		} else {
-			m.lastErr = ""
+		// 重载期间若已有同步重载把更新的代数记为完成（done > target），
+		// 不要把它倒回去，也不要用这次较旧的结果覆盖状态。
+		if target >= m.done {
+			m.done = target
+			if err != nil {
+				m.lastErr = err.Error()
+				log.Printf("sing-box 重载失败: %v", err)
+			} else {
+				m.lastErr = ""
+			}
 		}
 		// 重载期间又排了新一代且已 ack/超时，就接着再重载一次；
 		// 还没 ack 的留着等它的 ack/超时，不提前掐刷新。

@@ -411,15 +411,15 @@ func TestConnLogPortQuietNew(t *testing.T) {
 	now := time.Now()
 	a := portConn{proto: "tcp", ip: "1.2.3.4", sport: "1000", port: 443}
 	b := portConn{proto: "tcp", ip: "1.2.3.5", sport: "1001", port: 443}
-	out := connLogPortLines([]portConn{a}, ports, true, true, now)
+	out := connLogPortLines([]portConn{a}, ports, portConnReadOK{true, true, true}, true, now)
 	if len(out[443]) != 1 || !strings.Contains(out[443][0], "[在线]") {
 		t.Fatalf("刚开启仍记在线快照: %v", out)
 	}
-	out = connLogPortLines([]portConn{a, b}, ports, true, true, now.Add(5*time.Second))
+	out = connLogPortLines([]portConn{a, b}, ports, portConnReadOK{true, true, true}, true, now.Add(5*time.Second))
 	if len(out[443]) != 0 {
 		t.Fatalf("nft 新连接日志生效时轮询不再重复记连接: %v", out)
 	}
-	out = connLogPortLines(nil, ports, true, true, now.Add(10*time.Second))
+	out = connLogPortLines(nil, ports, portConnReadOK{true, true, true}, true, now.Add(10*time.Second))
 	if len(out[443]) != 2 || !strings.Contains(strings.Join(out[443], "\n"), "[断开]") {
 		t.Fatalf("断开照记: %v", out)
 	}

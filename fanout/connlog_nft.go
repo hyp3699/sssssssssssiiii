@@ -118,6 +118,17 @@ func setConnLogNftStatus(ok bool, err string) {
 	connLogNftState.Unlock()
 }
 
+// connLogNftChainExists 内核里是否还留着端口连接日志链（fanout_connlog_input）。
+// 分钟对账用：开关全关后如果上次 reconcile 提交失败（临时 nft 错误）留下
+// 孤儿链，靠它发现并重试清理。
+func connLogNftChainExists() bool {
+	if !haveCmd("nft") {
+		return false
+	}
+	_, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", connLogNftChain)
+	return err == nil
+}
+
 // reconcileConnLogNft 按开关对账新连接日志链：一致不动；不一致整链重建
 // 并持久化。没有 nft 时返回错误（界面明说只能靠 5 秒轮询）。
 func reconcileConnLogNft() error {

@@ -126,6 +126,9 @@ func purgePortRules(port int) {
 	if err := cleanupPortProvincesIfClosed(port); err != nil {
 		log.Printf("端口 %d 已关闭但清理地区限制失败: %v", port, err)
 	}
+	if err := cleanupPortConnLogIfClosed(port); err != nil {
+		log.Printf("端口 %d 已关闭但清理连接日志规则失败: %v", port, err)
+	}
 }
 
 // saveNftRules 把当前规则集写进 /etc/nftables.conf，重启后还在。
@@ -1027,10 +1030,18 @@ func closePortProto(port int, proto string) error {
 		_ = saveNftRules()
 		return fmt.Errorf("保存 nft 规则失败，已回滚: %w", err)
 	}
-	// 该端口已没有任何放行协议：同步清掉它的端口级地区限制规则与集合。
-	// 清理失败不吞：放行已关，但地区限制残留要报给用户重试。
+	// 该端口已没有任何放行协议：同步清掉它的端口级地区限制规则与集合，
+	// 以及端口连接日志开关/nft log 规则/读取器（旧日志文件保留）。
+	// 清理失败不吞：放行已关，但残留规则要报给用户重试。
+	var errs []string
 	if err := cleanupPortProvincesIfClosed(port); err != nil {
-		return fmt.Errorf("端口放行已关闭，但清理连接地区限制失败（请重试关闭或在地区限制里手动关闭）: %w", err)
+		errs = append(errs, "清理连接地区限制失败（请重试关闭或在地区限制里手动关闭）: "+err.Error())
+	}
+	if err := cleanupPortConnLogIfClosed(port); err != nil {
+		errs = append(errs, "清理连接日志规则失败（请重试关闭或在连接日志里手动关闭）: "+err.Error())
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("端口放行已关闭，但%s", strings.Join(errs, "；"))
 	}
 	return nil
 }

@@ -226,7 +226,7 @@ var connLogSync = false
 type connLogWrite struct {
 	path  string
 	lines []string
-	gen   uint64 // 入队时该文件的代数（connLogGen）
+	gen   uint64 // 生成这些行之前该文件的代数（connLogGen）
 }
 
 // 每个日志文件一个「代数」：清空、删节点、关开关时 +1。队列里在那之前
@@ -307,20 +307,38 @@ func connLogNoteErr(err error) {
 	log.Printf("连接日志写入失败（不影响限制判定）: %v", err)
 }
 
-// connLogEmit 追加若干行：拒绝类行（connLogIsDeny）自动分到 .deny.log，
-// 其余进正常日志，两份各自裁剪、互不挤占。
-func connLogEmit(path string, lines []string) {
-	normal, deny := connLogSplitLines(lines)
-	connLogEmitRaw(path, normal)
-	connLogEmitRaw(connLogDenyPath(path), deny)
+// connLogEmitStamp 生成一批日志行之前取到的各文件代数（正常日志 + .deny.log）。
+type connLogEmitStamp struct {
+	normal uint64
+	deny   uint64
 }
 
-func connLogEmitRaw(path string, lines []string) {
+// connLogStamp 取一份日志（path 与其 .deny.log）当前的代数，要在生成行之前调。
+func connLogStamp(path string) connLogEmitStamp {
+	return connLogEmitStamp{normal: connLogGen(path), deny: connLogGen(connLogDenyPath(path))}
+}
+
+// connLogEmit 追加若干行：拒绝类行（connLogIsDeny）自动分到 .deny.log，
+// 其余进正常日志，两份各自裁剪、互不挤占。代数在调用这一刻取。
+func connLogEmit(path string, lines []string) {
+	connLogEmitStamped(path, lines, connLogStamp(path))
+}
+
+// connLogEmitStamped 同 connLogEmit，但用调用方在生成行之前取的代数
+// （connLogStamp）：生成到入队之间若日志被清空/关闭/删节点（代数+1），
+// 整批丢弃，不会把清空前的旧行写进刚清空（重建）的文件。
+func connLogEmitStamped(path string, lines []string, stamp connLogEmitStamp) {
+	normal, deny := connLogSplitLines(lines)
+	connLogEmitRaw(path, normal, stamp.normal)
+	connLogEmitRaw(connLogDenyPath(path), deny, stamp.deny)
+}
+
+func connLogEmitRaw(path string, lines []string, gen uint64) {
 	if len(lines) == 0 {
 		return
 	}
 	if connLogSync {
-		connLogNoteErr(connLogAppend(path, lines))
+		connLogNoteErr(connLogAppendIf(path, lines, func() bool { return connLogGen(path) == gen }))
 		return
 	}
 	connLogWriterOnce.Do(func() {
@@ -332,7 +350,7 @@ func connLogEmitRaw(path string, lines []string) {
 		}()
 	})
 	select {
-	case connLogWriteCh <- connLogWrite{path: path, lines: lines, gen: connLogGen(path)}:
+	case connLogWriteCh <- connLogWrite{path: path, lines: lines, gen: gen}:
 	default:
 		connLogNoteErr(fmt.Errorf("写入队列已满，丢弃 %d 行", len(lines)))
 	}
@@ -750,7 +768,56 @@ func connLogNodeLines(conns []clashConn, tagFile map[string]string, reasons map[
 
 // connLogNodeObserve 一轮节点日志：对比 + 交给后台写盘。
 func connLogNodeObserve(conns []clashConn, tagFile map[string]string, reasons map[string]string, now time.Time) {
+	// 先取代数再生成行：生成到入队之间被清空/关闭，写盘时会整批丢弃。
+	stamps := map[string]connLogEmitStamp{}
+	for _, f := range tagFile {
+		if _, ok := stamps[f]; ok {
+			continue
+		}
+		if path, err := connLogNodePath(f); err == nil {
+			stamps[f] = connLogStamp(path)
+		}
+	}
 	byFile := connLogNodeLines(conns, tagFile, reasons, now)
+	files := make([]string, 0, len(byFile))
+	for f := range byFile {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	for _, f := range files {
+		path, err := connLogNodePath(f)
+		if err != nil {
+			continue
+		}
+		connLogEmitStamped(path, byFile[f], stamps[f])
+	}
+}
+
+// connLogNodeKicked 面板通过 Clash API 成功断开连接（DELETE /connections/<id>
+// 成功）后调：给这些连接对应的节点日志记 [踢出] 行，并把已跟踪条目标成
+// 「被面板断开」（下一轮的 [断开] 行才注明）。只传成功断开的 id：DELETE 失败
+// 不假记已踢。
+func connLogNodeKicked(tagFile map[string]string, reasons map[string]string, ids []string, now time.Time) {
+	if len(tagFile) == 0 || len(ids) == 0 {
+		return
+	}
+	st := &connLogNodeState
+	st.Lock()
+	ts := connLogTime(now)
+	byFile := map[string][]string{}
+	for _, id := range ids {
+		r := reasons[id]
+		if r == "" {
+			continue
+		}
+		e := st.seen[id]
+		if e == nil || e.kicked || tagFile[e.tag] != e.file {
+			continue
+		}
+		e.kicked = true
+		byFile[e.file] = append(byFile[e.file], ts+" [踢出] "+e.src+" 原因："+r)
+	}
+	st.Unlock()
 	files := make([]string, 0, len(byFile))
 	for f := range byFile {
 		files = append(files, f)
@@ -777,7 +844,8 @@ type portConn struct {
 	proto string // tcp / udp
 	ip    string
 	sport string
-	port  int // 本机端口
+	port  int  // 本机端口
+	v6    bool // tcp 连接来自 /proc/net/tcp6
 }
 
 func (c portConn) key() string {
@@ -807,7 +875,7 @@ func parseProcNetTCP(blob []byte, v6 bool, ports map[int]bool) []portConn {
 		if !ok {
 			continue
 		}
-		out = append(out, portConn{proto: "tcp", ip: rip, sport: strconv.Itoa(rport), port: lport})
+		out = append(out, portConn{proto: "tcp", ip: rip, sport: strconv.Itoa(rport), port: lport, v6: v6})
 	}
 	return out
 }
@@ -926,10 +994,17 @@ func connLogPortUDPSupported() bool {
 	return true
 }
 
+// portConnReadOK 端口日志这一轮哪些来源读到了：tcp4=/proc/net/tcp、
+// tcp6=/proc/net/tcp6、udp=/proc/net/nf_conntrack。没读到的来源不把已跟踪
+// 连接误标成断开（read 失败时 conns 里缺了那一类，不是真断开）。
+type portConnReadOK struct {
+	tcp4, tcp6, udp bool
+}
+
 // connLogPortLines 一轮端口对比，返回 端口 → 行。
 // quietNew：nft 新连接日志在生效（内核逐条记「新连接」，连 5 秒内的短连接
 // 都有），这里不再重复记「连接」，只跟踪起来记「断开」与时长。
-func connLogPortLines(conns []portConn, ports map[int]bool, udpOK, quietNew bool, now time.Time) map[int][]string {
+func connLogPortLines(conns []portConn, ports map[int]bool, ok portConnReadOK, quietNew bool, now time.Time) map[int][]string {
 	st := &connLogPortState
 	st.Lock()
 	defer st.Unlock()
@@ -976,9 +1051,17 @@ func connLogPortLines(conns []portConn, ports map[int]bool, udpOK, quietNew bool
 		if cur[k] {
 			continue
 		}
-		// UDP 这一轮读不到 conntrack 时不把 UDP 当成全断开。
-		if e.c.proto == "udp" && !udpOK {
+		// 这一轮读不到对应 /proc 文件时不把该协议的连接当成全断开。
+		if e.c.proto == "udp" && !ok.udp {
 			continue
+		}
+		if e.c.proto == "tcp" {
+			if e.c.v6 && !ok.tcp6 {
+				continue
+			}
+			if !e.c.v6 && !ok.tcp4 {
+				continue
+			}
 		}
 		delete(st.seen, k)
 		if !ports[e.c.port] {
@@ -995,7 +1078,7 @@ func connLogPortLines(conns []portConn, ports map[int]bool, udpOK, quietNew bool
 		st.overflow = false
 	}
 	st.ports = ports
-	st.udpOK = udpOK
+	st.udpOK = ok.udp
 	return out
 }
 
@@ -1004,29 +1087,36 @@ func pollPortConnLogs(now time.Time) {
 	ports := connLogEnabledPorts()
 	connLogPortKernelSync(ports)
 	if len(ports) == 0 {
-		connLogPortLines(nil, nil, false, false, now)
+		connLogPortLines(nil, nil, portConnReadOK{}, false, now)
 		return
 	}
+	// 先取代数再生成行：生成到入队之间被清空/关闭，写盘时丢弃旧行。
+	stamps := map[int]connLogEmitStamp{}
+	for p := range ports {
+		stamps[p] = connLogStamp(connLogPortPath(p))
+	}
 	var conns []portConn
+	var ok portConnReadOK
 	if blob, err := os.ReadFile(connLogProcTCP); err == nil {
+		ok.tcp4 = true
 		conns = append(conns, parseProcNetTCP(blob, false, ports)...)
 	}
 	if blob, err := os.ReadFile(connLogProcTCP6); err == nil {
+		ok.tcp6 = true
 		conns = append(conns, parseProcNetTCP(blob, true, ports)...)
 	}
-	udpOK := false
 	if blob, err := os.ReadFile(connLogProcConntrack); err == nil {
-		udpOK = true
+		ok.udp = true
 		conns = append(conns, parseConntrackUDP(blob, ports)...)
 	}
-	byPort := connLogPortLines(conns, ports, udpOK, connLogPortNftActive(), now)
+	byPort := connLogPortLines(conns, ports, ok, connLogPortNftActive(), now)
 	keys := make([]int, 0, len(byPort))
 	for p := range byPort {
 		keys = append(keys, p)
 	}
 	sort.Ints(keys)
 	for _, p := range keys {
-		connLogEmit(connLogPortPath(p), byPort[p])
+		connLogEmitStamped(connLogPortPath(p), byPort[p], stamps[p])
 	}
 }
 
@@ -1132,6 +1222,59 @@ func setPortConnLog(port int, on bool) (string, error) {
 	}
 	connLogNoteErr(connLogAppend(connLogPortPath(port), lines))
 	return strings.Join(warns, "；"), nil
+}
+
+// cleanupPortConnLogIfClosed 端口已经没有任何放行协议时，清掉它的端口
+// 连接日志开关、nft log 规则与内核日志读取器。关闭端口放行 / 改节点端口 /
+// 删节点时调用（与 cleanupPortProvincesIfClosed 同处）。旧日志文件保留
+// （与手动关闭记录同口径），只清开关与规则。端口还有任意协议放行时不动。
+func cleanupPortConnLogIfClosed(port int) error {
+	if port <= 0 || !haveCmd("nft") || portHasAcceptRule(port) {
+		return nil
+	}
+	connLogSetMu.Lock()
+	st := loadConnLogSettings()
+	on := st.Ports[strconv.Itoa(port)]
+	if on {
+		delete(st.Ports, strconv.Itoa(port))
+	}
+	err := saveConnLogSettings(st)
+	connLogSetMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if on {
+		// 队列里还没写的旧行作废。
+		connLogBumpGen(connLogPortPath(port))
+		connLogBumpGen(connLogDenyPath(connLogPortPath(port)))
+	}
+	var firstErr error
+	if haveCmd("nft") {
+		// 不管开关原来开没开都对账一次：可能有以前提交失败留下的孤儿规则要清。
+		if err := reconcileConnLogNft(); err != nil {
+			firstErr = err
+		}
+		if err := applyPortProvLogToggle(port); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	connLogPortKernelSync(connLogEnabledPorts())
+	return firstErr
+}
+
+// connLogMinuteReconcile 分钟对账：有端口开着连接日志，或内核里还留着孤儿
+// fanout_connlog_input 链（关掉最后一个端口时 nft 提交失败），就重建/清理。
+func connLogMinuteReconcile(now time.Time) {
+	if len(connLogEnabledPorts()) == 0 && !connLogNftChainExists() {
+		return
+	}
+	if !haveCmd("nft") {
+		return
+	}
+	if err := reconcileConnLogNft(); err != nil {
+		log.Printf("端口连接日志 nft 规则对账失败: %v", err)
+	}
+	connLogPortDropStats(now)
 }
 
 func clearConnLog(path string) error {

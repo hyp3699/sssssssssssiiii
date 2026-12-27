@@ -207,6 +207,9 @@ func connLogRunCmd(ctx context.Context, onLine func(string), name string, args .
 
 // connLogTailFile 从文件末尾开始跟随（每秒查一次）：文件变小 = 被截断，
 // 从头读；inode 变了 = 被轮转，重新打开从头读。
+// 超长行（超过 connLogMaxLine）与 readBoundedLine 同口径：只留行首到上限，
+// 后续字节丢弃直到遇到 \n 才复位——绝不能把行中后半段当新行交给 onLine
+// （客户端可以把拒绝字样塞进超长 URL 路径排在 32 KiB 之后，骗过文件尾读）。
 func connLogTailFile(ctx context.Context, path string, onLine func(string)) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -219,6 +222,7 @@ func connLogTailFile(ctx context.Context, path string, onLine func(string)) erro
 	}
 	fi, _ := f.Stat()
 	var partial []byte
+	dropPartial := false // 当前行已超长：丢弃后续字节直到 \n
 	buf := make([]byte, 32*1024)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -238,29 +242,43 @@ func connLogTailFile(ctx context.Context, path string, onLine func(string)) erro
 				continue
 			}
 			f.Close()
-			f, fi, off, partial = nf, st, 0, nil
+			f, fi, off, partial, dropPartial = nf, st, 0, nil, false
 		} else if st.Size() < off {
-			off, partial = 0, nil
+			off, partial, dropPartial = 0, nil, false
 		}
 		for {
 			n, err := f.ReadAt(buf, off)
 			if n > 0 {
 				off += int64(n)
-				partial = append(partial, buf[:n]...)
-				for {
-					i := bytes.IndexByte(partial, '\n')
+				chunk := buf[:n]
+				for len(chunk) > 0 {
+					if dropPartial {
+						i := bytes.IndexByte(chunk, '\n')
+						if i < 0 {
+							break // 这一行还没完：继续丢
+						}
+						onLine(strings.TrimRight(string(partial), "\r"))
+						partial = partial[:0]
+						dropPartial = false
+						chunk = chunk[i+1:]
+						continue
+					}
+					i := bytes.IndexByte(chunk, '\n')
 					if i < 0 {
+						partial = append(partial, chunk...)
+						if len(partial) > connLogMaxLine {
+							partial = partial[:connLogMaxLine]
+							dropPartial = true
+						}
 						break
 					}
-					line := string(partial[:i])
-					if len(line) > connLogMaxLine {
-						line = line[:connLogMaxLine]
+					partial = append(partial, chunk[:i]...)
+					if len(partial) > connLogMaxLine {
+						partial = partial[:connLogMaxLine]
 					}
-					onLine(strings.TrimRight(line, "\r"))
-					partial = partial[i+1:]
-				}
-				if len(partial) > connLogMaxLine {
-					partial = partial[:0] // 超长残行丢弃
+					onLine(strings.TrimRight(string(partial), "\r"))
+					partial = partial[:0]
+					chunk = chunk[i+1:]
 				}
 			}
 			if err != nil || n < len(buf) {
@@ -555,6 +573,18 @@ type singboxLogSource struct {
 // detectServiceForLog 可在测试里替换。
 var detectServiceForLog = detectService
 
+// singboxLogIsStdio 判断 log.output 是不是标准输出/错误（含 /dev/stdout、
+// /dev/stderr、/proc/self/fd/*、/dev/fd/*）：这些不能当文件在面板进程里
+// tail（socket/pipe 无法 Seek，读到的会是面板自己的输出），按 stdout 交给
+// journal / 托管日志逻辑。
+func singboxLogIsStdio(out string) bool {
+	s := strings.TrimSpace(out)
+	if s == "" || s == "stdout" || s == "stderr" || s == "/dev/stdout" || s == "/dev/stderr" {
+		return true
+	}
+	return strings.HasPrefix(s, "/proc/self/fd/") || strings.HasPrefix(s, "/dev/fd/")
+}
+
 // connLogSingboxSource 决定 sing-box 日志从哪儿跟。
 func connLogSingboxSource() singboxLogSource {
 	c := readSingboxLogConf(panelPaths().ConfDir)
@@ -563,7 +593,7 @@ func connLogSingboxSource() singboxLogSource {
 		src.mode, src.note = "none", "sing-box 日志已关闭"
 		return src
 	}
-	if c.Output != "" && c.Output != "stdout" && c.Output != "stderr" {
+	if !singboxLogIsStdio(c.Output) {
 		if filepath.IsAbs(c.Output) {
 			src.mode, src.path, src.note = "file", c.Output, "跟随 sing-box 日志文件 "+c.Output
 			return src
@@ -606,6 +636,13 @@ func runSingboxLogFollow(ctx context.Context) error {
 	case <-time.After(5 * time.Minute):
 	}
 	return nil
+}
+
+// connLogStopFollowers 停掉连接日志的两个后台读取器（sing-box 日志跟随、
+// 端口内核日志读取）。优雅退出时调用，可重复调用。
+func connLogStopFollowers() {
+	connLogNodeFollower.set(false)
+	connLogPortFollower.set(false)
 }
 
 // connLogNodeKernelSync 由 pollIPLimits 每轮调：刷新 tag 缓存，按需启停跟随。
