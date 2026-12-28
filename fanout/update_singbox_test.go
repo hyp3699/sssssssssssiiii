@@ -428,3 +428,38 @@ func TestFetchSingboxReleasesStopsAtShortPageAndMaxPages(t *testing.T) {
 		t.Fatalf("最多应请求 5 页，实际 %d 次", requests)
 	}
 }
+
+// v1.10.3：同版本重打用 -xhttp-limiter-rN 新 tag（如 r2），pickSingboxRelease
+// 要认并能挑出来（releases 列表按时间倒序，r2 在前）；普通 -xhttp 与
+// 畸形后缀（-rc1 / -rx）跳过；固定哈希表里有 r2 双架构条目。
+func TestPickSingboxReleaseRebuildSuffix(t *testing.T) {
+	rels := []releaseInfo{
+		{TagName: "v1.14.11-xhttp"},
+		{TagName: "v1.14.11-xhttp-limiter-rc1"},
+		{TagName: "v1.14.11-xhttp-limiter-rx"},
+		{TagName: "v1.14.11-xhttp-limiter-r2", Body: "r2 notes"},
+		{TagName: "v1.14.11-xhttp-limiter"},
+	}
+	got := pickSingboxRelease(rels)
+	if got == nil || got.TagName != "v1.14.11-xhttp-limiter-r2" {
+		t.Fatalf("应挑 v1.14.11-xhttp-limiter-r2，实际 %+v", got)
+	}
+	// 草稿/预发布的 r2 跳过，回落到旧后缀正式版。
+	draft := []releaseInfo{
+		{TagName: "v1.14.11-xhttp-limiter-r3", Draft: true},
+		{TagName: "v1.14.11-xhttp-limiter-r2", Prerelease: true},
+		{TagName: "v1.14.11-xhttp-limiter"},
+	}
+	if got := pickSingboxRelease(draft); got == nil || got.TagName != "v1.14.11-xhttp-limiter" {
+		t.Fatalf("草稿/预发布 r2 应跳过并回落到旧后缀正式版，实际 %+v", got)
+	}
+	for arch, want := range map[string]string{
+		"amd64": "dbfa646fe238b1d726b17e7550671c79a4b72ee0fb322ef5c46e510a99fa2d54",
+		"arm64": "f59f8a4fb097771c7114bce5b6c415cc7bb13c8fa20ad73f64cc0e6c1a39e19f",
+	} {
+		key := "v1.14.11-xhttp-limiter-r2/linux-" + arch
+		if singboxPinnedHashes[key] != want {
+			t.Errorf("%s 固定哈希应为 %s，实际 %q", key, want, singboxPinnedHashes[key])
+		}
+	}
+}

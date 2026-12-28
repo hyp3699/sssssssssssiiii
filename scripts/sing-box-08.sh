@@ -4677,7 +4677,7 @@ install_singbox() {
     jq -r '[.[] |
         select(.prerelease==false) |
         select(.draft==false) |
-        select(.tag_name | endswith("-xhttp-limiter"))
+        select(.tag_name | test("-xhttp-limiter(-r[0-9]+)?$"))
     ][0].tag_name // empty')
 
 [ -n "$latest_tag" ] || {
@@ -4706,7 +4706,7 @@ if [ -z "$_sb_new" ]; then
     return 1
 fi
 chmod +x "$_sb_new"
-# 版本必须与本次取到的最新 tag 一致，且必须带 VLESS 加密补丁（-xhttp-limiter）。
+# 版本必须与本次取到的最新 tag 一致，且必须带 VLESS 加密补丁（-xhttp-limiter 或 -xhttp-limiter-rN）。
 _sb_ver=$("$_sb_new" version 2>/dev/null | head -n 1)
 [ -n "$_sb_ver" ] || { rm -rf "$_sb_tmp"; red "sing-box version 无法运行，安装中止"; return 1; }
 _sb_expect="${latest_tag#v}"

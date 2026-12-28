@@ -114,7 +114,7 @@ get_latest_xhttp_v2rayapi() {
     jq -r '[.[] |
         select(.prerelease==false) |
         select(.draft==false) |
-        select(.tag_name | endswith("-xhttp-limiter"))
+        select(.tag_name | test("-xhttp-limiter(-r[0-9]+)?$"))
     ][0].tag_name'
 }
 get_latest_argo() {

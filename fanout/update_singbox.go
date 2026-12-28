@@ -11,10 +11,11 @@ import (
 )
 
 // 系统页 sing-box 网页更新（v1.5.24）：只升版本号，版本类型不变——
-// 永远取 hyp3699/sssssssssssiiii 的最新 -xhttp-limiter Release
+// 永远取 hyp3699/sssssssssssiiii 的最新 limiter 内核 Release
 // （带流量统计 + 限速的那个版本），不换普通 xhttp 版、不换官方原版、
 // 不钉死 v1.14.7。releases/latest 不可靠（普通 xhttp 版可能更新），
-// 所以列 releases 挑最新 -xhttp-limiter 结尾的正式版。
+// 所以列 releases 挑最新 -xhttp-limiter / -xhttp-limiter-rN 正式版
+// （同版本重打用 -rN 新 tag，见 isSingboxLimiterTag）。
 //
 // 校验分三档（S5，v1.7.10）：Release 自带 checksums.txt 就用它验；
 // 没有就用 GitHub API 资产的 digest（sha256，和 release JSON 一起经 TLS 拿到）；
@@ -42,16 +43,21 @@ import (
 // trusted_source_rules：Cloudflare / AWS CloudFront / Gcore）：
 // Release checksums.txt 与 GitHub API 资产 digest 一致，amd64/arm64 包
 // 已下载实算 SHA256 一致。
-// 注：git tag v1.14.11-xhttp-limiter 仍指向 c37e1418（12-23），而资产是
-// 12-27 用 be32464 构建后覆盖的，tag 与构建 commit 不一致；后续可考虑
-// 新建 v1.14.11-xhttp-limiter-r2 或重打 tag（v1.10.3 未动远端 tag/资产）。
+// 2026-12-28 新建 tag/Release v1.14.11-xhttp-limiter-r2（从 68105eb 构建，
+// 含 e9853ca 的 trusted-xff 审计修复：缺头/私网头拒绝、隧道缺头拒绝、
+// CloudFront 无方括号 IPv6:port、XFF 兜底）：不再覆盖旧 tag
+// v1.14.11-xhttp-limiter 的 Release 资产（旧 tag 仍指 c37e1418）；
+// r2 的 checksums.txt 与 GitHub API 资产 digest 一致，amd64/arm64 包
+// 已下载实算 SHA256 一致。
 var singboxPinnedHashes = map[string]string{
-	"v1.14.8-xhttp-limiter/linux-amd64":  "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
-	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
-	"v1.14.10-xhttp-limiter/linux-amd64": "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
-	"v1.14.10-xhttp-limiter/linux-arm64": "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
-	"v1.14.11-xhttp-limiter/linux-amd64": "f84cfa6949787e2732b07c35472eda1ad30b406e55adad587f8b0f97917e282a",
-	"v1.14.11-xhttp-limiter/linux-arm64": "043128005b8dd0f04a02b39e19f54aae8fc83270c7be830716bf276b6357f270",
+	"v1.14.8-xhttp-limiter/linux-amd64":     "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
+	"v1.14.8-xhttp-limiter/linux-arm64":     "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
+	"v1.14.10-xhttp-limiter/linux-amd64":    "3e441df91068b946de750e821cabbf23c92d51b2ba98ebb762ed0e73cbbeb475",
+	"v1.14.10-xhttp-limiter/linux-arm64":    "34062a8dabf92933f83b7d855f8b0ebf225336d4c3ee2164755be40f8f3df2ed",
+	"v1.14.11-xhttp-limiter/linux-amd64":    "f84cfa6949787e2732b07c35472eda1ad30b406e55adad587f8b0f97917e282a",
+	"v1.14.11-xhttp-limiter/linux-arm64":    "043128005b8dd0f04a02b39e19f54aae8fc83270c7be830716bf276b6357f270",
+	"v1.14.11-xhttp-limiter-r2/linux-amd64": "dbfa646fe238b1d726b17e7550671c79a4b72ee0fb322ef5c46e510a99fa2d54",
+	"v1.14.11-xhttp-limiter-r2/linux-arm64": "f59f8a4fb097771c7114bce5b6c415cc7bb13c8fa20ad73f64cc0e6c1a39e19f",
 }
 
 // verifySingboxTarball 校验下载的 tarball（S5），来源顺序：
@@ -72,6 +78,35 @@ func verifySingboxTarball(rel *releaseInfo, assetName, tarPath string) error {
 
 const singboxRepo = "hyp3699/sssssssssssiiii"
 const singboxReleaseSuffix = "-xhttp-limiter"
+
+// isSingboxLimiterTag 报告 Release tag 是否本仓库的 limiter 内核版：
+// vX.Y.Z-xhttp-limiter，或同版本重打的 vX.Y.Z-xhttp-limiter-rN（如 -r2）。
+// 重打不能复用旧 tag（旧面板固定哈希按 tag 查、旧资产要保留），
+// 所以新构建用 -rN 新 tag 发布，这里一并认，普通 xhttp 版仍跳过。
+func isSingboxLimiterTag(tag string) bool {
+	tag = strings.TrimSpace(tag)
+	if !strings.HasPrefix(tag, "v") {
+		return false
+	}
+	if strings.HasSuffix(tag, singboxReleaseSuffix) {
+		return true
+	}
+	i := strings.LastIndex(tag, singboxReleaseSuffix+"-r")
+	if i <= 0 {
+		return false
+	}
+	n := tag[i+len(singboxReleaseSuffix)+len("-r"):]
+	if n == "" {
+		return false
+	}
+	for _, c := range n {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	// 后缀必须紧跟在版本号后（-xhttp-limiter-rN 结尾）。
+	return i+len(singboxReleaseSuffix)+len("-r")+len(n) == len(tag)
+}
 
 // githubAPI 是 GitHub API 根地址，单测里可以指到 httptest 服务器。
 var githubAPI = "https://api.github.com"
@@ -151,15 +186,16 @@ func fetchSingboxReleases() ([]releaseInfo, error) {
 	return all, nil
 }
 
-// pickSingboxRelease 从 releases 列表里挑最新 -xhttp-limiter 正式版：
-// 跳过草稿与预发布；releases API 本来就按时间倒序，所以第一个命中的就是最新。
+// pickSingboxRelease 从 releases 列表里挑最新 limiter 内核正式版
+// （-xhttp-limiter 或 -xhttp-limiter-rN）：跳过草稿与预发布；
+// releases API 本来就按时间倒序，所以第一个命中的就是最新。
 func pickSingboxRelease(rels []releaseInfo) *releaseInfo {
 	for i := range rels {
 		r := &rels[i]
 		if r.Draft || r.Prerelease {
 			continue
 		}
-		if !strings.HasSuffix(strings.TrimSpace(r.TagName), singboxReleaseSuffix) {
+		if !isSingboxLimiterTag(r.TagName) {
 			continue
 		}
 		return r
@@ -167,7 +203,8 @@ func pickSingboxRelease(rels []releaseInfo) *releaseInfo {
 	return nil
 }
 
-// checkSingboxUpdate 比对当前 sing-box 版本与最新 -xhttp-limiter Release。
+// checkSingboxUpdate 比对当前 sing-box 版本与最新 limiter 内核 Release
+// （-xhttp-limiter / -xhttp-limiter-rN）。
 func checkSingboxUpdate() (*SingboxUpdateStatus, error) {
 	rels, err := fetchSingboxReleases()
 	if err != nil {
@@ -313,7 +350,7 @@ var restartSingboxForUpdate = func() error {
 	return n.runner.restart()
 }
 
-// applySingboxUpdate 下载最新 -xhttp-limiter 包、校验、备份、替换、重启。
+// applySingboxUpdate 下载最新 limiter 内核包（-xhttp-limiter / -rN）、校验、备份、替换、重启。
 // 任何一步失败都不动线上二进制；重启后 check 不过则回滚旧二进制并再重启。
 func applySingboxUpdate(j *updateJob) {
 	err := applySingboxUpdateInner(j)
