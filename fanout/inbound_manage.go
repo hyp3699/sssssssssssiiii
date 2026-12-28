@@ -179,14 +179,7 @@ func handleNodeDetail(w http.ResponseWriter, r *http.Request) {
 		out["ipv6"] = v6
 		if l6 := nodeLinksV6(n.Links, v6); l6 != nil {
 			out["links_v6"] = l6
-			if frag6 := throneFragmentLinks(l6); frag6 != nil {
-				out["links_v6_frag"] = frag6
-			}
 		}
-	}
-	// 链接弹窗里的 Throne 分片链接（与 node.links 一一对应；不支持的协议是空串）
-	if frag := throneFragmentLinks(n.Links); frag != nil {
-		out["links_frag"] = frag
 	}
 	writeJSON(w, http.StatusOK, out)
 }

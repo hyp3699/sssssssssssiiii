@@ -867,16 +867,10 @@ function linkCardHTML(l, tag){
     + '<div class="share">' + esc(preview) + '</div></div>';
 }
 
-// 链接弹窗：原链接卡（IPv4 / IPv6）不动；支持的协议在下面追加 Throne 分片链接卡
-// （frag / frag6 与 links / links_v6 一一对应，空串或没有该字段就不加）。
-function linkCardsHTML(links, l6, frag, frag6){
-  const f = Array.isArray(frag) ? frag : [], f6 = Array.isArray(frag6) ? frag6 : [];
+function linkCardsHTML(links, l6){
   return (links || []).map((l, i) => {
     const v6 = Array.isArray(l6) ? l6[i] : '';
-    let html = v6 ? linkCardHTML(l, 'IPv4') + linkCardHTML(v6, 'IPv6') : linkCardHTML(l, '');
-    if(f[i]) html += linkCardHTML(f[i], v6 ? 'IPv4 分片 (Throne)' : '分片 (Throne)');
-    if(v6 && f6[i]) html += linkCardHTML(f6[i], 'IPv6 分片 (Throne)');
-    return html;
+    return v6 ? linkCardHTML(l, 'IPv4') + linkCardHTML(v6, 'IPv6') : linkCardHTML(l, '');
   }).join('');
 }
 
@@ -892,7 +886,7 @@ async function showNodeLinks(file){
   const n = d.node || {};
   $('#lktitle').textContent = '分享链接 · ' + (n.tag || file);
   const links = n.links || [];
-  let html = links.length ? linkCardsHTML(links, d.links_v6, d.links_frag, d.links_v6_frag) : '<div class="empty small">还没有链接文件</div>';
+  let html = links.length ? linkCardsHTML(links, d.links_v6) : '<div class="empty small">还没有链接文件</div>';
   // v1.5.24：ShadowTLS 单条链接连上也走不通，要走 JSON 订阅。
   if(n.protocol === 'shadowtls'){
     html += '<div class="dim lnote">ShadowTLS 单条链接连不通，用 JSON 订阅导入：用户页 → 该用户 → “JSON 订阅”。</div>';
