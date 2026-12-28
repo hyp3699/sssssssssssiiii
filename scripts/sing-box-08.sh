@@ -236,6 +236,19 @@ port_is_used() {
     fi
 }
 
+# 该 iptables/ip6tables 里是否有 Docker 的链。有 Docker 链时绝不能
+# -F/-X 清空 iptables，否则会冲掉 DOCKER / DOCKER-USER / DOCKER-ISOLATION
+# 与 FORWARD 等 Docker 规则（容器网络会断）。
+_iptables_has_docker_chains() {
+    local bin="$1"
+    command -v "$bin" >/dev/null 2>&1 || return 1
+    "$bin" -S 2>/dev/null | grep -qE '^-N (DOCKER|DOCKER-USER|DOCKER-ISOLATION-STAGE-[0-9]+)' && return 0
+    "$bin" -t nat -S 2>/dev/null | grep -qE '^-N (DOCKER|DOCKER-USER|DOCKER-ISOLATION-STAGE-[0-9]+)' && return 0
+    "$bin" -n -L DOCKER-USER >/dev/null 2>&1 && return 0
+    "$bin" -t nat -n -L DOCKER >/dev/null 2>&1 && return 0
+    return 1
+}
+
 # 只用 nftables：停用并卸载其他防火墙（ufw / firewalld），清理旧 iptables 持久化规则
 # 注意：不卸载 iptables 命令本身（很多系统上它是 iptables-nft 包装）。
 remove_other_firewalls() {
@@ -253,22 +266,29 @@ remove_other_firewalls() {
     fi
     rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/sysconfig/iptables /etc/sysconfig/ip6tables 2>/dev/null || true
     if command -v iptables >/dev/null 2>&1; then
-        iptables -P INPUT ACCEPT 2>/dev/null || true
-        iptables -P FORWARD ACCEPT 2>/dev/null || true
-        iptables -F 2>/dev/null || true
-        iptables -X 2>/dev/null || true
+        if _iptables_has_docker_chains iptables; then
+            yellow "检测到 Docker 的 iptables 规则，跳过清空 iptables（保留 Docker 链与转发规则）。"
+        else
+            iptables -P INPUT ACCEPT 2>/dev/null || true
+            iptables -P FORWARD ACCEPT 2>/dev/null || true
+            iptables -F 2>/dev/null || true
+            iptables -X 2>/dev/null || true
+        fi
     fi
     if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -P INPUT ACCEPT 2>/dev/null || true
-        ip6tables -P FORWARD ACCEPT 2>/dev/null || true
-        ip6tables -F 2>/dev/null || true
-        ip6tables -X 2>/dev/null || true
+        if _iptables_has_docker_chains ip6tables; then
+            yellow "检测到 Docker 的 ip6tables 规则，跳过清空 ip6tables（保留 Docker 链与转发规则）。"
+        else
+            ip6tables -P INPUT ACCEPT 2>/dev/null || true
+            ip6tables -P FORWARD ACCEPT 2>/dev/null || true
+            ip6tables -F 2>/dev/null || true
+            ip6tables -X 2>/dev/null || true
+        fi
     fi
 }
 
-# 自动检测并安装 nftables
-check_and_install_nftables() {
-    remove_other_firewalls
+# 只确保 nft 命令可用（缺失才自动安装），不动 iptables / 其他防火墙
+ensure_nft_installed() {
     if ! command -v nft &> /dev/null; then
         echo -e "\033[0;33m[!] 检测到系统未安装 nftables，正在自动安装...\033[0m"
         if [ -f /etc/debian_version ]; then
@@ -292,6 +312,12 @@ check_and_install_nftables() {
         echo -e "\033[0;32m[+] nftables 自动安装完成！\033[0m"
         sleep 1
     fi
+}
+
+# 自动检测并安装 nftables（首次安装流程：同时停用/清理其他防火墙）
+check_and_install_nftables() {
+    remove_other_firewalls
+    ensure_nft_installed
 }
 is_cf_supported_port() {
     local port="$1"
@@ -13339,19 +13365,60 @@ save_nft_rules() {
     local conf="/etc/nftables.conf"
     local tmp_conf="/etc/nftables.conf.tmp"
     local rules_content
-    # nft list ruleset 输出的表头是 "table inet f2b-table {"（带 {），
-    # /^table inet f2b-table$/ 永远匹配不到，f2b 表会一直被写进持久化文件。
+    # 只持久化脚本/面板自己能认的表，并跳过 Docker 的 iptables-nft 表和
+    # fail2ban 的 f2b-table：不能写 flush ruleset（加载时清空全部表会把
+    # Docker 的 DOCKER/DOCKER-USER/FORWARD 规则一起冲掉，容器断网），
+    # 也不能把 Docker 的表快照写进配置（开机加载会重建/覆盖 Docker 规则）。
+    # 每个保留的表前用「table X / delete table X」声明再删一次（缺少时
+    # table 声明会创建空表、delete 不报错），原子替换该表而不动其他表。
     rules_content=$(nft list ruleset 2>/dev/null | awk '
-        BEGIN { skip=0 }
-        /^table inet f2b-table[[:space:]]*\{?$/ { skip=1; next }
-        /^table / { skip=0 }
-        !skip { print }
+        function brace_delta(line,    i, c, n, q) {
+            n = 0; q = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (c == "\"") { q = !q; continue }
+                if (q) continue
+                if (c == "{") n++
+                else if (c == "}") n--
+            }
+            return n
+        }
+        function emit_block() {
+            if (nb > 0 && !skip_this) {
+                decl = block[1]
+                sub(/[[:space:]]*\{.*$/, "", decl)
+                print decl
+                print "delete " decl
+                for (i = 1; i <= nb; i++) print block[i]
+                print ""
+            }
+            nb = 0; skip_this = 0; depth = 0; in_table = 0
+        }
+        BEGIN { nb = 0; skip_this = 0; depth = 0; in_table = 0 }
+        /^table / {
+            emit_block()
+            in_table = 1
+            nb = 1
+            block[nb] = $0
+            skip_this = 0
+            if ($3 == "f2b-table" || tolower($3) ~ /docker/) skip_this = 1
+            depth = brace_delta($0)
+            if (depth <= 0) emit_block()
+            next
+        }
+        in_table {
+            nb++
+            block[nb] = $0
+            if ($1 == "chain" && $2 ~ /^DOCKER/) skip_this = 1
+            depth += brace_delta($0)
+            if (depth <= 0) emit_block()
+        }
+        END { emit_block() }
     ')
     if [ -z "$rules_content" ]; then
         return 1
     fi
-    echo "flush ruleset" > "$tmp_conf"
-    echo "$rules_content" >> "$tmp_conf"
+    printf '%s\n' "$rules_content" > "$tmp_conf"
     if nft -c -f "$tmp_conf" &>/dev/null; then
         # 不用 mv：/etc/nftables.conf 被 bind-mount 或设了不可变位时 mv 会失败，
         # cat 覆盖则能正常写入，也保留原文件的权限/属主。
@@ -14302,7 +14369,9 @@ PYEOF
 # Iptables简单管理
 ipt_msg() { echo -e "${1}${2}\033[0m"; }
 iptables_ssl() {
-    check_and_install_nftables
+    # 防火墙面板每次进入/重绘只确保 nft 命令可用：不能调 remove_other_firewalls，
+    # 否则会清空 iptables/ip6tables，冲掉 Docker 的 DOCKER/DOCKER-USER/FORWARD 规则。
+    ensure_nft_installed
     clear
     check_rule_files
     local tag="ScriptManaged"

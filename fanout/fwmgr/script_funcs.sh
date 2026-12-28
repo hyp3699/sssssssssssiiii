@@ -235,19 +235,60 @@ save_nft_rules() {
     local conf="/etc/nftables.conf"
     local tmp_conf="/etc/nftables.conf.tmp"
     local rules_content
-    # nft list ruleset 输出的表头是 "table inet f2b-table {"（带 {），
-    # /^table inet f2b-table$/ 永远匹配不到，f2b 表会一直被写进持久化文件。
+    # 只持久化脚本/面板自己能认的表，并跳过 Docker 的 iptables-nft 表和
+    # fail2ban 的 f2b-table：不能写 flush ruleset（加载时清空全部表会把
+    # Docker 的 DOCKER/DOCKER-USER/FORWARD 规则一起冲掉，容器断网），
+    # 也不能把 Docker 的表快照写进配置（开机加载会重建/覆盖 Docker 规则）。
+    # 每个保留的表前用「table X / delete table X」声明再删一次（缺少时
+    # table 声明会创建空表、delete 不报错），原子替换该表而不动其他表。
     rules_content=$(nft list ruleset 2>/dev/null | awk '
-        BEGIN { skip=0 }
-        /^table inet f2b-table[[:space:]]*\{?$/ { skip=1; next }
-        /^table / { skip=0 }
-        !skip { print }
+        function brace_delta(line,    i, c, n, q) {
+            n = 0; q = 0
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1)
+                if (c == "\"") { q = !q; continue }
+                if (q) continue
+                if (c == "{") n++
+                else if (c == "}") n--
+            }
+            return n
+        }
+        function emit_block() {
+            if (nb > 0 && !skip_this) {
+                decl = block[1]
+                sub(/[[:space:]]*\{.*$/, "", decl)
+                print decl
+                print "delete " decl
+                for (i = 1; i <= nb; i++) print block[i]
+                print ""
+            }
+            nb = 0; skip_this = 0; depth = 0; in_table = 0
+        }
+        BEGIN { nb = 0; skip_this = 0; depth = 0; in_table = 0 }
+        /^table / {
+            emit_block()
+            in_table = 1
+            nb = 1
+            block[nb] = $0
+            skip_this = 0
+            if ($3 == "f2b-table" || tolower($3) ~ /docker/) skip_this = 1
+            depth = brace_delta($0)
+            if (depth <= 0) emit_block()
+            next
+        }
+        in_table {
+            nb++
+            block[nb] = $0
+            if ($1 == "chain" && $2 ~ /^DOCKER/) skip_this = 1
+            depth += brace_delta($0)
+            if (depth <= 0) emit_block()
+        }
+        END { emit_block() }
     ')
     if [ -z "$rules_content" ]; then
         return 1
     fi
-    echo "flush ruleset" > "$tmp_conf"
-    echo "$rules_content" >> "$tmp_conf"
+    printf '%s\n' "$rules_content" > "$tmp_conf"
     if nft -c -f "$tmp_conf" &>/dev/null; then
         # 不用 mv：/etc/nftables.conf 被 bind-mount 或设了不可变位时 mv 会失败，
         # cat 覆盖则能正常写入，也保留原文件的权限/属主。
