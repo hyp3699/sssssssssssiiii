@@ -42,6 +42,9 @@ import (
 // trusted_source_rules：Cloudflare / AWS CloudFront / Gcore）：
 // Release checksums.txt 与 GitHub API 资产 digest 一致，amd64/arm64 包
 // 已下载实算 SHA256 一致。
+// 注：git tag v1.14.11-xhttp-limiter 仍指向 c37e1418（12-23），而资产是
+// 12-27 用 be32464 构建后覆盖的，tag 与构建 commit 不一致；后续可考虑
+// 新建 v1.14.11-xhttp-limiter-r2 或重打 tag（v1.10.3 未动远端 tag/资产）。
 var singboxPinnedHashes = map[string]string{
 	"v1.14.8-xhttp-limiter/linux-amd64":  "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
 	"v1.14.8-xhttp-limiter/linux-arm64":  "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",

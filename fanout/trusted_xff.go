@@ -35,8 +35,10 @@ package main
 //   - AWS 规则（段文件非空才写）：CloudFront-Viewer-Address，peers=AWS
 //     回源段，strip_port（剥 ":port"），fallback_xff（头缺失/无效取 XFF
 //     最右合法非边缘）；
-//   - Gcore 规则（段文件非空才写）：X-Real-IP，peers=Gcore 段，
-//     fallback_xff。
+//   - Gcore 规则（段文件非空才写）：默认只信 X-Forwarded-For（header 写
+//     X-Forwarded-For + fallback_xff，peers=Gcore 段）——Gcore 未承诺
+//     覆盖客户端自带的 X-Real-IP，默认不信 X-Real-IP；设环境变量
+//     FANOUT_GCORE_TRUST_X_REAL_IP=1（v1.10.3 退路）才改回 X-Real-IP 优先。
 // 所以 CloudFront / Gcore 对端伪造 CF-Connecting-IP、直连对端伪造任何
 // 头都不认；回环只进 CF 规则（AWS/Gcore 规则绝不采信回环转来的头），
 // AWS/Gcore 段为空（没同步过/文件坏）时不写空 peers 规则（内核启动会
@@ -187,7 +189,9 @@ type trustedSourceRule struct {
 //     cloudflared 从本机回环回源）；CF 头是纯 IP，不剥端口、不回退 XFF；
 //   - AWS CloudFront（段非空才写）：CloudFront-Viewer-Address，peers=AWS
 //     回源段，strip_port + fallback_xff；
-//   - Gcore（段非空才写）：X-Real-IP，peers=Gcore 段，fallback_xff。
+//   - Gcore（段非空才写）：默认 X-Forwarded-For + fallback_xff（Gcore 未
+//     承诺覆盖 X-Real-IP；FANOUT_GCORE_TRUST_X_REAL_IP=1 时改回 X-Real-IP
+//     优先 + fallback_xff），peers=Gcore 段。
 //
 // 回环只加进 CF 规则（AWS/Gcore 规则绝不采信回环转来的头）；段为空时
 // 不写空 peers 规则（内核对空 peers 启动报错）。直连、未识别为 CDN/隧道
@@ -221,8 +225,12 @@ func nodeTrustedRules(n *node) []trustedSourceRule {
 		})
 	}
 	if gcorePeers := currentGcoreEdgeCIDRs(); len(gcorePeers) > 0 {
+		header := "X-Forwarded-For" // 默认不信客户端可能透传的 X-Real-IP
+		if gcoreTrustXRealIP() {
+			header = "X-Real-IP"
+		}
 		rules = append(rules, trustedSourceRule{
-			Header:      "X-Real-IP",
+			Header:      header,
 			Peers:       gcorePeers,
 			FallbackXFF: true,
 		})

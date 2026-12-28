@@ -37,10 +37,25 @@ Per-vendor rules (Cloudflare + AWS CloudFront + Gcore on the same node):
                  { "header": "CF-Connecting-IP", "peers": ["173.245.48.0/20"] },
                  { "header": "CloudFront-Viewer-Address", "peers": ["52.84.0.0/15"],
                    "strip_port": true, "fallback_xff": true },
-                 { "header": "X-Real-IP", "peers": ["92.223.84.0/24"],
+                 { "header": "X-Forwarded-For", "peers": ["92.223.84.0/24"],
                    "fallback_xff": true }
                ] }
 ```
+
+Gcore does not guarantee overwriting a client-supplied `X-Real-IP`; the
+fanout panel therefore emits a Gcore rule with `header: X-Forwarded-For`
+(+ `fallback_xff`) by default, and only switches back to `X-Real-IP` when
+`FANOUT_GCORE_TRUST_X_REAL_IP=1` is set after verifying real Gcore traffic.
+
+Rule header values, XFF fallback entries and legacy header values must be
+public addresses: private, loopback, link-local, unspecified, multicast and
+reserved ranges are rejected as invalid (a forged `10.x` / `127.0.0.1`
+header cannot hit loopback/private exemptions). Duplicate lines of a
+single-value header are invalid; duplicate `X-Forwarded-For` lines are
+joined as a comma list before the right-to-left scan. For
+`CloudFront-Viewer-Address`, `strip_port` also accepts AWS's unbracketed
+`IPv6:port` form when unambiguous (e.g. `2001:db8::1:46532`); ambiguous
+values such as `2001:db8::1:443` are rejected so XFF is used instead.
 
 Naive / http / mixed have no transport object, so the same fields sit
 directly on the inbound:

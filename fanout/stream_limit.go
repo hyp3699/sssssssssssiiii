@@ -58,7 +58,11 @@ func currentStreamLimitInputs() streamLimitInputs {
 		in.or = true
 		if len(in.custom) == 0 {
 			tcp, _, _, _ := portSourceRestricts(streamJudgePort)
-			if tcp.Mode != "" && tcp.Mode != ipModeNone {
+			// 「仅 CDN IP」来源限制不参与 stream 和的或放行：CDN 回源走默认
+			// SNI 分支交 http 层判，Reality/无 SNI 分支的正常客户端从不来自
+			// CDN 边缘段；若按 CDN 源放行，等于给 CF Workers connect()
+			// （对端是 CF 段）留门直接进 Reality/无 SNI（v1.10.3）。
+			if tcp.Mode != "" && tcp.Mode != ipModeNone && tcp.Mode != ipModeCDN {
 				r := tcp
 				in.orSrc = &r
 			}
@@ -99,7 +103,7 @@ func renderNginxStreamLimit(in streamLimitInputs, db *provinceDBState) (string, 
 		b.WriteString("geo $remote_addr $fanout_stream_custom_443 {\n    default 0;\n")
 		seen := map[string]bool{}
 		for _, cidr := range append(append([]string{}, exempt...), in.custom...) {
-			if seen[cidr] || !validIPOrCIDR(cidr) {
+			if seen[cidr] || !validIPOrCIDR(cidr) || nginxGeoBadIP(cidr) {
 				continue
 			}
 			seen[cidr] = true
@@ -115,7 +119,7 @@ func renderNginxStreamLimit(in streamLimitInputs, db *provinceDBState) (string, 
 		switch {
 		case len(in.custom) > 0:
 			other = "$fanout_stream_custom_443"
-		case in.orSrc != nil:
+		case in.orSrc != nil && in.orSrc.Mode != ipModeCDN:
 			switch in.orSrc.Mode {
 			case ipModeIPv4:
 				b.WriteString("map $remote_addr $fanout_stream_src_443 {\n    \"~:\" 0;\n    default 1;\n}\n")

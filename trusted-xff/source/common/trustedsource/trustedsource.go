@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
 
@@ -240,48 +241,160 @@ func (c Config) isEdgeAddr(addr netip.Addr) bool {
 	return false
 }
 
-// parseRuleHeaderValue parses a rule header value: a single plain IP
-// (IPv4 or IPv6), or, when stripPort is set, an "IP:port" /
-// "[IPv6]:port" pair (CloudFront-Viewer-Address). Lists, garbage and
-// zoned addresses are rejected; IPv4-mapped IPv6 is unmapped.
+// isPublicClientAddr reports whether addr is usable as a public client
+// address: unspecified, loopback, private, link-local, multicast and
+// reserved ranges (IPv4 CGNAT 100.64/10, 0/8, 192.0.0/24, 198.18/15,
+// 240/4; IPv6 fc00::/7, fe80::/10, ff00::/8, ::, ::1) are rejected so a
+// forged CDN header value can never hit loopback/private exemptions.
+// IPv6 documentation 2001:db8::/32 is left accepted (tests use it).
+func isPublicClientAddr(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return false
+	}
+	a = a.Unmap()
+	if a.IsUnspecified() || a.IsLoopback() || a.IsPrivate() ||
+		a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+		a.IsInterfaceLocalMulticast() || a.IsMulticast() {
+		return false
+	}
+	if a.Is4() {
+		b := a.As4()
+		switch {
+		case b[0] == 0:
+			return false
+		case b[0] == 100 && b[1] >= 64 && b[1] <= 127:
+			return false
+		case b[0] == 192 && b[1] == 0 && b[2] == 0:
+			return false
+		case b[0] == 198 && (b[1] == 18 || b[1] == 19):
+			return false
+		case b[0] >= 240:
+			return false
+		}
+	}
+	return true
+}
+
+// splitUnbracketedIPv6Port splits an unbracketed "IPv6:port" value (AWS
+// CloudFront-Viewer-Address can arrive that way, e.g. 2001:db8::1:46532)
+// at the last colon when the tail is a 1-5 digit port and the prefix is a
+// valid IPv6 address. A plain IPv6 like 2001:db8::1234 leaves the invalid
+// prefix "2001:db8:" and returns false.
+func splitUnbracketedIPv6Port(v string) (netip.Addr, bool) {
+	i := strings.LastIndexByte(v, ':')
+	if i <= 0 || i >= len(v)-1 {
+		return netip.Addr{}, false
+	}
+	portStr := v[i+1:]
+	if len(portStr) < 1 || len(portStr) > 5 {
+		return netip.Addr{}, false
+	}
+	for j := 0; j < len(portStr); j++ {
+		if portStr[j] < '0' || portStr[j] > '9' {
+			return netip.Addr{}, false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return netip.Addr{}, false
+	}
+	prefix, err := netip.ParseAddr(v[:i])
+	if err != nil || prefix.Zone() != "" || !prefix.Is6() {
+		return netip.Addr{}, false
+	}
+	return prefix, true
+}
+
+// parseCloudFrontViewerAddress parses CloudFront-Viewer-Address:
+// "1.2.3.4:56789", "[IPv6]:port", plain "1.2.3.4", plain IPv6, and
+// AWS's unbracketed "IPv6:port" when it is unambiguous. An ambiguous
+// value (valid as both a plain IPv6 and IPv6:port, e.g. 2001:db8::1:443)
+// is rejected so the caller falls back to X-Forwarded-For.
+func parseCloudFrontViewerAddress(v string) (netip.Addr, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.ContainsAny(v, ", \t\r\n") {
+		return netip.Addr{}, false
+	}
+	if addrPort, err := netip.ParseAddrPort(v); err == nil {
+		if addrPort.Addr().Zone() != "" {
+			return netip.Addr{}, false
+		}
+		return addrPort.Addr().Unmap(), true
+	}
+	if addr, err := netip.ParseAddr(v); err == nil {
+		if addr.Zone() != "" {
+			return netip.Addr{}, false
+		}
+		addr = addr.Unmap()
+		if addr.Is6() && strings.Count(v, ":") >= 2 {
+			if _, ok := splitUnbracketedIPv6Port(v); ok {
+				return netip.Addr{}, false
+			}
+		}
+		return addr, true
+	}
+	if prefix, ok := splitUnbracketedIPv6Port(v); ok {
+		return prefix.Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// parseRuleHeaderValue parses a rule header value: a single plain public
+// IP (IPv4 or IPv6), or, when stripPort is set, an "IP:port" /
+// "[IPv6]:port" / unambiguous unbracketed IPv6:port pair
+// (CloudFront-Viewer-Address). Lists (comma/space, which is also how nginx
+// and this package expose duplicate single-value headers), garbage, zoned
+// and non-public addresses are rejected; IPv4-mapped IPv6 is unmapped.
 func parseRuleHeaderValue(value string, stripPort bool) (netip.Addr, bool) {
 	value = strings.TrimSpace(value)
-	if value == "" {
+	if value == "" || strings.ContainsAny(value, ", \t\r\n") {
 		return netip.Addr{}, false
 	}
 	if stripPort {
-		if addrPort, err := netip.ParseAddrPort(value); err == nil {
-			if addrPort.Addr().Zone() != "" {
-				return netip.Addr{}, false
-			}
-			return addrPort.Addr().Unmap(), true
+		addr, ok := parseCloudFrontViewerAddress(value)
+		if !ok || !isPublicClientAddr(addr) {
+			return netip.Addr{}, false
 		}
+		return addr.Unmap(), true
 	}
 	addr, err := netip.ParseAddr(value)
 	if err != nil || addr.Zone() != "" {
 		return netip.Addr{}, false
 	}
-	return addr.Unmap(), true
+	addr = addr.Unmap()
+	if !isPublicClientAddr(addr) {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }
 
 // parseXFFEntry parses one X-Forwarded-For entry: a plain IP or an
-// "IP:port" / "[IPv6]:port" pair. Zoned addresses are rejected.
+// "IP:port" / "[IPv6]:port" pair. Zoned and non-public addresses are
+// rejected (invalid entries are skipped by the right-to-left scan).
 func parseXFFEntry(entry string) (netip.Addr, bool) {
 	entry = strings.TrimSpace(entry)
-	if entry == "" {
+	if entry == "" || strings.ContainsAny(entry, ", \t\r\n") {
 		return netip.Addr{}, false
 	}
 	if addr, err := netip.ParseAddr(entry); err == nil {
 		if addr.Zone() != "" {
 			return netip.Addr{}, false
 		}
-		return addr.Unmap(), true
+		addr = addr.Unmap()
+		if !isPublicClientAddr(addr) {
+			return netip.Addr{}, false
+		}
+		return addr, true
 	}
 	if addrPort, err := netip.ParseAddrPort(entry); err == nil {
 		if addrPort.Addr().Zone() != "" {
 			return netip.Addr{}, false
 		}
-		return addrPort.Addr().Unmap(), true
+		addr := addrPort.Addr().Unmap()
+		if !isPublicClientAddr(addr) {
+			return netip.Addr{}, false
+		}
+		return addr, true
 	}
 	return netip.Addr{}, false
 }
@@ -338,8 +451,26 @@ func (c Config) resolveRule(peer M.Socksaddr, rule Rule, get HeaderLookup) M.Soc
 	return peer
 }
 
+// httpHeaderLookup adapts http.Header to HeaderLookup: duplicate lines of
+// X-Forwarded-For are joined with commas (a comma-separated list), while
+// duplicate lines of a single-value header are joined with commas so the
+// strict single-IP parser rejects them as invalid (matching nginx).
+func httpHeaderLookup(header http.Header) HeaderLookup {
+	return func(name string) string {
+		vals := header.Values(name)
+		switch len(vals) {
+		case 0:
+			return ""
+		case 1:
+			return vals[0]
+		default:
+			return strings.Join(vals, ",")
+		}
+	}
+}
+
 // Resolve applies legacy header mode to one header value: when the
-// peer is trusted and value is a single valid IP, the source IP is
+// peer is trusted and value is a single valid public IP, the source IP is
 // replaced (peer port kept); in every other case the peer is returned
 // as-is.
 func (c Config) Resolve(peer M.Socksaddr, headerValue string) M.Socksaddr {
@@ -347,11 +478,11 @@ func (c Config) Resolve(peer M.Socksaddr, headerValue string) M.Socksaddr {
 	if c.header == "" || !c.PeerTrusted(peer) {
 		return peer
 	}
-	addr, err := netip.ParseAddr(strings.TrimSpace(headerValue))
-	if err != nil || addr.Zone() != "" {
+	addr, ok := parseRuleHeaderValue(headerValue, false)
+	if !ok {
 		return peer
 	}
-	peer.Addr = addr.Unmap()
+	peer.Addr = addr
 	return peer.Unwrap()
 }
 
@@ -365,11 +496,12 @@ func headerMapLookup(values map[string]string) HeaderLookup {
 // the naive inbound).
 func (c Config) SourceHTTP(request *http.Request) M.Socksaddr {
 	peer := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+	get := httpHeaderLookup(request.Header)
 	if i, ok := c.matchRule(peer); ok {
-		return c.resolveRule(peer, c.rules[i], request.Header.Get)
+		return c.resolveRule(peer, c.rules[i], get)
 	}
 	if c.header != "" {
-		return c.Resolve(peer, request.Header.Get(c.header))
+		return c.Resolve(peer, get(c.header))
 	}
 	if c.trustedXForwardedFor {
 		return sHttp.SourceAddress(request)
@@ -457,13 +589,15 @@ const HeaderSniffTimeout = 5 * time.Second
 // MaxSniffHeadBytes caps the request head SniffHeaders will buffer.
 const MaxSniffHeadBytes = 64 * 1024
 
-// SniffHeaders reads one HTTP request head from reader, extracts the
-// first value of every header named in names (case-insensitive) and
-// returns them keyed by lowercase name, together with a replay reader
-// that yields the head followed by the rest of the stream, so the
-// handshake library still sees the untouched request. Headers that are
-// absent are not in the map. The caller is responsible for any read
-// deadline on the underlying connection.
+// SniffHeaders reads one HTTP request head from reader, extracts every
+// header named in names (case-insensitive) and returns them keyed by
+// lowercase name, together with a replay reader that yields the head
+// followed by the rest of the stream, so the handshake library still
+// sees the untouched request. Duplicate lines of a header are joined
+// with commas (X-Forwarded-For becomes one list; a duplicated single-
+// value header like CF-Connecting-IP becomes invalid when parsed).
+// Headers that are absent are not in the map. The caller is responsible
+// for any read deadline on the underlying connection.
 func SniffHeaders(reader io.Reader, names []string) (values map[string]string, replay io.Reader, err error) {
 	want := make(map[string]bool, len(names))
 	for _, name := range names {
@@ -473,6 +607,7 @@ func SniffHeaders(reader io.Reader, names []string) (values map[string]string, r
 		}
 	}
 	values = make(map[string]string, len(want))
+	seen := make(map[string]bool, len(want))
 	buffered := bufio.NewReader(reader)
 	var head bytes.Buffer
 	firstLine := true
@@ -493,8 +628,12 @@ func SniffHeaders(reader io.Reader, names []string) (values map[string]string, r
 		if name, val, ok := strings.Cut(trimmed, ":"); ok {
 			lower := strings.ToLower(strings.TrimSpace(name))
 			if want[lower] {
-				if _, seen := values[lower]; !seen {
-					values[lower] = strings.TrimSpace(val)
+				v := strings.TrimSpace(val)
+				if !seen[lower] {
+					values[lower] = v
+					seen[lower] = true
+				} else {
+					values[lower] += "," + v
 				}
 			}
 		}

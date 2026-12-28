@@ -242,18 +242,25 @@ func TestRenderNginxGeoThreeCDNBlocks(t *testing.T) {
 		"    92.223.84.0/24 1;",
 		"    2a03:90c0:62::72/128 1;",
 		`map $http_cloudfront_viewer_address $fanout_cfva_ip {`,
-		`"~^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]+$" $1;`,
-		`"~^\[([0-9a-fA-F:]+)\]:[0-9]+$" $1;`,
-		`map $http_x_forwarded_for $fanout_xff_last {`,
+		`"~^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]{1,5}$" $1;`,
+		`"~^\[([0-9a-fA-F:]+)\]:[0-9]{1,5}$" $1;`,
+		`"~^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F]):[0-9]{5}$" $1;`,
+		`map $http_x_forwarded_for $fanout_xff_last_raw {`,
 		`"~([^,\s]+)\s*$" $1;`,
-		`map "$fanout_peer_aws|$fanout_cfva_ip|$fanout_xff_last" $fanout_aws_ip {`,
+		`map $http_x_forwarded_for $fanout_xff_prev_raw {`,
+		`map "$fanout_peer_aws|$fanout_cfva_ok|$fanout_xff_ip" $fanout_aws_ip {`,
 		`"~^1\|([^|]+)\|.*$" $1;`,
-		`"~^1\|\|([^|]+)$" $1;`,
-		`map "$fanout_peer_gcore|$http_x_real_ip|$fanout_xff_last" $fanout_gcore_ip {`,
+		`"~^1\|\|(.+)$" $1;`,
+		`"~^1\|" 0.0.0.0;`,
+		`map "$fanout_peer_gcore|$fanout_xff_ip" $fanout_gcore_ip {`,
 		`map $fanout_gcore_ip $fanout_cdn_after_gcore {`,
 		`map $fanout_aws_ip $fanout_cdn_after_aws {`,
-		`map "$fanout_peer_trusted:$http_cf_connecting_ip" $fanout_client_ip {`,
+		`map "$fanout_cf_ok|$fanout_cdn_after_aws" $fanout_client_ip_chain {`,
+		`map "$fanout_peer_any_cdn|$fanout_client_ip_chain_nonpub" $fanout_client_ip {`,
 		"    default $fanout_cdn_after_aws;",
+		"geo $fanout_cf_hdr_ip $fanout_cf_hdr_nonpub {",
+		"geo $fanout_xff_last_ip $fanout_xff_last_edge {",
+		"geo $fanout_cfva_ip $fanout_cfva_edge {",
 	} {
 		if !strings.Contains(geo, want) {
 			t.Errorf("geo 缺 %q:\n%s", want, geo)
@@ -261,12 +268,15 @@ func TestRenderNginxGeoThreeCDNBlocks(t *testing.T) {
 	}
 	// 确认生成的 map 正则能被正则引擎编译（无语法错误）。
 	for _, pat := range []string{
-		`^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]+$`,
-		`^\[([0-9a-fA-F:]+)\]:[0-9]+$`,
+		`^([0-9]{1,3}(\.[0-9]{1,3}){3}):[0-9]{1,5}$`,
+		`^\[([0-9a-fA-F:]+)\]:[0-9]{1,5}$`,
+		`^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F]):[0-9]{5}$`,
 		`([^,\s]+)\s*$`,
-		`^1:(.+)$`,
+		`^1\|([^|]+)$`,
 		`^1\|([^|]+)\|.*$`,
-		`^1\|\|([^|]+)$`,
+		`^1\|\|(.+)$`,
+		`^([^|]+)\|0$`,
+		`^([^|]+)\|0\|0$`,
 	} {
 		if _, err := regexp.Compile(pat); err != nil {
 			t.Errorf("正则 %q 编译失败: %v", pat, err)

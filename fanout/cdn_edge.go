@@ -18,14 +18,29 @@ package main
 // 真实 IP 还原口径（严格按对端所属厂商选头，直连伪造头一律不认）：
 //   - Cloudflare：对端在 CF 段内 → CF-Connecting-IP（单 IP）；
 //   - AWS CloudFront：对端在 AWS 段内 → CloudFront-Viewer-Address
-//     （"IP:port" 或 "[IPv6]:port"，剥端口），没有/无效则 X-Forwarded-For
-//     最右一个合法非边缘 IP（CloudFront 会把真实客户端 IP 追加在末尾）；
-//   - Gcore：对端在 Gcore 段内 → X-Real-IP（单 IP，优先），没有/无效则
-//     X-Forwarded-For 最右一个合法非边缘 IP（Gcore 同样追加在末尾）；
+//     （"IP:port"、"[IPv6]:port" 或 AWS 实测的无方括号 IPv6:port；
+//     无歧义才剥端口），没有/无效则 X-Forwarded-For 最右一个合法非边缘
+//     公网 IP（CloudFront 会把真实客户端 IP 追加在末尾）；
+//   - Gcore：对端在 Gcore 段内 → 默认只信 X-Forwarded-For 最右一个合法
+//     非边缘公网 IP（Gcore 没有承诺覆盖客户端自带的 X-Real-IP，默认不
+//     采信它；只有用环境变量 FANOUT_GCORE_TRUST_X_REAL_IP=1 显式打开时才
+//     采信原始 X-Real-IP 透传头）；
 //   - 其他对端（直连）：不信任何头，直接用连接对端地址。
+//
+// 头值安全口径（v1.10.3）：
+//   - 同名头多行：X-Forwarded-For 合并多行按逗号列表取最右；单值头
+//     （CF-Connecting-IP / CloudFront-Viewer-Address / X-Real-IP 等）出现
+//     多次一律判无效（nginx 同口径：$http_* 把重复行用逗号拼接，严格
+//     单 IP 解析失败）；
+//   - 头值必须是公网地址：私网/回环/链路本地/未指定/组播/保留段一律
+//     判无效（不能拿伪造的 10.x / 127.0.0.1 命中豁免）；
+//   - CDN 对端拿不到有效头值时 resolveCDNClientIP 返回 ("", true)，调用方
+//     按安全口径拒绝（面板返回 cdnInvalidClientIP → 403；nginx 用哨兵
+//     0.0.0.0 → 门变量 0；内核回退 TCP 对端），不再退回边缘 IP 放行。
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -263,11 +278,98 @@ func saveCDNVendorRanges(key string, v4, v6 []string) error {
 	return writeFileAtomic(path, append(blob, '\n'), 0644)
 }
 
-// cdnHeaderGetter 取请求头的函数（http.Header.Get 或测试桩）。
-type cdnHeaderGetter func(string) string
+// cdnInvalidClientIP 面板层表示「对端是 CDN 边缘但拿不到有效公网客户端 IP」
+// 的哨兵值（缺头/头值无效/私网回环/同名单值头重复等）。不是合法 IP：
+// panelRegionGate 直接拒绝，不会命中私网豁免。
+const cdnInvalidClientIP = "invalid"
 
-// parseCDNHeaderSingleIP 解析单值 IP 头：必须是单个合法 IP（列表、带端口、
-// 垃圾都不认），返回规范化字符串；无效返回空。
+// gcoreTrustXRealIP Gcore 是否采信 X-Real-IP：默认不采信（Gcore 未承诺
+// 覆盖客户端自带的 X-Real-IP，实测可伪造）；设 FANOUT_GCORE_TRUST_X_REAL_IP=1
+// （true/yes/on）显式打开作为退路，打开前应先用真实 Gcore 资源验证。
+func gcoreTrustXRealIP() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FANOUT_GCORE_TRUST_X_REAL_IP"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// isPublicClientAddr 是不是可作为真实公网客户端的地址：拒绝未指定、回环、
+// 私网、链路本地、组播、IPv4 CGNAT（100.64/10）与保留段（0/8、192.0.0/24、
+// 198.18/15、240/4）。这些地址一旦来自 CDN 头就是伪造，不能命中豁免段。
+// 注意：不拦截 IPv6 文档段 2001:db8::/32（单测地址，真实客户端也不会是它）。
+func isPublicClientAddr(a netip.Addr) bool {
+	if !a.IsValid() || a.Zone() != "" {
+		return false
+	}
+	a = a.Unmap()
+	if a.IsUnspecified() || a.IsLoopback() || a.IsPrivate() ||
+		a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+		a.IsInterfaceLocalMulticast() || a.IsMulticast() {
+		return false
+	}
+	if a.Is4() {
+		b := a.As4()
+		switch {
+		case b[0] == 0: // 0.0.0.0/8
+			return false
+		case b[0] == 100 && b[1] >= 64 && b[1] <= 127: // 100.64.0.0/10
+			return false
+		case b[0] == 192 && b[1] == 0 && b[2] == 0: // 192.0.0.0/24
+			return false
+		case b[0] == 198 && (b[1] == 18 || b[1] == 19): // 198.18.0.0/15
+			return false
+		case b[0] >= 240: // 240.0.0.0/4 含广播
+			return false
+		}
+	}
+	return true
+}
+
+// isPublicClientIP 字符串版 isPublicClientAddr。
+func isPublicClientIP(ip string) bool {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return false
+	}
+	return isPublicClientAddr(a)
+}
+
+// cdnHeaderGetter 取请求头全部行的函数（http.Header.Values 或测试桩）；
+// 返回多行逐个元素，用来识别同名单值头重复出现与合并多行 X-Forwarded-For。
+type cdnHeaderGetter func(name string) []string
+
+// httpCDNHeaderGetter 从 http.Header 取头（http.Header.Values 保留多行）。
+func httpCDNHeaderGetter(h http.Header) cdnHeaderGetter {
+	return func(name string) []string { return h.Values(name) }
+}
+
+// cdnHeaderSingle 取单值头：必须恰好一行（重复出现判无效，返回空）。
+func cdnHeaderSingle(get cdnHeaderGetter, name string) string {
+	if get == nil {
+		return ""
+	}
+	vals := get(name)
+	if len(vals) != 1 {
+		return ""
+	}
+	return vals[0]
+}
+
+// cdnHeaderXFF 合并 X-Forwarded-For 多行（逗号拼接）后返回。
+func cdnHeaderXFF(get cdnHeaderGetter) string {
+	if get == nil {
+		return ""
+	}
+	vals := get("X-Forwarded-For")
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.Join(vals, ", ")
+}
+
+// parseCDNHeaderSingleIP 解析单值 IP 头：必须是单个合法公网 IP（列表、带端口、
+// 垃圾、私网/回环/链路本地/未指定地址都不认），返回规范化字符串；无效返回空。
 func parseCDNHeaderSingleIP(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" || strings.ContainsAny(v, ", \t") {
@@ -277,48 +379,122 @@ func parseCDNHeaderSingleIP(v string) string {
 	if err != nil || a.Zone() != "" {
 		return ""
 	}
-	return a.Unmap().String()
+	a = a.Unmap()
+	if !isPublicClientAddr(a) {
+		return ""
+	}
+	return a.String()
 }
 
-// parseCloudFrontViewerAddress 解析 CloudFront-Viewer-Address
-// （"1.2.3.4:56789" 或 "[2001:db8::1]:443"），剥掉端口返回纯 IP；
-// 也接受不带端口的纯 IP。无效返回空。
+// splitUnbracketedIPv6Port 处理无方括号的 "IPv6:port"（AWS 实测写法，例如
+// 2001:db8::1:46532）：按最后一个冒号拆出 1-5 位十进制端口，前缀必须是
+// 合法 IPv6。前缀不合法（如 2001:db8::1234 拆成 "2001:db8:"）返回 false。
+func splitUnbracketedIPv6Port(v string) (netip.Addr, bool) {
+	i := strings.LastIndexByte(v, ':')
+	if i <= 0 || i >= len(v)-1 {
+		return netip.Addr{}, false
+	}
+	portStr := v[i+1:]
+	if len(portStr) < 1 || len(portStr) > 5 {
+		return netip.Addr{}, false
+	}
+	for j := 0; j < len(portStr); j++ {
+		if portStr[j] < '0' || portStr[j] > '9' {
+			return netip.Addr{}, false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return netip.Addr{}, false
+	}
+	prefix, err := netip.ParseAddr(v[:i])
+	if err != nil || prefix.Zone() != "" || !prefix.Is6() {
+		return netip.Addr{}, false
+	}
+	return prefix, true
+}
+
+// parseCloudFrontViewerAddress 解析 CloudFront-Viewer-Address：
+//   - "1.2.3.4:56789"、"[2001:db8::1]:443"（netip.ParseAddrPort）；
+//   - 纯 "1.2.3.4"；
+//   - 无方括号的 "IPv6:port"（AWS 实测写法）：只有拆出的前缀是合法 IPv6
+//     且不与「整个字符串本身是合法 IPv6」冲突时才剥端口；
+//   - 纯 IPv6（如 2001:db8::1234）：整体是合法 IPv6、末尾不能当端口拆
+//     （前缀非法）→ 按纯 IPv6 接受；
+//   - 两种解释都合法（如 2001:db8::1:443 既像纯 IPv6 又像 2001:db8::1 的
+//     :443 端口）→ 无法可靠区分，判无效（调用方退回 XFF）。
+//
+// 无效、非公网地址、带区号、列表/空白一律返回空。
 func parseCloudFrontViewerAddress(v string) string {
 	v = strings.TrimSpace(v)
-	if v == "" {
+	if v == "" || strings.ContainsAny(v, ", \t") {
 		return ""
 	}
 	if ap, err := netip.ParseAddrPort(v); err == nil {
 		if ap.Addr().Zone() != "" {
 			return ""
 		}
-		return ap.Addr().Unmap().String()
+		a := ap.Addr().Unmap()
+		if !isPublicClientAddr(a) {
+			return ""
+		}
+		return a.String()
 	}
-	if a, err := netip.ParseAddr(v); err == nil && a.Zone() == "" {
-		return a.Unmap().String()
+	if a, err := netip.ParseAddr(v); err == nil {
+		if a.Zone() != "" {
+			return ""
+		}
+		a = a.Unmap()
+		if a.Is6() && strings.Count(v, ":") >= 2 {
+			if _, splitOK := splitUnbracketedIPv6Port(v); splitOK {
+				// 整体是合法 IPv6，拆开也是合法 IPv6:port → 无法可靠区分。
+				return ""
+			}
+		}
+		if !isPublicClientAddr(a) {
+			return ""
+		}
+		return a.String()
+	}
+	if prefix, ok := splitUnbracketedIPv6Port(v); ok {
+		prefix = prefix.Unmap()
+		if !isPublicClientAddr(prefix) {
+			return ""
+		}
+		return prefix.String()
 	}
 	return ""
 }
 
-// parseXFFEntryIP 解析 X-Forwarded-For 里的一段（纯 IP，或带端口的写法）。
+// parseXFFEntryIP 解析 X-Forwarded-For 里的一段（纯 IP，或带端口的写法）；
+// 非公网地址（私网/回环/链路本地/未指定等）按无效处理。
 func parseXFFEntryIP(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
 	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
-		return a.Unmap().String()
+		a = a.Unmap()
+		if !isPublicClientAddr(a) {
+			return ""
+		}
+		return a.String()
 	}
 	if ap, err := netip.ParseAddrPort(s); err == nil && ap.Addr().Zone() == "" {
-		return ap.Addr().Unmap().String()
+		a := ap.Addr().Unmap()
+		if !isPublicClientAddr(a) {
+			return ""
+		}
+		return a.String()
 	}
 	return ""
 }
 
-// xffRightmostClientIP 从 X-Forwarded-For 取最右一个合法且不是任何 CDN
+// xffRightmostClientIP 从 X-Forwarded-For 取最右一个合法公网且不是任何 CDN
 // 边缘的 IP：CDN 会把真实客户端 IP 追加到列表末尾，本机 nginx 会在其后
 // 再追加边缘 IP；跳过边缘段拿到的就是 CDN 追加的真实 IP（左边形同虚设，
-// 伪造不了）。都找不到非边缘时退回最右一个合法 IP；没有合法 IP 返回空。
+// 伪造不了）。都找不到非边缘时退回最右一个合法公网 IP（全是边缘地址）；
+// 没有合法公网 IP（含私网/回环伪造）返回空。
 func xffRightmostClientIP(xff string) string {
 	if strings.TrimSpace(xff) == "" {
 		return ""
@@ -342,10 +518,11 @@ func xffRightmostClientIP(xff string) string {
 
 // resolveCDNClientIP 按对端所属 CDN 厂商选可信头还原真实客户端 IP。
 // isCDN=false 表示对端不在任何一家 CDN 段内（直连/回环），调用方按原对端处理；
-// isCDN=true 但 ip 为空表示对端是 CDN 边缘却没带可用头，调用方也按原对端处理。
-// origRealIPHeader：Gcore 的 X-Real-IP 经本机 nginx 反代会被
-// proxy_set_header X-Real-IP $remote_addr 覆盖，nginx 用
-// X-Fanout-Orig-Real-IP 透传原始 $http_x_real_ip；直连时传 "X-Real-IP"。
+// isCDN=true 但 ip 为空表示对端是 CDN 边缘却没带可用头（缺头/无效/私网/
+// 单值头重复），调用方必须按安全口径处理（拒绝/哨兵），不能退回边缘 IP 放行。
+// origRealIPHeader：仅 Gcore 在 FANOUT_GCORE_TRUST_X_REAL_IP=1 时使用；经本机
+// nginx 反代时由 X-Fanout-Orig-Real-IP 透传原始 $http_x_real_ip，直连时传
+// "X-Real-IP"。
 func resolveCDNClientIP(peer string, get cdnHeaderGetter, origRealIPHeader string) (ip string, isCDN bool) {
 	vendor := cdnEdgeVendorOf(peer)
 	if vendor == "" {
@@ -353,23 +530,23 @@ func resolveCDNClientIP(peer string, get cdnHeaderGetter, origRealIPHeader strin
 	}
 	switch vendor {
 	case "cloudflare":
-		if ip := parseCDNHeaderSingleIP(get("CF-Connecting-IP")); ip != "" {
+		if ip := parseCDNHeaderSingleIP(cdnHeaderSingle(get, "CF-Connecting-IP")); ip != "" {
 			return ip, true
 		}
 	case "aws":
-		if ip := parseCloudFrontViewerAddress(get("CloudFront-Viewer-Address")); ip != "" && !isAnyCDNEdgeIP(ip) {
+		if ip := parseCloudFrontViewerAddress(cdnHeaderSingle(get, "CloudFront-Viewer-Address")); ip != "" && !isAnyCDNEdgeIP(ip) {
 			return ip, true
 		}
-		if ip := xffRightmostClientIP(get("X-Forwarded-For")); ip != "" {
+		if ip := xffRightmostClientIP(cdnHeaderXFF(get)); ip != "" {
 			return ip, true
 		}
 	case "gcore":
-		if origRealIPHeader != "" {
-			if ip := parseCDNHeaderSingleIP(get(origRealIPHeader)); ip != "" && !isAnyCDNEdgeIP(ip) {
+		if gcoreTrustXRealIP() && origRealIPHeader != "" {
+			if ip := parseCDNHeaderSingleIP(cdnHeaderSingle(get, origRealIPHeader)); ip != "" && !isAnyCDNEdgeIP(ip) {
 				return ip, true
 			}
 		}
-		if ip := xffRightmostClientIP(get("X-Forwarded-For")); ip != "" {
+		if ip := xffRightmostClientIP(cdnHeaderXFF(get)); ip != "" {
 			return ip, true
 		}
 	}

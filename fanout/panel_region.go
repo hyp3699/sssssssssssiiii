@@ -7,17 +7,27 @@ package main
 // 严格按对端所属厂商选头，直连伪造头一律不认）：
 //   - 对端在 Cloudflare 官方段 → CF-Connecting-IP；
 //   - 对端在 AWS CloudFront 回源段 → CloudFront-Viewer-Address（剥 :port），
-//     没有/无效 → X-Forwarded-For 最右一个合法非边缘 IP；
-//   - 对端在 Gcore 段 → 原始 X-Real-IP（经 nginx 反代时由
-//     X-Fanout-Orig-Real-IP 透传 $http_x_real_ip），没有/无效 → XFF 最右
-//     合法非边缘 IP；
-//   - 经本机 nginx 可信反代（X-Fanout-Proxy 密钥）进来时，nginx 写的
-//     X-Real-IP 是它看到的对端（CF 已由 server 级 real_ip 还原成真实客户端
-//     IP）；对端是回环时只有本机确有 cloudflared 隧道回源到面板站点端口才
-//     采信 CF-Connecting-IP（v1.9.9，见 tunnel_ports.go），否则按回环豁免；
+//     没有/无效 → X-Forwarded-For 最右一个合法非边缘公网 IP；
+//   - 对端在 Gcore 段 → 默认只信 X-Forwarded-For 最右一个合法非边缘公网
+//     IP（FANOUT_GCORE_TRUST_X_REAL_IP=1 时才采信原始 X-Real-IP，经 nginx
+//     反代时由 X-Fanout-Orig-Real-IP 透传 $http_x_real_ip）；
+//   - 经本机 nginx 可信反代（X-Fanout-Proxy 密钥）进来时，对端以反代写入
+//     的 X-Fanout-Peer（$realip_remote_addr，原始 TCP 对端，不被 server 级
+//     real_ip_header 改写）为准判厂商；旧反代配置没配 X-Fanout-Peer 时
+//     不信任链式厂商头，按 X-Real-IP 回退；SNI 分流 443 后端里
+//     $realip_remote_addr 是本地 stream，X-Fanout-Peer 为回环时改用 nginx
+//     经 PROXY protocol 还原进 X-Real-IP 的上游对端；
+//   - 回环对端只有本机确有 cloudflared 隧道回源到面板站点端口时才采信
+//     CF-Connecting-IP（v1.9.9，见 tunnel_ports.go），缺头/头值无效按无效
+//     拒绝（v1.10.3），其余回环按本机管理豁免；
+//   - CDN 对端缺头、头值无效或非公网（私网/回环/链路本地/未指定）一律
+//     返回 cdnInvalidClientIP → 拒绝，不退回边缘 IP 也不命中私网豁免；
 //   - 直连 nginx 的对端不在任何一家 CDN 段也不是回环，各种头都是客户端
 //     自己带的，一律不认，按 X-Real-IP / 连接来源判定；
 //   - 不经可信反代时用连接来源 IP，对端在任一家 CDN 段内才按该家头还原。
+//   - 同名单值头重复出现（X-Real-IP / X-Fanout-Peer / CF-Connecting-IP /
+//     CloudFront-Viewer-Address / X-Fanout-Orig-Real-IP）按无效处理；
+//     X-Forwarded-For 多行合并后取最右。
 //
 // 只拦面板管理入口：订阅（/sub-json/、/sub-warp/）不拦，拉订阅的客户端
 // 在哪都能更新；本机令牌（脚本 / 子机转发）不拦；子机反向连接 /_fo/rev
@@ -37,7 +47,6 @@ import (
 	"context"
 	"encoding/json"
 	"log"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -72,52 +81,97 @@ func panelAllowedProvinces() []string {
 	return provinces
 }
 
+// panelHeaderSingleIP 取单行单值 IP 头（同名单值头多行 → 判无效返回空）。
+// 只做合法性规范化，不做公网过滤（用于 nginx 写的对端地址，回环/私网合法）。
+func panelHeaderSingleIP(r *http.Request, name string) string {
+	vals := r.Header.Values(name)
+	if len(vals) != 1 {
+		return ""
+	}
+	v := strings.TrimSpace(vals[0])
+	if v == "" || strings.ContainsAny(v, ", \t") {
+		return ""
+	}
+	a, err := netip.ParseAddr(v)
+	if err != nil || a.Zone() != "" {
+		return ""
+	}
+	return a.Unmap().String()
+}
+
 // panelRealIP 还原请求背后的真实客户端 IP（口径见文件头）。
 // 三家 CDN 统一走 resolveCDNClientIP：只有对端在对应厂商边沿段内才采信
 // 该家的头，直连（其他对端）伪造 CF-Connecting-IP / CloudFront-Viewer-Address
-// / X-Real-IP / X-Forwarded-For 一律不认。
+// / X-Real-IP / X-Forwarded-For 一律不认。CDN 对端缺头/头值无效/非公网
+// 返回 cdnInvalidClientIP（拒绝），不再退回边缘 IP 或命中私网豁免。
 func panelRealIP(a *Auth, r *http.Request) string {
+	get := httpCDNHeaderGetter(r.Header)
 	if a != nil && a.trustedProxy(r) {
-		peer := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-		if net.ParseIP(peer) != nil {
-			// Gcore 的 X-Real-IP 会被 nginx 的 proxy_set_header X-Real-IP
-			// $remote_addr 盖成边缘 IP；只有面板反代确实配了透传
-			// X-Fanout-Orig-Real-IP 时才采信它（否则客户端经 Gcore 原样
-			// 带进来的头会被误当成可信）。
-			origHdr := ""
-			if panelSiteSetsOrigRealIP() {
-				origHdr = "X-Fanout-Orig-Real-IP"
+		xri := panelHeaderSingleIP(r, "X-Real-IP")
+		// legacy 旧反代配置（没配 X-Fanout-Peer）：不信任链式厂商头，
+		// 按 nginx 写的 X-Real-IP 直接判（CF 的真实 IP 已由 server 级
+		// real_ip 还原进 $remote_addr → X-Real-IP）；回环隧道仍按 CF 头。
+		legacy := func() string {
+			if xri == "" {
+				return a.clientIP(r)
 			}
-			if ip, isCDN := resolveCDNClientIP(peer, r.Header.Get, origHdr); isCDN {
-				if ip != "" {
-					return ip
+			if isLoopbackSourceIP(xri) && panelTunnelTrusted() {
+				if cf := parseCDNHeaderSingleIP(cdnHeaderSingle(get, "CF-Connecting-IP")); cf != "" {
+					return cf
 				}
-				return peer
+				return cdnInvalidClientIP
 			}
-			// 回环对端：只有本机确有 cloudflared 隧道回源到面板站点端口时
-			// 才采信 CF-Connecting-IP（隧道是 Cloudflare 的）。
-			if cfIP := parseCDNHeaderSingleIP(r.Header.Get("CF-Connecting-IP")); cfIP != "" &&
-				isLoopbackSourceIP(peer) && panelTunnelTrusted() {
-				return cfIP
-			}
-			return peer
+			return xri
 		}
-		// 可信反代没带 X-Real-IP（老配置）：退回 clientIP 的 XFF 口径，
-		// 不采信任何 CDN 头（无从核对对端是不是 CDN）。
+		if !panelSiteSetsPeerHeader() {
+			return legacy()
+		}
+		peer := panelHeaderSingleIP(r, "X-Fanout-Peer")
+		if peer == "" {
+			return legacy()
+		}
+		// SNI 分流 443 后端块里 $realip_remote_addr 是本地 stream(127.0.0.1)，
+		// 上游客户端经 PROXY protocol 还原进 $remote_addr（nginx 写进
+		// X-Real-IP）：此时以 X-Real-IP 作为原始对端判厂商。
+		if isLoopbackSourceIP(peer) && xri != "" && !isLoopbackSourceIP(xri) {
+			peer = xri
+		}
+		origHdr := ""
+		if gcoreTrustXRealIP() && panelSiteSetsOrigRealIP() {
+			origHdr = "X-Fanout-Orig-Real-IP"
+		}
+		if ip, isCDN := resolveCDNClientIP(peer, get, origHdr); isCDN {
+			if ip == "" {
+				return cdnInvalidClientIP
+			}
+			return ip
+		}
+		// 回环对端：只有本机确有 cloudflared 隧道回源到面板站点端口时
+		// 才采信 CF-Connecting-IP（隧道是 Cloudflare 的）；缺头/头值无效
+		// 或非公网按无效拒绝，不能按回环豁免放过去。
+		if isLoopbackSourceIP(peer) && panelTunnelTrusted() {
+			if cf := parseCDNHeaderSingleIP(cdnHeaderSingle(get, "CF-Connecting-IP")); cf != "" {
+				return cf
+			}
+			return cdnInvalidClientIP
+		}
+		if xri != "" {
+			return xri
+		}
 		return a.clientIP(r)
 	}
 	host := remoteHost(r)
-	if ip, isCDN := resolveCDNClientIP(host, r.Header.Get, "X-Real-IP"); isCDN {
-		if ip != "" {
-			return ip
+	if ip, isCDN := resolveCDNClientIP(host, get, "X-Real-IP"); isCDN {
+		if ip == "" {
+			return cdnInvalidClientIP
 		}
-		return host
+		return ip
 	}
 	// 直连面板端口的回环请求：只有本机确有 cloudflared 隧道回源到面板
 	// 端口时才采信 CF 头；其余回环（本机进程、代理用户经 direct 出站）
 	// 不认 CF 头，按回环豁免——伪造头只会把自己从豁免变成按伪造 IP 判，
 	// 拿不到更多权限，面板登录仍是最后一道门。
-	if cfIP := parseCDNHeaderSingleIP(r.Header.Get("CF-Connecting-IP")); cfIP != "" &&
+	if cfIP := parseCDNHeaderSingleIP(cdnHeaderSingle(get, "CF-Connecting-IP")); cfIP != "" &&
 		isLoopbackSourceIP(host) && webSettingsCur.Port > 0 && tunnelTargetsAny(webSettingsCur.Port) {
 		return cfIP
 	}
@@ -127,10 +181,10 @@ func panelRealIP(a *Auth, r *http.Request) string {
 	return host
 }
 
-// panelSiteSetsOrigRealIP 本机面板反代站点是否都配置了把原始 X-Real-IP
-// 透传到 X-Fanout-Orig-Real-IP（nginx 会用它覆盖客户端自带值）。
-// 没配时该头可能由客户端经 Gcore 原样带进来，不能采信。
-func panelSiteSetsOrigRealIP() bool {
+// panelSiteHeaderConfigured 本机面板反代站点是否都配置了指定
+// proxy_set_header 指令（nginx 会用它覆盖客户端自带值）。没配的头可能由
+// 客户端原样带进来，不能采信。
+func panelSiteHeaderConfigured(directive string) bool {
 	found := false
 	for _, path := range panelSiteFiles() {
 		blob, err := os.ReadFile(path)
@@ -145,11 +199,23 @@ func panelSiteSetsOrigRealIP() bool {
 			continue
 		}
 		found = true
-		if !strings.Contains(string(blob), "proxy_set_header X-Fanout-Orig-Real-IP") {
+		if !strings.Contains(string(blob), directive) {
 			return false
 		}
 	}
 	return found
+}
+
+// panelSiteSetsPeerHeader 本机面板反代站点是否都配置了
+// proxy_set_header X-Fanout-Peer $realip_remote_addr（原始 TCP 对端）。
+func panelSiteSetsPeerHeader() bool {
+	return panelSiteHeaderConfigured("proxy_set_header X-Fanout-Peer")
+}
+
+// panelSiteSetsOrigRealIP 本机面板反代站点是否都配置了把原始 X-Real-IP
+// 透传到 X-Fanout-Orig-Real-IP（仅 Gcore 显式信任 X-Real-IP 的退路用）。
+func panelSiteSetsOrigRealIP() bool {
+	return panelSiteHeaderConfigured("proxy_set_header X-Fanout-Orig-Real-IP")
 }
 
 // panelTunnelTrusted 经 nginx 反代、对端是回环时能不能采信 CF 头：
@@ -179,6 +245,9 @@ func panelTunnelTrusted() bool {
 func panelRegionVerdict(ipStr string, allowed []string) (deny bool, province, country string) {
 	if len(allowed) == 0 {
 		return false, "", ""
+	}
+	if ipStr == cdnInvalidClientIP {
+		return true, "", "" // CDN 对端缺头/头值无效/非公网：按安全口径拒绝
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || skipProvinceCheck(addr) {

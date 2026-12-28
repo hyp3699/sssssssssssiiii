@@ -493,10 +493,12 @@ func TestNginxGeoClientIPThreeCDNMapSimulation(t *testing.T) {
 	sim, geo := setupThreeCDNGeoForSim(t, map[int][]string{443: {"9.9.9.9"}})
 	// 新门控 map 应原样存在，且用 | 分隔（IPv6 的冒号在字段里不会被截断）。
 	for _, want := range []string{
-		`map "$fanout_peer_aws|$fanout_cfva_ip|$fanout_xff_last" $fanout_aws_ip {`,
-		`map "$fanout_peer_gcore|$http_x_real_ip|$fanout_xff_last" $fanout_gcore_ip {`,
+		`map "$fanout_peer_aws|$fanout_cfva_ok|$fanout_xff_ip" $fanout_aws_ip {`,
+		`map "$fanout_peer_gcore|$fanout_xff_ip" $fanout_gcore_ip {`,
 		`"~^1\|([^|]+)\|.*$" $1;`,
-		`"~^1\|\|([^|]+)$" $1;`,
+		`"~^1\|\|(.+)$" $1;`,
+		`"~^1\|" 0.0.0.0;`,
+		`"~^1\|(.+)$" $1;`,
 	} {
 		if !strings.Contains(geo, want) {
 			t.Errorf("生成配置缺 %q:\n%s", want, geo)
@@ -518,7 +520,7 @@ func TestNginxGeoClientIPThreeCDNMapSimulation(t *testing.T) {
 			want: "203.0.113.7",
 			extra: map[string]string{
 				"fanout_peer_trusted": "0", "fanout_peer_aws": "0", "fanout_peer_gcore": "0",
-				"fanout_aws_ip": "", "fanout_gcore_ip": "", "fanout_xff_last": "9.9.9.9",
+				"fanout_aws_ip": "", "fanout_gcore_ip": "", "fanout_xff_ip": "9.9.9.9",
 				// 伪造的 9.9.9.9 在特定 IP 白名单里，门变量必须仍是 0
 				"fanout_custom_443": "0", "fanout_gate_443": "0",
 			},
@@ -604,35 +606,98 @@ func TestNginxGeoClientIPThreeCDNMapSimulation(t *testing.T) {
 			want: "2001:db8::9",
 		},
 		{
-			name: "AWS_CFVA格式无效_回退XFF",
+			name: "AWS_CFVA纯IPv4_采信",
 			req:  nginxGeoReq{remote: "52.84.1.2", cfva: "1.2.3.4", xff: "1.1.1.1, 198.51.100.8"},
+			want: "1.2.3.4",
+		},
+		{
+			name: "AWS_CFVA无方括号IPv6带5位端口",
+			req:  nginxGeoReq{remote: "2600:9000::1", cfva: "2001:db8::1:46532", xff: "9.9.9.9"},
+			want: "2001:db8::1",
+		},
+		{
+			name: "AWS_CFVA歧义值1到4位端口_判无效回退XFF",
+			req:  nginxGeoReq{remote: "2600:9000::1", cfva: "2001:db8::1:443", xff: "1.0.0.8"},
+			want: "1.0.0.8",
+		},
+		{
+			name: "AWS_CFVA格式无效_回退XFF",
+			req:  nginxGeoReq{remote: "52.84.1.2", cfva: "not-an-ip", xff: "1.1.1.1, 198.51.100.8"},
 			want: "198.51.100.8",
 		},
 		{
-			name:  "AWS_缺CFVA与XFF_不采信Gcore头_回退remote_addr",
-			req:   nginxGeoReq{remote: "52.84.1.2", xRealIP: "7.7.7.7", cfIP: "4.4.4.4"},
-			want:  "52.84.1.2",
-			extra: map[string]string{"fanout_aws_ip": "", "fanout_gcore_ip": ""},
+			name: "AWS_CFVA私网_判无效回退XFF",
+			req:  nginxGeoReq{remote: "52.84.1.2", cfva: "10.0.0.5:443", xff: "1.0.0.8, 52.84.1.2"},
+			want: "1.0.0.8",
 		},
-		// 4. Gcore 回源（peer=Gcore）
 		{
-			name: "Gcore_XRealIP_IPv4",
+			name: "AWS_CFVA私网且无XFF_哨兵拒绝",
+			req:  nginxGeoReq{remote: "52.84.1.2", cfva: "10.0.0.5:443"},
+			want: "0.0.0.0",
+		},
+		{
+			name: "AWS_XFF带端口_剥端口",
+			req:  nginxGeoReq{remote: "52.84.1.2", xff: "1.1.1.1, 198.51.100.7:5689"},
+			want: "198.51.100.7",
+		},
+		{
+			name: "AWS_XFF尾项是CDN边缘_跳过取前一项",
+			req:  nginxGeoReq{remote: "52.84.1.2", xff: "198.51.100.7, 52.84.0.1"},
+			want: "198.51.100.7",
+		},
+		{
+			name: "AWS_XFF尾项私网_跳过取前一项",
+			req:  nginxGeoReq{remote: "52.84.1.2", xff: "1.1.1.1, 10.0.0.5"},
+			want: "1.1.1.1",
+		},
+		{
+			name:  "AWS_缺CFVA与XFF_不采信Gcore头_哨兵拒绝",
+			req:   nginxGeoReq{remote: "52.84.1.2", xRealIP: "7.7.7.7", cfIP: "4.4.4.4"},
+			want:  "0.0.0.0",
+			extra: map[string]string{"fanout_aws_ip": "0.0.0.0", "fanout_gcore_ip": ""},
+		},
+		// CF 回源缺头/头值私网/重复行：不能退回边缘地址或命中豁免，哨兵拒绝。
+		{
+			name:  "CF缺头_哨兵拒绝",
+			req:   nginxGeoReq{remote: "173.245.48.10", realipRem: "173.245.48.10"},
+			want:  "0.0.0.0",
+			extra: map[string]string{"fanout_cf_ok": "0.0.0.0"},
+		},
+		{
+			name:  "CF头值私网_哨兵拒绝",
+			req:   nginxGeoReq{remote: "173.245.48.10", realipRem: "173.245.48.10", cfIP: "10.0.0.1"},
+			want:  "0.0.0.0",
+			extra: map[string]string{"fanout_cf_ok": "0.0.0.0"},
+		},
+		{
+			name: "CF头值回环_哨兵拒绝",
+			req:  nginxGeoReq{remote: "173.245.48.10", realipRem: "173.245.48.10", cfIP: "127.0.0.1"},
+			want: "0.0.0.0",
+		},
+		{
+			name: "CF头重复行逗号拼接_哨兵拒绝",
+			req:  nginxGeoReq{remote: "173.245.48.10", realipRem: "173.245.48.10", cfIP: "1.2.3.4, 5.6.7.8"},
+			want: "0.0.0.0",
+		},
+		// 4. Gcore 回源（peer=Gcore）：默认不信 X-Real-IP，只认 XFF。
+		{
+			name: "Gcore_忽略XRealIP_取XFF",
 			req: nginxGeoReq{remote: "92.223.84.5", xRealIP: "5.6.7.8",
 				cfva: "8.8.8.8:1234", cfIP: "4.4.4.4", xff: "9.9.9.9"},
-			want: "5.6.7.8",
+			want: "9.9.9.9",
 			extra: map[string]string{
 				"fanout_peer_gcore": "1", "fanout_peer_aws": "0", "fanout_peer_trusted": "0",
-				"fanout_gcore_ip": "5.6.7.8", "fanout_aws_ip": "",
+				"fanout_gcore_ip": "9.9.9.9", "fanout_aws_ip": "",
 			},
 		},
 		{
-			name: "Gcore_XRealIP_IPv6",
+			name: "Gcore_只带XRealIP无XFF_哨兵拒绝",
 			req:  nginxGeoReq{remote: "92.223.84.5", xRealIP: "2001:db8::2"},
-			want: "2001:db8::2",
+			want: "0.0.0.0",
 		},
 		{
-			name: "Gcore_IPv6边缘_XRealIP",
-			req:  nginxGeoReq{remote: "2a03:90c0:62::72", xRealIP: "5.6.7.8"},
+			name: "Gcore_IPv6边缘_取XFF",
+			req:  nginxGeoReq{remote: "2a03:90c0:62::72", xRealIP: "5.6.7.8", xff: "5.6.7.8"},
 			want: "5.6.7.8",
 		},
 		{
@@ -646,10 +711,10 @@ func TestNginxGeoClientIPThreeCDNMapSimulation(t *testing.T) {
 			want: "2001:db8::9",
 		},
 		{
-			name:  "Gcore_缺XRealIP与XFF_不采信AWS头_回退remote_addr",
+			name:  "Gcore_缺XRealIP与XFF_不采信AWS头_哨兵拒绝",
 			req:   nginxGeoReq{remote: "92.223.84.5", cfva: "8.8.8.8:1234", cfIP: "4.4.4.4"},
-			want:  "92.223.84.5",
-			extra: map[string]string{"fanout_gcore_ip": "", "fanout_aws_ip": ""},
+			want:  "0.0.0.0",
+			extra: map[string]string{"fanout_gcore_ip": "0.0.0.0", "fanout_aws_ip": ""},
 		},
 	}
 
@@ -692,15 +757,15 @@ func TestNginxGeoClientIPThreeCDNMapSimulation(t *testing.T) {
 		}
 	})
 
-	// $fanout_xff_last 对 IPv6 最右段提取（不因冒号截断）。
-	t.Run("xff_last_IPv6最右段", func(t *testing.T) {
+	// $fanout_xff_ip 对 IPv6 最右段提取（不因冒号截断）。
+	t.Run("xff_IPv6最右段", func(t *testing.T) {
 		req := nginxGeoReq{remote: "203.0.113.7", xff: "1.1.1.1, 2001:db8::9"}
-		if got := evalGeoVar(t, sim, req, "fanout_xff_last"); got != "2001:db8::9" {
-			t.Fatalf("xff_last = %q，期望 2001:db8::9", got)
+		if got := evalGeoVar(t, sim, req, "fanout_xff_ip"); got != "2001:db8::9" {
+			t.Fatalf("xff_ip = %q，期望 2001:db8::9", got)
 		}
 		req2 := nginxGeoReq{remote: "203.0.113.7"}
-		if got := evalGeoVar(t, sim, req2, "fanout_xff_last"); got != "" {
-			t.Fatalf("空 XFF 时 xff_last = %q，期望空", got)
+		if got := evalGeoVar(t, sim, req2, "fanout_xff_ip"); got != "" {
+			t.Fatalf("空 XFF 时 xff_ip = %q，期望空", got)
 		}
 	})
 }
@@ -761,9 +826,29 @@ func TestNginxGeoAllMapLinesAudit(t *testing.T) {
 			ip:   "1.0.0.5", gate: "1",
 		},
 		{
-			name: "Gcore回源_XRealIP广东IP_过门",
-			req:  nginxGeoReq{remote: "92.223.84.5", xRealIP: "1.0.0.5"},
+			name: "Gcore回源_XFF广东IP_过门",
+			req:  nginxGeoReq{remote: "92.223.84.5", xRealIP: "9.9.9.9", xff: "1.0.0.5"},
 			ip:   "1.0.0.5", gate: "1",
+		},
+		{
+			name: "Gcore回源_只带XRealIP_哨兵且有门拒",
+			req:  nginxGeoReq{remote: "92.223.84.5", xRealIP: "1.0.0.5"},
+			ip:   "0.0.0.0", gate: "0",
+		},
+		{
+			name: "CF回源_realip被私网头改写_最终兜底拒",
+			req:  nginxGeoReq{remote: "10.0.0.5", realipRem: "173.245.48.10", cfIP: "10.0.0.5"},
+			ip:   "0.0.0.0", gate: "0",
+		},
+		{
+			name: "CF回源_realip已是广东IP_忽略伪造私网头照常过门",
+			req:  nginxGeoReq{remote: "1.0.0.5", realipRem: "173.245.48.10", cfIP: "10.0.0.5"},
+			ip:   "1.0.0.5", gate: "1",
+		},
+		{
+			name: "AWS回源_头值私网无XFF_不能过门",
+			req:  nginxGeoReq{remote: "52.84.1.2", cfva: "10.0.0.5:443"},
+			ip:   "0.0.0.0", gate: "0",
 		},
 	}
 	for _, c := range cases {

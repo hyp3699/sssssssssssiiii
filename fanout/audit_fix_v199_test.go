@@ -193,8 +193,9 @@ func TestGeoTunnelLoopbackTrust(t *testing.T) {
 	}
 	for _, want := range []string{
 		"geo $remote_addr $fanout_peer_lo {",
-		`map "$fanout_peer_trusted$fanout_peer_lo:$http_cf_connecting_ip" $fanout_client_ip_tun {`,
-		`"~^(10|01):(.+)$" $2;`,
+		`map "$fanout_peer_lo|$fanout_cf_hdr_ok" $fanout_tun_cf_ok {`,
+		`map "$fanout_cf_ok|$fanout_tun_cf_ok" $fanout_client_ip_tun_chain {`,
+		`map "$fanout_peer_any_cdn|$fanout_client_ip_tun_chain_nonpub" $fanout_client_ip_tun {`,
 		"geo $fanout_client_ip $fanout_custom_443 {",
 		"geo $fanout_client_ip_tun $fanout_custom_8443 {",
 	} {

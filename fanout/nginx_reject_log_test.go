@@ -58,7 +58,7 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 		t.Errorf("fanout-province-geo.conf 不应再包含 log_format fanout_reject_:\n%s", geo)
 	}
 	fmtText := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, map[int][]string{8443: {"9.9.9.9"}})
-	wantFmt := "log_format fanout_reject_8443 'ts=$time_iso8601 port=8443 client=$fanout_client_ip peer=$remote_addr prov=$fanout_prov_8443 custom=$fanout_custom_8443 host=$host uri=$request_uri';"
+	wantFmt := "log_format fanout_reject_8443 escape=json '{\"ts\":\"$time_iso8601\",\"port\":8443,\"client\":\"$fanout_client_ip\",\"peer\":\"$remote_addr\",\"prov\":\"$fanout_prov_8443\",\"custom\":\"$fanout_custom_8443\",\"host\":\"$host\",\"uri\":\"$request_uri\"}';"
 	if !strings.Contains(fmtText, wantFmt) {
 		t.Errorf("00-fanout-reject-log.conf 缺每端口 log_format fanout_reject_8443:\n%s", fmtText)
 	}
@@ -87,7 +87,7 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 		t.Errorf("只设地区时 geo 应有条件日志 map:\n%s", geoProv)
 	}
 	fmtProv := renderNginxRejectLogFmt(map[int][]string{8443: {"广东"}}, nil)
-	if !strings.Contains(fmtProv, "prov=$fanout_prov_8443 custom=1 host=$host") {
+	if !strings.Contains(fmtProv, "\"prov\":\"$fanout_prov_8443\",\"custom\":\"1\",\"host\":\"$host\"") {
 		t.Errorf("只设地区时 custom 应记常量 1:\n%s", fmtProv)
 	}
 	geoCustom, _, err := renderNginxProvinceGeo(nil, db, nil, map[int][]string{8443: {"9.9.9.9"}}, nil)
@@ -98,7 +98,7 @@ func TestRenderNginxRejectLogFormatAndMap(t *testing.T) {
 		t.Errorf("只设特定 IP 时 geo 应有条件日志 map:\n%s", geoCustom)
 	}
 	fmtCustom := renderNginxRejectLogFmt(nil, map[int][]string{8443: {"9.9.9.9"}})
-	if !strings.Contains(fmtCustom, "prov=1 custom=$fanout_custom_8443 host=$host") {
+	if !strings.Contains(fmtCustom, "\"prov\":\"1\",\"custom\":\"$fanout_custom_8443\",\"host\":\"$host\"") {
 		t.Errorf("只设特定 IP 时 prov 应记常量 1:\n%s", fmtCustom)
 	}
 	// 没开日志的别的受限端口不生成它的格式。
@@ -252,17 +252,44 @@ func TestParseNginxRejectLine(t *testing.T) {
 		t.Errorf("IPv6/空 host 解析不对: %+v ok=%v", ev, ok)
 	}
 
+	// 旧格式 client 带端口（XFF 带端口）剥端口后仍解析；client 不是 IP 时安全回退 peer，
+	// 不丢整行（v1.10.3）。
+	ev, ok = parseNginxRejectLine("ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5:5678 peer=172.71.183.23 prov=0 custom=1 host=h uri=/x")
+	if !ok || ev.client != "1.0.0.5" || ev.peer != "172.71.183.23" {
+		t.Errorf("client 带端口应剥端口解析: %+v ok=%v", ev, ok)
+	}
+	ev, ok = parseNginxRejectLine("ts=2026-12-27T21:41:34+08:00 port=8443 client=evil peer=1.1.1.1 prov=0 custom=1 host=h uri=/")
+	if !ok || ev.client != "1.1.1.1" || ev.peer != "1.1.1.1" {
+		t.Errorf("client 非 IP 应回退 peer 不丢整行: %+v ok=%v", ev, ok)
+	}
+	// v1.10.3 JSON 行（log_format escape=json）：含空格/引号的 uri 不拆字段。
+	jsonLine := `{"ts":"2026-12-27T21:41:34+08:00","port":8443,"client":"1.0.0.5:5678","peer":"172.71.183.23","prov":"0","custom":"1","host":"fanout.example.com","uri":"/a b?q=\"x\""}`
+	ev, ok = parseNginxRejectLine(jsonLine)
+	if !ok || ev.port != 8443 || ev.client != "1.0.0.5" || ev.peer != "172.71.183.23" ||
+		ev.prov || !ev.custom || ev.host != "fanout.example.com" || ev.uri != `/a b?q="x"` {
+		t.Errorf("JSON 行解析不对: %+v ok=%v", ev, ok)
+	}
+	// JSON client 无效/非 IP 时回退 peer。
+	ev, ok = parseNginxRejectLine(`{"ts":"2026-12-27T21:41:34+08:00","port":8443,"client":"invalid","peer":"172.71.183.23","prov":"0","custom":"1","host":"h","uri":"/"}`)
+	if !ok || ev.client != "172.71.183.23" {
+		t.Errorf("JSON client 无效应回退 peer: %+v ok=%v", ev, ok)
+	}
+
 	bad := []string{
 		"",
 		"garbage",
-		good + " injected=1", // 多一个词（夹带空格）
-		"ts=2026-12-27T21:41:34+08:00 port=8443 client=evil peer=1.1.1.1 prov=0 custom=1 host=h uri=/", // client 不是 IP
+		good + " injected=1", // 旧格式多一个词（夹带空格）
 		"ts=2026-12-27T21:41:34+08:00 port=99999 client=1.0.0.5 peer=1.1.1.1 prov=0 custom=1 host=h uri=/",
 		"ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5 peer=1.1.1.1 prov=2 custom=1 host=h uri=/",
 		"ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5 peer=1.1.1.1 prov=0 custom=1 host=h uri=", // 空 uri
 		"ts=bad port=8443 client=1.0.0.5 peer=1.1.1.1 prov=0 custom=1 host=h uri=/",
-		"ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5 peer=1.1.1.1 custom=1 prov=0 host=h uri=/", // 顺序反了
-		// 超长行被截断（超长 URI 排在后面出现拒绝字段）：字段不全不认。
+		"ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5 peer=1.1.1.1 custom=1 prov=0 host=h uri=/",                                 // 顺序反了
+		`{"ts":"2026-12-27T21:41:34+08:00","port":8443,"client":"1.0.0.5","peer":"1.1.1.1","prov":"2","custom":"1","host":"h","uri":"/"}`, // prov 非 0/1
+		`{"ts":"2026-12-27T21:41:34+08:00","port":8443,"client":"1.0.0.5","peer":"1.1.1.1","prov":"0","custom":"1","host":"h","uri":""}`,  // 空 uri
+		`{"ts":"bad","port":8443,"client":"1.0.0.5","peer":"1.1.1.1","prov":"0","custom":"1","host":"h","uri":"/"}`,                       // 坏 ts
+		`{"ts":"2026-12-27T21:41:34+08:00","port":8443,"client":"1.0.0.5","peer":"evil","prov":"0","custom":"1","host":"h","uri":"/"}`,    // peer 非 IP
+		jsonLine + " trailing", // JSON 尾随垃圾
+		// 旧格式超长行被截断（超长 URI 排在后面出现拒绝字段）：字段不全不认。
 		"ts=2026-12-27T21:41:34+08:00 port=8443 client=1.0.0.5 peer=1.1.1.1 prov=0 custom=1 host=h uri=/" + strings.Repeat("a", connLogMaxLine) + " port=1 client=2.2.2.2 peer=3.3.3.3 prov=0 custom=0 host=x uri=/",
 	}
 	for _, l := range bad {

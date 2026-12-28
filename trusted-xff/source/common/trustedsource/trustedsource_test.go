@@ -191,8 +191,8 @@ func TestTrustedSourceRules(t *testing.T) {
 	})).String(); got != "[2001:db8::9]:40000" {
 		t.Errorf("CF rule v6 = %s, want [2001:db8::9]:40000", got)
 	}
-	// CF header missing/invalid/edge/zoned: falls back to TCP peer, not XFF.
-	for _, value := range []string{"", "garbage", "203.0.113.55, 198.51.100.7", "203.0.113.55:443", "fe80::1%eth0", "173.245.48.99"} {
+	// CF header missing/invalid/edge/zoned/non-public: falls back to TCP peer, not XFF.
+	for _, value := range []string{"", "garbage", "203.0.113.55, 198.51.100.7", "203.0.113.55:443", "fe80::1%eth0", "173.245.48.99", "10.0.0.1", "127.0.0.1"} {
 		request := ruleRequest(cfPeer, map[string]string{"X-Forwarded-For": "198.51.100.7"})
 		if value != "" {
 			request.Header.Set("CF-Connecting-IP", value)
@@ -202,8 +202,8 @@ func TestTrustedSourceRules(t *testing.T) {
 		}
 	}
 
-	// --- AWS CloudFront rule: IPv4:port, IPv6:port, plain IP ---
-	for _, value := range []string{"198.51.100.20:56789", "[2001:db8::20]:443", "198.51.100.20", "2001:db8::20"} {
+	// --- AWS CloudFront rule: IPv4:port, IPv6:port, plain IP, unbracketed IPv6:port ---
+	for _, value := range []string{"198.51.100.20:56789", "[2001:db8::20]:443", "198.51.100.20", "2001:db8::20", "2001:db8::20:46532"} {
 		want := "198.51.100.20:40000"
 		if strings.Contains(value, "::20") {
 			want = "[2001:db8::20]:40000"
@@ -218,6 +218,38 @@ func TestTrustedSourceRules(t *testing.T) {
 		"CloudFront-Viewer-Address": "[240e:1::5]:443",
 	})).String(); got != "[240e:1::5]:40000" {
 		t.Errorf("AWS rule v6 peer = %s, want [240e:1::5]:40000", got)
+	}
+	// AWS ambiguous unbracketed IPv6:1-4 digit port (valid as both IPv6 and
+	// IPv6:port) is rejected and falls back to XFF.
+	if got := config.SourceHTTP(ruleRequest(awsPeer, map[string]string{
+		"CloudFront-Viewer-Address": "2001:db8::20:443",
+		"X-Forwarded-For":           "203.0.113.77, 52.84.5.5",
+	})).String(); got != "203.0.113.77:40000" {
+		t.Errorf("AWS ambiguous Viewer-Address = %s, want XFF 203.0.113.77:40000", got)
+	}
+	// AWS private Viewer-Address is invalid → XFF fallback.
+	if got := config.SourceHTTP(ruleRequest(awsPeer, map[string]string{
+		"CloudFront-Viewer-Address": "10.0.0.5:443",
+		"X-Forwarded-For":           "127.0.0.1, 203.0.113.77, 52.84.5.5",
+	})).String(); got != "203.0.113.77:40000" {
+		t.Errorf("AWS private Viewer-Address = %s, want XFF 203.0.113.77:40000", got)
+	}
+	// AWS duplicate Viewer-Address lines are invalid → XFF fallback;
+	// duplicate X-Forwarded-For lines are combined before the right-to-left scan.
+	dupCFVA := ruleRequest(awsPeer, nil)
+	dupCFVA.Header.Add("CloudFront-Viewer-Address", "203.0.113.20:443")
+	dupCFVA.Header.Add("CloudFront-Viewer-Address", "203.0.113.21:443")
+	dupCFVA.Header.Add("X-Forwarded-For", "198.51.100.1")
+	dupCFVA.Header.Add("X-Forwarded-For", "203.0.113.66, 52.84.1.1")
+	if got := config.SourceHTTP(dupCFVA).String(); got != "203.0.113.66:40000" {
+		t.Errorf("AWS duplicate headers = %s, want XFF 203.0.113.66:40000", got)
+	}
+	// Cloudflare duplicate CF-Connecting-IP lines are invalid → TCP peer.
+	dupCF := ruleRequest(cfPeer, nil)
+	dupCF.Header.Add("CF-Connecting-IP", "203.0.113.55")
+	dupCF.Header.Add("CF-Connecting-IP", "203.0.113.56")
+	if got := config.SourceHTTP(dupCF).String(); got != cfPeer {
+		t.Errorf("CF duplicate header = %s, want peer %s", got, cfPeer)
 	}
 	// AWS: broken Viewer-Address (garbage, bracketed without port, list,
 	// zoned, an edge address, or missing) falls back to the rightmost
@@ -511,9 +543,19 @@ func TestSniffHeaders(t *testing.T) {
 	if values["cloudfront-viewer-address"] != "198.51.100.20:56789" {
 		t.Errorf("viewer = %q", values["cloudfront-viewer-address"])
 	}
-	// First occurrence wins, matching http.Header.Get.
-	if values["x-forwarded-for"] != "198.51.100.1, 203.0.113.2" {
+	// Duplicate header lines are joined with commas (XFF becomes one list;
+	// a duplicated single-value header becomes invalid when parsed later).
+	if values["x-forwarded-for"] != "198.51.100.1, 203.0.113.2,10.0.0.1" {
 		t.Errorf("xff = %q", values["x-forwarded-for"])
+	}
+	// Duplicate single-value header: joined with comma → strict parse rejects it.
+	rawDup := "GET / HTTP/1.1\r\nHost: x\r\nCF-Connecting-IP: 203.0.113.55\r\nCF-Connecting-IP: 203.0.113.66\r\n\r\n"
+	dupVals, _, err := SniffHeaders(strings.NewReader(rawDup), []string{"CF-Connecting-IP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dupVals["cf-connecting-ip"] != "203.0.113.55,203.0.113.66" {
+		t.Errorf("duplicate single header = %q, want comma-joined", dupVals["cf-connecting-ip"])
 	}
 	if _, ok := values["x-real-ip"]; ok {
 		t.Errorf("absent header should not be in map: %v", values)

@@ -16,14 +16,16 @@ package main
 //     用 O_APPEND 写），超过 connLogNginxRejectMaxBytes 就截断重来（tail 看到
 //     文件变小会从头读）；logrotate 轮转/inode 变化由 connLogTailFile 处理；
 //   - 超长行与畸形行：connLogTailFile 的 dropPartial 只留行首到上限、后续
-//     字节丢弃直到换行，绝不会把行中后半段当新行；解析严格要求字段个数与
-//     顺序（ts/port/client/peer/prov/custom/host/uri），夹带空格的伪造行
-//     直接丢弃；
+//     字节丢弃直到换行，绝不会把行中后半段当新行；v1.10.3 起 log_format 用
+//     escape=json 写 JSON 行（头值含空白/引号/异常字符不会拆坏字段），旧
+//     key=value 行仍兼容（严格 8 字段与顺序，夹带空格的伪造行直接丢弃）；
+//     client 允许带端口（剥端口），无效时安全回退 peer，不丢整行；
 //   - 同一端口 + 同一客户端 IP + 同一原因 connLogPortDropDedupe（30 秒）内
 //     只记一次，防扫描刷屏。
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"net/netip"
 	"os"
@@ -46,21 +48,90 @@ type nginxRejectEvent struct {
 	uri    string
 }
 
+// rejectJSONLine log_format escape=json 写的 JSON 行（v1.10.3 起）。
+// 头值含空白/引号/控制字符时 nginx 会 JSON 转义，字段不会被拆坏。
+type rejectJSONLine struct {
+	TS     string `json:"ts"`
+	Port   int    `json:"port"`
+	Client string `json:"client"`
+	Peer   string `json:"peer"`
+	Prov   string `json:"prov"`
+	Custom string `json:"custom"`
+	Host   string `json:"host"`
+	URI    string `json:"uri"`
+}
+
+// rejectIPField 解析日志里的 client/peer：单个 IP，或带端口的 IP:port /
+// [IPv6]:port（旧格式 XFF 带端口时不会因解析失败丢整行）。
+func rejectIPField(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, ", \t\r\n") {
+		return ""
+	}
+	if a, err := netip.ParseAddr(raw); err == nil && a.Zone() == "" {
+		return a.Unmap().String()
+	}
+	if ap, err := netip.ParseAddrPort(raw); err == nil && ap.Addr().Zone() == "" {
+		return ap.Addr().Unmap().String()
+	}
+	return ""
+}
+
+// validRejectTS 时间戳像 ISO8601（旧格式和 JSON 共用）。
+func validRejectTS(ts string) bool {
+	ts = strings.TrimSpace(ts)
+	return len(ts) >= 20 && strings.Contains(ts, "T")
+}
+
 // parseNginxRejectLine 解析一行 nginx 拒绝日志：
-//
-//	ts=<ISO8601> port=<端口> client=<IP> peer=<IP或-> prov=<0|1> custom=<0|1> host=<host> uri=<request_uri>
-//
-// 严格字段个数（8）与顺序、client/peer 必须是合法 IP、prov/custom 只能是
-// 0/1；多一个词（$request_uri 被解出空格 / 客户端往头里塞东西）就不认，
-// 绝不从中段猜字段。
+//   - v1.10.3 起是 JSON 行：{"ts":...,"port":443,"client":"...",...}
+//     （nginx escape=json 写出，字段个数不可能因空白而错位）；
+//   - 旧格式 key=value 仍兼容：ts= port= client= peer= prov= custom= host= uri=；
+//     仍要求严格 8 个字段与顺序（多词整行拒绝，防伪造）；
+//   - client 允许带端口（剥掉端口）；client 不是合法 IP（如头值无效落成
+//     非 IP）时安全回退到 peer，不丢整行；peer 必须是合法 IP，prov/custom
+//     只能是 0/1，uri 不能为空。
 func parseNginxRejectLine(line string) (nginxRejectEvent, bool) {
 	var ev nginxRejectEvent
-	fields := strings.Fields(strings.TrimSpace(line))
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ev, false
+	}
+	if strings.HasPrefix(line, "{") {
+		var j rejectJSONLine
+		if err := json.Unmarshal([]byte(line), &j); err != nil {
+			return ev, false
+		}
+		if !validRejectTS(j.TS) || !validPort(j.Port) {
+			return ev, false
+		}
+		if (j.Prov != "0" && j.Prov != "1") || (j.Custom != "0" && j.Custom != "1") || j.URI == "" {
+			return ev, false
+		}
+		peer := rejectIPField(j.Peer)
+		if peer == "" {
+			return ev, false
+		}
+		client := rejectIPField(j.Client)
+		if client == "" {
+			client = peer
+		}
+		return nginxRejectEvent{
+			port:   j.Port,
+			client: client,
+			peer:   peer,
+			prov:   j.Prov == "1",
+			custom: j.Custom == "1",
+			host:   j.Host,
+			uri:    j.URI,
+		}, true
+	}
+	fields := strings.Fields(line)
 	if len(fields) != 8 {
 		return ev, false
 	}
 	ts, ok := strings.CutPrefix(fields[0], "ts=")
-	if !ok || len(ts) < 20 || !strings.Contains(ts, "T") {
+	if !ok || !validRejectTS(ts) {
 		return ev, false
 	}
 	portStr, ok := strings.CutPrefix(fields[1], "port=")
@@ -71,16 +142,21 @@ func parseNginxRejectLine(line string) (nginxRejectEvent, bool) {
 	if err != nil || !validPort(port) {
 		return ev, false
 	}
-	client, ok := strings.CutPrefix(fields[2], "client=")
+	clientRaw, ok := strings.CutPrefix(fields[2], "client=")
 	if !ok {
 		return ev, false
 	}
-	if a, err := netip.ParseAddr(client); err != nil || a.Zone() != "" {
+	peerRaw, ok := strings.CutPrefix(fields[3], "peer=")
+	if !ok || peerRaw == "" || len(peerRaw) > 64 {
 		return ev, false
 	}
-	peer, ok := strings.CutPrefix(fields[3], "peer=")
-	if !ok || peer == "" || len(peer) > 64 {
+	peer := rejectIPField(peerRaw)
+	if peer == "" {
 		return ev, false
+	}
+	client := rejectIPField(clientRaw)
+	if client == "" {
+		client = peer
 	}
 	prov, ok := strings.CutPrefix(fields[4], "prov=")
 	if !ok || (prov != "0" && prov != "1") {

@@ -1774,7 +1774,7 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + (settings.official_sources_only ? ' checked' : '') + '> 仅官方 GitHub 源（禁用第三方镜像）</label>'
     + '</div></div>'
     + '<div class="hintline">' + (n.trusted_rules
-      ? '节点层真实 IP 还原（sing-box 内核已支持三家 CDN）：Cloudflare 用 CF-Connecting-IP，AWS CloudFront 用 CloudFront-Viewer-Address（剥端口，缺失/无效回退 X-Forwarded-For 最右），Gcore 用 X-Real-IP（缺失/无效回退 X-Forwarded-For 最右）；按 TCP 对端所属边缘段只采信对应一家，跨厂商伪造头不认。CDN / 隧道节点对账自动下发规则。'
+      ? '节点层真实 IP 还原（sing-box 内核已支持三家 CDN）：Cloudflare 用 CF-Connecting-IP，AWS CloudFront 用 CloudFront-Viewer-Address（剥端口，缺失/无效回退 X-Forwarded-For 最右），Gcore 默认用 X-Forwarded-For 最右非边缘（未验证前不采信 X-Real-IP）；按 TCP 对端所属边缘段只采信对应一家，跨厂商伪造头不认。CDN / 隧道节点对账自动下发规则。'
       : '节点层真实 IP 还原（sing-box 内核单头模式）：当前内核只支持 Cloudflare 的 CF-Connecting-IP；套 AWS CloudFront（CloudFront-Viewer-Address 带端口）或 Gcore 的节点暂不能在节点层还原，需先在系统页更新 sing-box 内核后生效（同版本号也要重装最新包）。面板与 nginx 网页端口的地区限制已支持三家 CDN。') + '</div>'
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')

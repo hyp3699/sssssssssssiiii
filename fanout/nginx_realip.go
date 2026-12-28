@@ -11,12 +11,16 @@ package main
 // 非 nginx 端口保持 nftables 判定。真实客户端 IP 按对端所属厂商还原
 // （v1.10.0 起支持三家 CDN，统一口径见 cdn_edge.go）：
 //   - 对端在 Cloudflare 官方段 → CF-Connecting-IP；
-//   - 对端在 AWS CloudFront 回源段 → CloudFront-Viewer-Address 剥 :port，
-//     没有/无效 → X-Forwarded-For 最右一个合法非边缘 IP；
-//   - 对端在 Gcore 段 → X-Real-IP，没有/无效 → XFF 最右合法非边缘 IP；
+//   - 对端在 AWS CloudFront 回源段 → CloudFront-Viewer-Address 剥 :port
+//     （含无方括号 IPv6:port 无歧义写法），没有/无效 → X-Forwarded-For 最右
+//     一个合法非边缘公网 IP；
+//   - 对端在 Gcore 段 → 默认只信 XFF 最右合法非边缘公网 IP（不信 X-Real-IP；
+//     FANOUT_GCORE_TRUST_X_REAL_IP=1 时改回 X-Real-IP 优先）；
+//   - 头值必须公网（私网/回环/链路本地/未指定→无效），单值头重复出现→无效；
+//     CDN 对端缺头/无效→哨兵 0.0.0.0（门变量 0 拒绝）；
 //   - 其余对端（直连）→ $remote_addr，各种头一概不采信；
 //   - 回环对端只对本机确有 cloudflared 隧道回源的端口采信 CF-Connecting-IP
-//     （tunnel_ports.go），其余回环按豁免段处理。
+//     （tunnel_ports.go）；隧道端口回环缺头/无效→哨兵拒绝，其余回环按豁免段处理。
 // 对端归属按原始对端 $fanout_peer_ip（真实连接对端 / SNI 后端 PROXY 源）
 // 判定，所以 server 级 real_ip 已把 CF 的 $remote_addr 还原成客户端 IP
 // 时也不会误判厂商。server 级 fanout-real-ip-cf.conf 只信任 CF 段
@@ -354,12 +358,16 @@ func cdnSetElements(set string) []string {
 		return nil
 	}
 	j := strings.Index(out[i:], "{")
-	k := strings.LastIndex(out, "}")
-	if j < 0 || k < i+j {
+	if j < 0 {
+		return nil
+	}
+	start := i + j + 1
+	k := strings.Index(out[start:], "}")
+	if k < 0 {
 		return nil
 	}
 	var elems []string
-	for _, part := range strings.Split(out[i+j+1:k], ",") {
+	for _, part := range strings.Split(out[start:start+k], ",") {
 		if s := strings.TrimSpace(part); s != "" {
 			elems = append(elems, s)
 		}
@@ -374,7 +382,7 @@ func sourceGeoRanges(r ipRestrict) []string {
 	case ipModeCustom:
 		var out []string
 		for _, ip := range strings.Fields(r.Detail) {
-			if validIPOrCIDR(ip) {
+			if validIPOrCIDR(ip) && !nginxGeoBadIP(ip) {
 				out = append(out, ip)
 			}
 		}
@@ -448,6 +456,32 @@ var nginxJudgeExemptURIs = []string{
 	`~^/\.well-known/acme-challenge/`,
 }
 
+// nginxNonPublicClientCIDRs 与 Go isPublicClientAddr 同口径的非公网段：
+// 来自 CDN 头的这类地址一律判无效（不能命中豁免段）。注意 255.255.255.255
+// 在 240/4 里；0.0.0.0 哨兵不在豁免段，geo 默认 0 → 门变量 0。
+var nginxNonPublicClientCIDRs = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+	"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
+	"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+	"::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+}
+
+// nginxAllCDNEdgeCIDRs 三家 CDN 边缘段并集（去重 + 合法 CIDR）。
+func nginxAllCDNEdgeCIDRs() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range [][]string{currentCFEdgeCIDRs(), currentAWSEdgeCIDRs(), currentGcoreEdgeCIDRs()} {
+		for _, cidr := range list {
+			if seen[cidr] || !validIPOrCIDR(cidr) {
+				continue
+			}
+			seen[cidr] = true
+			out = append(out, cidr)
+		}
+	}
+	return out
+}
+
 // renderNginxProvinceGeo 同 renderNginxProvinceGeoT，没有隧道回源端口。
 func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool) (string, []string, error) {
 	return renderNginxProvinceGeoT(ports, db, orSrc, custom, orPorts, nil)
@@ -460,7 +494,14 @@ func renderNginxProvinceGeo(ports map[int][]string, db *provinceDBState, orSrc m
 // custom 是 nginx 端口特定 IP 限制，按还原的真实 IP 判定（豁免段同样
 // 放行，本机/内网管理不锁死）。tunnel 是本机 cloudflared 隧道回源的
 // 端口：只有这些端口的回环对端才采信 CF-Connecting-IP。
+// 拒绝日志开关各一次快照传参，避免一次同步内多次读取竞态。
 func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool, tunnel map[int]bool) (string, []string, error) {
+	return renderNginxProvinceGeoTLog(ports, db, orSrc, custom, orPorts, tunnel, nginxRejectLogEnabledPorts())
+}
+
+// renderNginxProvinceGeoTLog 同 renderNginxProvinceGeoT，logEnabled 为本次同步
+// 入口快照的「开了端口连接日志的端口」集合。
+func renderNginxProvinceGeoTLog(ports map[int][]string, db *provinceDBState, orSrc map[int]ipRestrict, custom map[int][]string, orPorts map[int]bool, tunnel map[int]bool, logEnabled map[int]bool) (string, []string, error) {
 	if len(ports) == 0 && len(custom) == 0 {
 		return "# fanout 生成：端口地区限制（nginx 判定），当前无启用端口。\n", nil, nil
 	}
@@ -485,16 +526,25 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 	}
 	var b strings.Builder
 	b.WriteString("# fanout 生成：端口地区限制（nginx 判定），按还原后的真实 IP 查省份。勿手改。\n")
-	// 判定用真实客户端 IP $fanout_client_ip（三家 CDN 统一口径，严格按对端
-	// 所属厂商选头）：
+	// 判定用真实客户端 IP（三家 CDN 统一口径，严格按对端所属厂商选头，
+	// 并与 Go 层 cdn_edge.go / 内核 trustedsource 保持一致）：
 	//   - $fanout_peer_trusted：$remote_addr 在 CF 段（直连 CF 回源、SNI 后端
-	//     经 PROXY 头还原出的边缘 IP）→ 采信 CF-Connecting-IP；
+	//     经 PROXY 头还原出的边缘 IP）→ 采信 CF-Connecting-IP（单 IP、公网）；
 	//   - $fanout_peer_aws / $fanout_peer_gcore：原始对端 $fanout_peer_ip 在
-	//     AWS CloudFront / Gcore 段 → 按 CloudFront-Viewer-Address（剥端口，
-	//     XFF 兜底）/ X-Real-IP（XFF 兜底）还原；
+	//     AWS CloudFront / Gcore 段 → CloudFront-Viewer-Address（剥端口，含无
+	//     方括号 IPv6:port 的无歧义写法；XFF 兜底）/ 默认只信 X-Forwarded-For
+	//     最右合法非边缘公网 IP（Gcore 默认不信 X-Real-IP；FANOUT_GCORE_TRUST_X_REAL_IP=1
+	//     时改回 X-Real-IP 优先）；
+	//   - 头值必须公网（私网/回环/链路本地/未指定/组播/保留段→无效）；单值头
+	//     重复出现（nginx $http_* 把多行用逗号拼接）解析失败→无效；
+	//   - CDN 对端缺头/无效/非公网 → 哨兵 0.0.0.0（不命中豁免段 → 门变量 0）；
+	//   - XFF 兜底：取最右合法公网非边缘项，跳过尾部最多 2 项无效/边缘
+	//     （nginx map 不能任意循环，>2 项时退化到最右合法公网项；Go/内核
+	//     会继续往左扫）；
 	//   - 其余直连对端一律用 $remote_addr（伪造头不认）。
 	// 回环对端只在本机确有 cloudflared 隧道回源到该端口时采信 CF 头
-	// （$fanout_client_ip_tun），否则按回环本身（豁免段）处理。
+	// （$fanout_client_ip_tun）：回环且是隧道端口却缺 CF 头/头值无效按无效
+	// 处理（哨兵 0.0.0.0，不能按回环豁免放过去），豁免路径照旧放行。
 	// 来源判定用原始对端 $fanout_peer_ip。
 	b.WriteString("geo $remote_addr $fanout_peer_trusted {\n    default 0;\n")
 	seenCF := map[string]bool{}
@@ -506,14 +556,8 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		fmt.Fprintf(&b, "    %s 1;\n", cidr)
 	}
 	b.WriteString("}\n")
-	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_cf_ip {\n    \"~^1:(.+)$\" $1;\n    default \"\";\n}\n")
-	if anyTunnel {
-		b.WriteString("geo $remote_addr $fanout_peer_lo {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n}\n")
-		b.WriteString("map \"$fanout_peer_trusted$fanout_peer_lo:$http_cf_connecting_ip\" $fanout_client_ip_tun {\n    \"~^(10|01):(.+)$\" $2;\n    default $remote_addr;\n}\n")
-	}
 	b.WriteString("map $realip_remote_addr $fanout_peer_ip {\n    \"\" $remote_addr;\n    \"~^127\\.\" $remote_addr;\n    \"~^::1$\" $remote_addr;\n    default $realip_remote_addr;\n}\n")
-	// AWS CloudFront：原始对端在 AWS 段 → CloudFront-Viewer-Address（剥
-	// :port / [IPv6]:port）→ 否则 XFF 最右一个合法非边缘 IP。
+	// AWS CloudFront / Gcore 边缘段判定（按原始对端 $fanout_peer_ip）。
 	b.WriteString("geo $fanout_peer_ip $fanout_peer_aws {\n    default 0;\n")
 	seenAWS := map[string]bool{}
 	for _, cidr := range currentAWSEdgeCIDRs() {
@@ -524,7 +568,6 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		fmt.Fprintf(&b, "    %s 1;\n", cidr)
 	}
 	b.WriteString("}\n")
-	// Gcore：原始对端在 Gcore 段 → X-Real-IP → 否则 XFF 最右合法非边缘 IP。
 	b.WriteString("geo $fanout_peer_ip $fanout_peer_gcore {\n    default 0;\n")
 	seenGcore := map[string]bool{}
 	for _, cidr := range currentGcoreEdgeCIDRs() {
@@ -535,35 +578,141 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 		fmt.Fprintf(&b, "    %s 1;\n", cidr)
 	}
 	b.WriteString("}\n")
+	// CloudFront-Viewer-Address 解析：IPv4:port、[IPv6]:port、纯 IPv4、
+	// 无方括号 IPv6:5 位端口（尾段 5 位不可能是 IPv6 十六进制组，无歧义；
+	// 1-4 位端口在 nginx 无法可靠区分纯 IPv6，按无效退回 XFF，Go 侧判歧义
+	// 同样退回 XFF）。不做 IPv6 完整校验（无效值进 geo 走 default 0 拒绝）。
 	b.WriteString("map $http_cloudfront_viewer_address $fanout_cfva_ip {\n" +
-		"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3}):[0-9]+$\" $1;\n" +
-		"    \"~^\\[([0-9a-fA-F:]+)\\]:[0-9]+$\" $1;\n" +
+		"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3}):[0-9]{1,5}$\" $1;\n" +
+		"    \"~^\\[([0-9a-fA-F:]+)\\]:[0-9]{1,5}$\" $1;\n" +
+		"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3})$\" $1;\n" +
+		"    \"~^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F]):[0-9]{5}$\" $1;\n" +
 		"    default \"\";\n}\n")
-	b.WriteString("map $http_x_forwarded_for $fanout_xff_last {\n    \"~([^,\\s]+)\\s*$\" $1;\n    default \"\";\n}\n")
-	// AWS/Gcore 两段把「对端属于该厂商」的门控一起放进 key：旧写法先把
-	// 厂商头算成空串再拼 XFF，直连/CF 等 peer=0 时 key 形如 ":9.9.9.9"，
-	// 命中 "~^:(.+)$" 把客户端伪造的 XFF 最右段当成真实 IP（P0）。
-	// key 字段用 | 分隔（IPv6 含冒号，不能用 :）；门控为 1 且有对应头
-	// 才取头，缺头才退回 XFF 最右段，其余一律空串（后续回退 $remote_addr）。
-	b.WriteString("map \"$fanout_peer_aws|$fanout_cfva_ip|$fanout_xff_last\" $fanout_aws_ip {\n" +
+	// CF-Connecting-IP：单个纯 IP（IPv4 / IPv6），重复行逗号拼接会解析失败。
+	b.WriteString("map $http_cf_connecting_ip $fanout_cf_hdr_ip {\n" +
+		"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3})$\" $1;\n" +
+		"    \"~^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F])$\" $1;\n" +
+		"    default \"\";\n}\n")
+	// XFF 最右一项与倒数第二项（原始值，后续统一剥端口/校验公网/跳过边缘）。
+	b.WriteString("map $http_x_forwarded_for $fanout_xff_last_raw {\n    \"~([^,\\s]+)\\s*$\" $1;\n    default \"\";\n}\n")
+	b.WriteString("map $http_x_forwarded_for $fanout_xff_prev_raw {\n    \"~([^,\\s]+)\\s*,\\s*[^,\\s]+\\s*$\" $1;\n    default \"\";\n}\n")
+	for _, x := range []struct{ raw, ip string }{
+		{"fanout_xff_last_raw", "fanout_xff_last_ip"},
+		{"fanout_xff_prev_raw", "fanout_xff_prev_ip"},
+	} {
+		fmt.Fprintf(&b, "map $%s $%s {\n", x.raw, x.ip)
+		b.WriteString("    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3}):[0-9]{1,5}$\" $1;\n")
+		b.WriteString("    \"~^\\[([0-9a-fA-F:]+)\\]:[0-9]{1,5}$\" $1;\n")
+		b.WriteString("    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3})$\" $1;\n")
+		b.WriteString("    \"~^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F])$\" $1;\n")
+		b.WriteString("    default \"\";\n}\n")
+	}
+	allEdge := nginxAllCDNEdgeCIDRs()
+	// 原始对端是否属于任一 CDN 边缘段（用于最终兜底：server 级 real_ip 已把
+	// $remote_addr 改成客户端 IP 时，若头值非公网仍拒）。
+	b.WriteString("geo $fanout_peer_ip $fanout_peer_any_cdn {\n    default 0;\n")
+	for _, c := range allEdge {
+		fmt.Fprintf(&b, "    %s 1;\n", c)
+	}
+	b.WriteString("}\n")
+	// 公网/边缘判定与清洗（各候选头变量独立一套）。
+	writeNginxIPGeo := func(src, nonPub, edge string) {
+		// 非公网段（与 Go isPublicClientAddr / 内核 isPublicClientAddr 同口径）。
+		fmt.Fprintf(&b, "geo $%s $%s {\n    default 0;\n", src, nonPub)
+		for _, c := range nginxNonPublicClientCIDRs {
+			fmt.Fprintf(&b, "    %s 1;\n", c)
+		}
+		b.WriteString("}\n")
+		// 三家 CDN 边缘段并集（XFF/厂商头值落在边缘段不算真实客户端）。
+		fmt.Fprintf(&b, "geo $%s $%s {\n    default 0;\n", src, edge)
+		for _, c := range allEdge {
+			fmt.Fprintf(&b, "    %s 1;\n", c)
+		}
+		b.WriteString("}\n")
+	}
+	// clean = 合法且公网；nonedge = clean 且不在任何 CDN 边缘段。
+	writeCleanPair := func(ipVar, nonPub, edge, clean, nonedge string) {
+		fmt.Fprintf(&b, "map \"$%s|$%s\" $%s {\n    \"~^([^|]+)\\|0$\" $1;\n    default \"\";\n}\n", ipVar, nonPub, clean)
+		fmt.Fprintf(&b, "map \"$%s|$%s\" $%s {\n    \"~^([^|]+)\\|0$\" $1;\n    default \"\";\n}\n", clean, edge, nonedge)
+	}
+	// 1) CF-Connecting-IP：合法且公网即可（CF 头不跳边缘段，与 Go 一致）。
+	writeNginxIPGeo("fanout_cf_hdr_ip", "fanout_cf_hdr_nonpub", "fanout_cf_hdr_edge")
+	b.WriteString("map \"$fanout_cf_hdr_ip|$fanout_cf_hdr_nonpub\" $fanout_cf_hdr_ok {\n    \"~^([^|]+)\\|0$\" $1;\n    default \"\";\n}\n")
+	// 2) CloudFront-Viewer-Address：合法、公网且非边缘。
+	writeNginxIPGeo("fanout_cfva_ip", "fanout_cfva_nonpub", "fanout_cfva_edge")
+	b.WriteString("map \"$fanout_cfva_ip|$fanout_cfva_nonpub|$fanout_cfva_edge\" $fanout_cfva_ok {\n    \"~^([^|]+)\\|0\\|0$\" $1;\n    default \"\";\n}\n")
+	// 3) XFF 最右两项：clean（合法公网）/ nonedge（非边缘）。
+	writeNginxIPGeo("fanout_xff_last_ip", "fanout_xff_last_nonpub", "fanout_xff_last_edge")
+	writeNginxIPGeo("fanout_xff_prev_ip", "fanout_xff_prev_nonpub", "fanout_xff_prev_edge")
+	writeCleanPair("fanout_xff_last_ip", "fanout_xff_last_nonpub", "fanout_xff_last_edge", "fanout_xff_last_clean", "fanout_xff_last_nonedge")
+	writeCleanPair("fanout_xff_prev_ip", "fanout_xff_prev_nonpub", "fanout_xff_prev_edge", "fanout_xff_prev_clean", "fanout_xff_prev_nonedge")
+	// 取最右非边缘项；没有则取最右合法公网项（哪怕它是边缘）；最多看尾部两项。
+	b.WriteString("map $fanout_xff_last_nonedge $fanout_xff_pick1 {\n    \"\" $fanout_xff_prev_nonedge;\n    default $fanout_xff_last_nonedge;\n}\n")
+	b.WriteString("map $fanout_xff_pick1 $fanout_xff_pick2 {\n    \"\" $fanout_xff_last_clean;\n    default $fanout_xff_pick1;\n}\n")
+	b.WriteString("map $fanout_xff_pick2 $fanout_xff_ip {\n    \"\" $fanout_xff_prev_clean;\n    default $fanout_xff_pick2;\n}\n")
+	// 4) Gcore：默认不信 X-Real-IP，只看 XFF；显式打开才加 X-Real-IP 候选。
+	gcoreTrust := gcoreTrustXRealIP()
+	if gcoreTrust {
+		b.WriteString("map $http_x_real_ip $fanout_gcore_xri_ip {\n" +
+			"    \"~^([0-9]{1,3}(\\.[0-9]{1,3}){3})$\" $1;\n" +
+			"    \"~^([0-9a-fA-F]*:[0-9a-fA-F:]*[0-9a-fA-F])$\" $1;\n" +
+			"    default \"\";\n}\n")
+		writeNginxIPGeo("fanout_gcore_xri_ip", "fanout_gcore_xri_nonpub", "fanout_gcore_xri_edge")
+		writeCleanPair("fanout_gcore_xri_ip", "fanout_gcore_xri_nonpub", "fanout_gcore_xri_edge", "fanout_gcore_xri_clean", "fanout_gcore_xri_ok")
+	}
+	// 回环对端（隧道端口用）：缺 CF 头/头无效 → 哨兵 0.0.0.0。
+	if anyTunnel {
+		b.WriteString("geo $remote_addr $fanout_peer_lo {\n    default 0;\n    127.0.0.0/8 1;\n    ::1/128 1;\n}\n")
+	}
+	// CF 对端最终值：trusted=1 且有合法公网头 → 头值；trusted=1 但缺头/无效 → 0.0.0.0。
+	b.WriteString("map \"$fanout_peer_trusted|$fanout_cf_hdr_ok\" $fanout_cf_ok {\n    \"~^1\\|([^|]+)$\" $1;\n    \"~^1\\|$\" 0.0.0.0;\n    default \"\";\n}\n")
+	if anyTunnel {
+		b.WriteString("map \"$fanout_peer_lo|$fanout_cf_hdr_ok\" $fanout_tun_cf_ok {\n    \"~^1\\|([^|]+)$\" $1;\n    \"~^1\\|$\" 0.0.0.0;\n    default \"\";\n}\n")
+	}
+	// AWS：peer_aws=1 时 CFVA 优先，否则 XFF；都不可用 → 0.0.0.0。
+	b.WriteString("map \"$fanout_peer_aws|$fanout_cfva_ok|$fanout_xff_ip\" $fanout_aws_ip {\n" +
 		"    \"~^1\\|([^|]+)\\|.*$\" $1;\n" +
-		"    \"~^1\\|\\|([^|]+)$\" $1;\n" +
+		"    \"~^1\\|\\|(.+)$\" $1;\n" +
+		"    \"~^1\\|\" 0.0.0.0;\n" +
 		"    default \"\";\n" +
 		"}\n")
-	b.WriteString("map \"$fanout_peer_gcore|$http_x_real_ip|$fanout_xff_last\" $fanout_gcore_ip {\n" +
-		"    \"~^1\\|([^|]+)\\|.*$\" $1;\n" +
-		"    \"~^1\\|\\|([^|]+)$\" $1;\n" +
-		"    default \"\";\n" +
-		"}\n")
+	// Gcore：peer_gcore=1 时按是否显式信任 X-Real-IP 走不同候选，都不可用 → 0.0.0.0。
+	if gcoreTrust {
+		b.WriteString("map \"$fanout_peer_gcore|$fanout_gcore_xri_ok|$fanout_xff_ip\" $fanout_gcore_ip {\n" +
+			"    \"~^1\\|([^|]+)\\|.*$\" $1;\n" +
+			"    \"~^1\\|\\|(.+)$\" $1;\n" +
+			"    \"~^1\\|\" 0.0.0.0;\n" +
+			"    default \"\";\n" +
+			"}\n")
+	} else {
+		b.WriteString("map \"$fanout_peer_gcore|$fanout_xff_ip\" $fanout_gcore_ip {\n" +
+			"    \"~^1\\|(.+)$\" $1;\n" +
+			"    \"~^1\\|$\" 0.0.0.0;\n" +
+			"    default \"\";\n" +
+			"}\n")
+	}
 	b.WriteString("map $fanout_gcore_ip $fanout_cdn_after_gcore {\n    \"\" $remote_addr;\n    default $fanout_gcore_ip;\n}\n")
 	b.WriteString("map $fanout_aws_ip $fanout_cdn_after_aws {\n    \"\" $fanout_cdn_after_gcore;\n    default $fanout_aws_ip;\n}\n")
-	b.WriteString("map \"$fanout_peer_trusted:$http_cf_connecting_ip\" $fanout_client_ip {\n    \"~^1:(.+)$\" $1;\n    default $fanout_cdn_after_aws;\n}\n")
+	b.WriteString("map \"$fanout_cf_ok|$fanout_cdn_after_aws\" $fanout_client_ip_chain {\n    \"~^([^|]+)\\|.*$\" $1;\n    default $fanout_cdn_after_aws;\n}\n")
+	// 最终兜底（v1.10.3）：对端属于任一家 CDN 边缘、而最终客户端 IP 是非公网
+	// （如 server 级 real_ip 被伪造私网头改写后的 $remote_addr）→ 哨兵 0.0.0.0；
+	// 直连本机/局域网管理（对端不是 CDN 边缘）不受影响，仍命中豁免段。
+	writeNginxIPGeo("fanout_client_ip_chain", "fanout_client_ip_chain_nonpub", "fanout_client_ip_chain_edge")
+	b.WriteString("map \"$fanout_peer_any_cdn|$fanout_client_ip_chain_nonpub\" $fanout_client_ip {\n    \"~^1\\|1$\" 0.0.0.0;\n    default $fanout_client_ip_chain;\n}\n")
+	if anyTunnel {
+		b.WriteString("map \"$fanout_cf_ok|$fanout_tun_cf_ok\" $fanout_client_ip_tun_chain {\n" +
+			"    \"~^([^|]+)\\|.*$\" $1;\n" +
+			"    \"~^\\|(.+)$\" $1;\n" +
+			"    default $remote_addr;\n" +
+			"}\n")
+		writeNginxIPGeo("fanout_client_ip_tun_chain", "fanout_client_ip_tun_chain_nonpub", "fanout_client_ip_tun_chain_edge")
+		b.WriteString("map \"$fanout_peer_any_cdn|$fanout_client_ip_tun_chain_nonpub\" $fanout_client_ip_tun {\n    \"~^1\\|1$\" 0.0.0.0;\n    default $fanout_client_ip_tun_chain;\n}\n")
+	}
 	b.WriteString("map $uri $fanout_exempt_uri {\n    default 0;\n")
 	for _, re := range nginxJudgeExemptURIs {
 		fmt.Fprintf(&b, "    \"%s\" 1;\n", re)
 	}
 	b.WriteString("}\n")
-	logEnabled := nginxRejectLogEnabledPorts()
 	for _, port := range keys {
 		clientVar := "fanout_client_ip"
 		if tunnel[port] {
@@ -595,7 +744,7 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 			fmt.Fprintf(&b, "geo $%s $%s {\n    default 0;\n", clientVar, customGeoVar(port))
 			seen := map[string]bool{}
 			for _, cidr := range append(append(append([]string{}, portProvExemptV4...), portProvExemptV6...), custom[port]...) {
-				if seen[cidr] || !validIPOrCIDR(cidr) {
+				if seen[cidr] || !validIPOrCIDR(cidr) || nginxGeoBadIP(cidr) {
 					continue
 				}
 				seen[cidr] = true
@@ -647,7 +796,13 @@ func renderNginxProvinceGeoT(ports map[int][]string, db *provinceDBState, orSrc 
 // 日志的受限端口各一条 log_format fanout_reject_<端口>。没有需要写的端口
 // 返回空串（调用方据此删除文件，不留空文件）。
 func renderNginxRejectLogFmt(ports map[int][]string, custom map[int][]string) string {
-	logEnabled := nginxRejectLogEnabledPorts()
+	return renderNginxRejectLogFmtPorts(ports, custom, nginxRejectLogEnabledPorts())
+}
+
+// renderNginxRejectLogFmtPorts 同 renderNginxRejectLogFmt，logEnabled 由调用方
+// 快照传入。log_format 用 escape=json 的 JSON 行：头值含空白/引号/异常字符时
+// nginx 会转义，解析端不会因字段数不对整行丢弃（v1.10.3）。
+func renderNginxRejectLogFmtPorts(ports map[int][]string, custom map[int][]string, logEnabled map[int]bool) string {
 	keySet := map[int]bool{}
 	for p := range ports {
 		keySet[p] = true
@@ -674,7 +829,7 @@ func renderNginxRejectLogFmt(ports map[int][]string, custom map[int][]string) st
 		if hasCustom {
 			customExpr = "$" + customGeoVar(port)
 		}
-		lines = append(lines, fmt.Sprintf("log_format %s 'ts=$time_iso8601 port=%d client=$fanout_client_ip peer=$remote_addr prov=%s custom=%s host=$host uri=$request_uri';",
+		lines = append(lines, fmt.Sprintf("log_format %s escape=json '{\"ts\":\"$time_iso8601\",\"port\":%d,\"client\":\"$fanout_client_ip\",\"peer\":\"$remote_addr\",\"prov\":\"%s\",\"custom\":\"%s\",\"host\":\"$host\",\"uri\":\"$request_uri\"}';",
 			nginxRejectFormatName(port), port, provExpr, customExpr))
 	}
 	if len(lines) == 0 {
@@ -762,9 +917,10 @@ func isAccessLogOffDirective(t string) bool {
 	return len(f) == 2 && f[0] == "access_log" && f[1] == "off"
 }
 
-// serverLevelAccessLogOffLine 块里直接子级（server 层，不是 location 里）
-// 的 `access_log off;` 行号；没有返回 -1。
-func serverLevelAccessLogOffLine(lines []string, blk nginxServerBlock) int {
+// serverLevelAccessLogDirectiveLines 块里直接子级（server 层，不是 location 里）
+// 的全部 access_log 指令行号。
+func serverLevelAccessLogDirectiveLines(lines []string, blk nginxServerBlock) []int {
+	var out []int
 	depth := 0
 	for i := blk.start; i <= blk.end && i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
@@ -775,12 +931,143 @@ func serverLevelAccessLogOffLine(lines []string, blk nginxServerBlock) int {
 			depth = strings.Count(t, "{") - strings.Count(t, "}")
 			continue
 		}
-		if depth == 1 && isAccessLogOffDirective(t) {
-			return i
+		if depth == 1 && (strings.HasPrefix(t, "access_log ") || strings.HasPrefix(t, "access_log\t")) && strings.HasSuffix(t, ";") {
+			out = append(out, i)
 		}
 		depth += strings.Count(t, "{") - strings.Count(t, "}")
 	}
-	return -1
+	return out
+}
+
+// nginxHTTPLevelAccessLogDirectives 收集 http 级（不在 server/location 内）
+// 继承的 access_log 指令（从主配置及其 http 级 include 展开）：注入 server 级
+// 条件拒绝日志时，若原 server 块没有同级 access_log，需要把 http 级日志照抄
+// 一份进块里，否则 server 级新指令会整个覆盖继承的默认访问日志。跳过
+// access_log off（原本就是关日志）。
+func nginxHTTPLevelAccessLogDirectives() []string {
+	var out []string
+	seenFile := map[string]bool{}
+	seenLine := map[string]bool{}
+	addLog := func(t string) {
+		t = strings.TrimSpace(t)
+		if !(strings.HasPrefix(t, "access_log ") || strings.HasPrefix(t, "access_log\t")) {
+			return
+		}
+		if !strings.HasSuffix(t, ";") || isAccessLogOffDirective(t) {
+			return
+		}
+		t = nginxCustomFirewallSpecKey(t) // 压缩空白
+		if seenLine[t] {
+			return
+		}
+		seenLine[t] = true
+		out = append(out, t)
+	}
+	stripComment := func(line string) string {
+		quote := byte(0)
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				continue
+			}
+			if c == '#' {
+				return line[:i]
+			}
+		}
+		return line
+	}
+	// stripBraces 去掉引号内的花括号，避免 log_format 里花括号影响块深度。
+	countBraces := func(line string) (opens, closes int) {
+		quote := byte(0)
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				continue
+			}
+			switch c {
+			case '{':
+				opens++
+			case '}':
+				closes++
+			}
+		}
+		return
+	}
+	var walk func(path string, stack []string, depth int)
+	walk = func(path string, stack []string, depth int) {
+		canon := canonicalNginxPath(path)
+		if depth > 6 || seenFile[canon] {
+			return
+		}
+		blob, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		seenFile[canon] = true
+		inHTTP := len(stack) > 0 && stack[len(stack)-1] == "http"
+		for _, raw := range strings.Split(string(blob), "\n") {
+			line := strings.TrimSpace(stripComment(raw))
+			if line == "" {
+				continue
+			}
+			if inHTTP && (strings.HasPrefix(line, "access_log ") || strings.HasPrefix(line, "access_log\t")) {
+				addLog(line)
+			}
+			if inHTTP && (strings.HasPrefix(line, "include ") || strings.HasPrefix(line, "include\t")) {
+				parts := strings.Split(line, ";")
+				if len(parts) >= 1 {
+					target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(parts[0]), "include"))
+					if target != "" {
+						if !filepath.IsAbs(target) {
+							target = filepath.Join(filepath.Dir(nginxMainConfFile()), target)
+						}
+						matches, _ := filepath.Glob(target)
+						for _, m := range matches {
+							if st, serr := os.Stat(m); serr == nil && !st.IsDir() {
+								walk(m, stack, depth+1)
+							}
+						}
+					}
+				}
+				continue
+			}
+			// 更新块栈：一行可能同时含 { 和 } 或头尾（如 http {）。
+			// 本轮只关心 http / server 两类块名，其余块用 "*" 占位，
+			// 只要不在 server 内、且仍在 http 内。
+			opens, closes := countBraces(line)
+			for k := 0; k < opens; k++ {
+				if braceIdx := strings.Index(line, "{"); braceIdx >= 0 {
+					head := strings.TrimSpace(line[:braceIdx])
+					name := strings.Fields(head)
+					kind := "*"
+					if len(name) > 0 {
+						kind = name[0]
+					}
+					stack = append(stack, kind)
+				}
+			}
+			for k := 0; k < closes && len(stack) > 0; k++ {
+				stack = stack[:len(stack)-1]
+			}
+			inHTTP = len(stack) > 0 && stack[len(stack)-1] == "http"
+		}
+	}
+	walk(nginxMainConfFile(), nil, 0)
+	return out
 }
 
 // injectProvinceChecks 给服务 ports（地区）或 customPorts（特定 IP）中
@@ -791,12 +1078,28 @@ func serverLevelAccessLogOffLine(lines []string, blk nginxServerBlock) int {
 // （access_log <拒绝日志> <每端口格式> if=$fanout_reject_log_<端口>，
 // 只在门变量 = 0 时写一行）；块里同级有 `access_log off;` 时先摘掉它并
 // 留还原标记（见 provinceAccessLogOffRestore），否则 nginx 会把这一层
-// 的 access_log 全关掉、拒绝日志一条也不落盘。返回新内容与实际注入到的端口集合。
+// 的 access_log 全关掉、拒绝日志一条也不落盘。块里没有同级 access_log
+// 时，把 http 级继承的 access_log 照抄进注入块，避免新加 server 级
+// access_log 把站点继承的默认访问日志静默吞掉（v1.10.3）。
+// 返回新内容与实际注入到的端口集合。
 func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool) ([]byte, map[int]bool) {
+	return injectProvinceChecksWithLog(blob, ports, orPorts, customPorts, nginxRejectLogEnabledPorts())
+}
+
+// injectProvinceChecksWithLog 同 injectProvinceChecks，logPorts 由调用方快照传入。
+func injectProvinceChecksWithLog(blob []byte, ports map[int][]string, orPorts map[int]bool, customPorts map[int]bool, logPorts map[int]bool) ([]byte, map[int]bool) {
 	lines := stripProvinceInjections(strings.Split(string(blob), "\n"))
 	blocks := nginxServerBlocks(lines)
 	injected := map[int]bool{}
-	logPorts := nginxRejectLogEnabledPorts()
+	var inheritedAccessLogs []string
+	inheritedLoaded := false
+	loadInherited := func() []string {
+		if !inheritedLoaded {
+			inheritedLoaded = true
+			inheritedAccessLogs = nginxHTTPLevelAccessLogDirectives()
+		}
+		return inheritedAccessLogs
+	}
 	// 从后往前插入，行号不失效
 	for i := len(blocks) - 1; i >= 0; i-- {
 		blk := blocks[i]
@@ -848,17 +1151,35 @@ func injectProvinceChecks(blob []byte, ports map[int][]string, orPorts map[int]b
 			}
 		}
 		offLine := -1
+		hasExplicitLog := false
 		if needLog {
-			offLine = serverLevelAccessLogOffLine(lines, blk)
+			for _, idx := range serverLevelAccessLogDirectiveLines(lines, blk) {
+				if isAccessLogOffDirective(lines[idx]) {
+					if offLine < 0 {
+						offLine = idx
+					}
+				} else {
+					hasExplicitLog = true
+				}
+			}
 		}
 		var inject []string
 		restoreMarked := false
+		copyInherited := false
 		for _, p := range targets {
 			inject = append(inject, "    "+provinceInjectBegin(p))
 			if logPorts[p] {
 				if offLine >= 0 && !restoreMarked {
 					inject = append(inject, "    "+provinceAccessLogOffRestore)
 					restoreMarked = true
+				}
+				// 原块没有任何同级 access_log：把 http 级继承的日志照抄一份，
+				// 避免 server 级新指令覆盖继承的默认访问日志。
+				if !hasExplicitLog && offLine < 0 && !copyInherited {
+					copyInherited = true
+					for _, d := range loadInherited() {
+						inject = append(inject, "    "+d)
+					}
 				}
 				inject = append(inject, fmt.Sprintf("    access_log %s %s if=$%s;",
 					nginxRejectLogPath(), nginxRejectFormatName(p), nginxRejectLogVar(p)))
@@ -903,6 +1224,9 @@ func syncNginxProvinceWarn() ([]string, error) {
 }
 
 func syncNginxProvinceLocked() ([]string, error) {
+	// 拒绝日志开关在同步入口快照一次，全程传参复用（避免中途切换导致
+	// 同一轮渲染与注入口径不一致而整次回滚）。
+	logPorts := nginxRejectLogEnabledPorts()
 	ports := nginxProvincePorts()
 	custom := nginxCustomPorts()
 	orSrc := nginxOrSourceRestricts(ports)
@@ -927,11 +1251,11 @@ func syncNginxProvinceLocked() ([]string, error) {
 			tunnel[p] = true
 		}
 	}
-	geoWant, warnings, err := renderNginxProvinceGeoT(ports, provinceDBCurrent(), orSrc, custom, orPorts, tunnel)
+	geoWant, warnings, err := renderNginxProvinceGeoTLog(ports, provinceDBCurrent(), orSrc, custom, orPorts, tunnel, logPorts)
 	if err != nil {
 		return nil, err
 	}
-	rejectFmtWant := renderNginxRejectLogFmt(ports, custom)
+	rejectFmtWant := renderNginxRejectLogFmtPorts(ports, custom, logPorts)
 	// 443 SNI 分流的 stream 层判定（偷自己 Reality / 无 SNI 分支）。
 	streamText, streamOn := streamSNIActive()
 	streamWant := ""
@@ -1029,7 +1353,7 @@ func syncNginxProvinceLocked() ([]string, error) {
 		if err != nil {
 			continue
 		}
-		next, injected := injectProvinceChecks(blob, ports, orPorts, customPorts)
+		next, injected := injectProvinceChecksWithLog(blob, ports, orPorts, customPorts, logPorts)
 		for p := range injected {
 			injectedAll[p] = true
 		}
@@ -1131,7 +1455,7 @@ func nginxCustomFirewallSpecs(port int, ips []string) []string {
 	seen := map[string]bool{}
 	for _, raw := range ips {
 		ip := strings.TrimSpace(raw)
-		if ip == "" || !validIPOrCIDR(ip) {
+		if ip == "" || !validIPOrCIDR(ip) || nginxGeoBadIP(ip) {
 			continue
 		}
 		canon := nftAddrKey(ip)
@@ -1166,20 +1490,48 @@ func cdnVendorCIDRsByFamily(key string) [2][]string {
 	return out
 }
 
-// ensureNginxCustomCDNSets 确保 6 个 CDN nft 集合存在；某个厂商的集合还是空
-// 的（还没点过「仅 CDN IP」同步）时用当前段（CF 内置快照 / 已同步文件）
-// 补上，保证特定 IP 端口的「特定 IP ∪ 三家 CDN 段」防火墙放行可用。
+// nginxCDNSetMatches 某厂商 IPv4/IPv6 nft 集合元素是否与当前段一致
+// （规范化比较：小写、压缩 IPv6、网络地址；/32 与 /128 省略写法同 nftAddrKey）。
+func nginxCDNSetMatches(set string, want []string) bool {
+	got := cdnSetElements(set)
+	if len(got) == 0 || len(got) != len(want) {
+		return false
+	}
+	counts := map[string]int{}
+	for _, w := range want {
+		counts[nftAddrKey(w)]++
+	}
+	for _, g := range got {
+		k := nftAddrKey(g)
+		if counts[k] == 0 {
+			return false
+		}
+		counts[k]--
+	}
+	for _, n := range counts {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureNginxCustomCDNSets 确保 6 个 CDN nft 集合存在且与当前段（CF 内置
+// 快照 / 各厂商已同步文件）一致：集合空着（还没点过「仅 CDN IP」同步）
+// 或段文件刷新后集合已过时（v1.10.3：以前只要集合非空就永远跳过，段刷新
+// 后新边缘 IP 被防火墙丢）都会用当前段重新 flush+add；已一致时跳过，避免
+// 分钟对账无谓重写 nft。
 func ensureNginxCustomCDNSets() error {
 	if err := ensureCDNSets(); err != nil {
 		return err
 	}
 	ok := map[string]cdnFetched{}
 	for _, v := range cdnVendors {
-		if len(cdnSetElements(v.set4)) > 0 && len(cdnSetElements(v.set6)) > 0 {
-			continue
-		}
 		fams := cdnVendorCIDRsByFamily(v.key)
 		if len(fams[0]) == 0 || len(fams[1]) == 0 {
+			continue // 没同步过的厂商（AWS/Gcore 空列表）不动，避免写空 add element
+		}
+		if nginxCDNSetMatches(v.set4, fams[0]) && nginxCDNSetMatches(v.set6, fams[1]) {
 			continue
 		}
 		ok[v.key] = cdnFetched{key: v.key, v4: fams[0], v6: fams[1]}

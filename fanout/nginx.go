@@ -829,10 +829,10 @@ func nginxBlockFlags(lines []string, re *regexp.Regexp) (hasUpgrade, hasHost map
 // ensurePanelProxyKey 保证面板反代配置里带上 X-Fanout-Proxy 密钥（S3）：
 // 面板只采信 nginx 加上的这个头，客户端自带的 X-Forwarded-* 一律忽略。
 // 密钥每次启动换一个，这里把新密钥写进配置并重载 nginx。
-// 同时补上 X-Fanout-Orig-Real-IP $http_x_real_ip：nginx 的
-// proxy_set_header X-Real-IP $remote_addr 会把 Gcore CDN 原来的
-// X-Real-IP（真实客户端 IP）盖成边缘 IP，由这个内部头透传原始值，
-// 面板按 Gcore 段对端时读它（v1.10.0，见 panel_region.go）。
+// 同时补上 X-Fanout-Orig-Real-IP $http_x_real_ip（Gcore 显式信任 X-Real-IP
+// 的退路用）与 X-Fanout-Peer $realip_remote_addr（原始 TCP 对端，不被
+// server 级 real_ip_header 改写；面板据此判对端是不是 CDN 边缘，堵住
+// 「套 CF 的面板被别人用 Gcore/CloudFront 回源伪造头绕过」，v1.10.3）。
 // 没配面板反代就不动；密钥还没生成（Auth 未建好）也不动。
 // 扫描全部站点文件（见 panelSiteFiles），不只 fanout-panel.conf。
 func ensurePanelProxyKey() error {
@@ -842,11 +842,13 @@ func ensurePanelProxyKey() error {
 	}
 	want := "proxy_set_header X-Fanout-Proxy " + key + ";"
 	wantOrig := "proxy_set_header X-Fanout-Orig-Real-IP $http_x_real_ip;"
+	wantPeer := "proxy_set_header X-Fanout-Peer $realip_remote_addr;"
 	return patchPanelSiteFiles(func(blob []byte, re *regexp.Regexp) []byte {
 		text := string(blob)
 		needKey := !strings.Contains(text, want)
 		needOrig := !strings.Contains(text, "X-Fanout-Orig-Real-IP")
-		if !needKey && !needOrig {
+		needPeer := !strings.Contains(text, "X-Fanout-Peer")
+		if !needKey && !needOrig && !needPeer {
 			return nil
 		}
 		// 删掉旧密钥行（上次启动的），再在每个 proxy_pass 前插新密钥与透传头。
@@ -862,6 +864,9 @@ func ensurePanelProxyKey() error {
 				}
 				if needOrig {
 					out = append(out, indent+wantOrig)
+				}
+				if needPeer {
+					out = append(out, indent+wantPeer)
 				}
 			}
 			out = append(out, ln)

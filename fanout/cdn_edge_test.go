@@ -102,9 +102,19 @@ func TestParseCloudFrontViewerAddressAndResolve(t *testing.T) {
 	}
 	for _, c := range []struct{ in, want string }{
 		{"1.2.3.4:56789", "1.2.3.4"},
+		{"[2001:240e:1::5]:443", "2001:240e:1::5"},
 		{"[2001:db8::1]:443", "2001:db8::1"},
 		{"[::ffff:1.2.3.4]:443", "1.2.3.4"},
 		{"1.2.3.4", "1.2.3.4"},
+		// 无方括号 IPv6:port：尾段 5 位不可能是 IPv6 十六进制组 → 无歧义剥端口。
+		{"2001:db8::1:46532", "2001:db8::1"},
+		// 纯 IPv6 尾段像端口但前缀非法（2001:db8:）→ 按纯 IPv6 接受。
+		{"2001:db8::1234", "2001:db8::1234"},
+		// 两种解释都合法（纯 IPv6 或 2001:db8::1 的 :443）→ 判无效退回 XFF。
+		{"2001:db8::1:443", ""},
+		// 非公网/回环/私网头值无效。
+		{"10.0.0.1:1234", ""},
+		{"127.0.0.1:443", ""},
 		{"garbage", ""},
 		{"", ""},
 	} {
@@ -112,13 +122,16 @@ func TestParseCloudFrontViewerAddressAndResolve(t *testing.T) {
 			t.Errorf("CloudFront-Viewer-Address %q → %q，期望 %q", c.in, got, c.want)
 		}
 	}
-	// XFF 取最右一个合法非边缘 IP。
+	// XFF 取最右一个合法公网非边缘 IP；私网/回环伪造值跳过。
 	for _, c := range []struct{ in, want string }{
 		{"9.9.9.9, 1.0.0.5", "1.0.0.5"},
 		{"1.0.0.5, 52.84.0.1", "1.0.0.5"}, // 尾部是 CDN 边缘（本机 nginx 追加的）跳过
 		{"伪造, 2.0.0.7, 92.223.84.9", "2.0.0.7"},
 		{"52.84.0.1", "52.84.0.1"},
 		{"garbage, 2.0.0.8", "2.0.0.8"},
+		{"1.0.0.5, 10.0.0.1", "1.0.0.5"},  // 私网伪造跳过
+		{"1.0.0.5, 127.0.0.1", "1.0.0.5"}, // 回环伪造跳过
+		{"10.0.0.1, 192.168.1.1", ""},     // 全私网 → 无效
 		{"", ""},
 	} {
 		if got := xffRightmostClientIP(c.in); got != c.want {
@@ -126,7 +139,12 @@ func TestParseCloudFrontViewerAddressAndResolve(t *testing.T) {
 		}
 	}
 	hdr := func(kv map[string]string) cdnHeaderGetter {
-		return func(k string) string { return kv[k] }
+		return func(k string) []string {
+			if v, ok := kv[k]; ok {
+				return []string{v}
+			}
+			return nil
+		}
 	}
 	// 直连：任何头都不认。
 	if ip, isCDN := resolveCDNClientIP("8.8.8.8", hdr(map[string]string{
@@ -142,6 +160,23 @@ func TestParseCloudFrontViewerAddressAndResolve(t *testing.T) {
 	if ip, ok := resolveCDNClientIP("104.16.0.1", hdr(map[string]string{"CF-Connecting-IP": "1.0.0.5, 2.2.2.2"}), ""); !ok || ip != "" {
 		t.Fatalf("CF 头不是单个 IP 应回退对端: %q %v", ip, ok)
 	}
+	// 私网/回环/未指定头值无效；单值头重复出现无效。
+	dup := cdnHeaderGetter(func(k string) []string {
+		switch k {
+		case "CF-Connecting-IP":
+			return []string{"1.0.0.5", "2.2.2.2"}
+		}
+		return nil
+	})
+	if ip, ok := resolveCDNClientIP("104.16.0.1", dup, ""); !ok || ip != "" {
+		t.Fatalf("CF-Connecting-IP 重复行应判无效: %q %v", ip, ok)
+	}
+	if ip, ok := resolveCDNClientIP("104.16.0.1", hdr(map[string]string{"CF-Connecting-IP": "10.0.0.1"}), ""); !ok || ip != "" {
+		t.Fatalf("CF 头为私网应判无效: %q %v", ip, ok)
+	}
+	if ip, ok := resolveCDNClientIP("104.16.0.1", hdr(map[string]string{"CF-Connecting-IP": "127.0.0.1"}), ""); !ok || ip != "" {
+		t.Fatalf("CF 头为回环应判无效: %q %v", ip, ok)
+	}
 	// AWS CloudFront：优先 CloudFront-Viewer-Address，剥端口；无效/缺失用 XFF。
 	if ip, ok := resolveCDNClientIP("52.84.0.1", hdr(map[string]string{"CloudFront-Viewer-Address": "1.0.0.5:56789"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "1.0.0.5" {
 		t.Fatalf("CloudFront-Viewer-Address 剥端口失败: %q %v", ip, ok)
@@ -149,25 +184,39 @@ func TestParseCloudFrontViewerAddressAndResolve(t *testing.T) {
 	if ip, ok := resolveCDNClientIP("2600:9000::1", hdr(map[string]string{"CloudFront-Viewer-Address": "[240e:1::5]:443"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "240e:1::5" {
 		t.Fatalf("CloudFront IPv6 剥端口失败: %q %v", ip, ok)
 	}
+	if ip, ok := resolveCDNClientIP("2600:9000::1", hdr(map[string]string{"CloudFront-Viewer-Address": "2001:db8::9:46532"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "2001:db8::9" {
+		t.Fatalf("CloudFront 无方括号 IPv6:port 解析失败: %q %v", ip, ok)
+	}
 	if ip, ok := resolveCDNClientIP("52.84.0.1", hdr(map[string]string{"CloudFront-Viewer-Address": "bad", "X-Forwarded-For": "9.9.9.9, 2.0.0.6, 52.84.0.1"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "2.0.0.6" {
 		t.Fatalf("CloudFront 无有效 Viewer-Address 应取 XFF 最右非边缘: %q %v", ip, ok)
 	}
 	if ip, ok := resolveCDNClientIP("52.84.0.1", hdr(map[string]string{"CF-Connecting-IP": "1.0.0.5"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "" {
 		t.Fatalf("AWS 对端带上 CF 头不该被采信: %q %v", ip, ok)
 	}
-	// Gcore：经 nginx 用 X-Fanout-Orig-Real-IP（原 X-Real-IP 已被盖成边缘 IP）。
+	// AWS 缺头/无效头且无 XFF → ip 空、isCDN=true（调用方按安全口径拒绝）。
+	if ip, ok := resolveCDNClientIP("52.84.0.1", hdr(map[string]string{"X-Forwarded-For": "10.0.0.1"}), ""); !ok || ip != "" {
+		t.Fatalf("AWS XFF 全私网应判无效: %q %v", ip, ok)
+	}
+	// Gcore：默认不信 X-Real-IP，只取 XFF 最右非边缘公网 IP。
+	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "1.0.0.8", "X-Fanout-Orig-Real-IP": "1.0.0.7"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "" {
+		t.Fatalf("Gcore 默认不应采信 X-Real-IP: %q %v", ip, ok)
+	}
+	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "1.0.0.8", "X-Forwarded-For": "1.0.0.7, 92.223.84.9"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "1.0.0.7" {
+		t.Fatalf("Gcore 默认应取 XFF 最右非边缘: %q %v", ip, ok)
+	}
+	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.7, 2.0.0.9", "X-Forwarded-For": "1.0.0.7, 92.223.84.9"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "1.0.0.7" {
+		t.Fatalf("Gcore 默认忽略透传 X-Real-IP 应取 XFF: %q %v", ip, ok)
+	}
+	// Gcore 显式打开退路时才用 X-Real-IP / 透传头优先。
+	t.Setenv("FANOUT_GCORE_TRUST_X_REAL_IP", "1")
 	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.7"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "1.0.0.7" {
-		t.Fatalf("Gcore 原 X-Real-IP 透传头应采信: %q %v", ip, ok)
+		t.Fatalf("Gcore 开关打开后原 X-Real-IP 透传头应采信: %q %v", ip, ok)
 	}
-	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.7, 2.0.0.9"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "" {
-		t.Fatalf("Gcore 透传头不是单个 IP 应回退: %q %v", ip, ok)
+	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "92.223.84.9", "X-Fanout-Orig-Real-IP": "1.0.0.7, 2.0.0.9", "X-Forwarded-For": "1.0.0.9, 92.223.84.9"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "1.0.0.9" {
+		t.Fatalf("Gcore 开关打开后透传头无效应回退 XFF: %q %v", ip, ok)
 	}
-	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Fanout-Orig-Real-IP": "bad", "X-Forwarded-For": "1.0.0.7, 2.0.0.9"}), "X-Fanout-Orig-Real-IP"); !ok || ip != "2.0.0.9" {
-		t.Fatalf("Gcore 无有效 X-Real-IP 应取 XFF 最右非边缘: %q %v", ip, ok)
-	}
-	// 直连（不经 nginx）时直接用 X-Real-IP。
 	if ip, ok := resolveCDNClientIP("92.223.84.9", hdr(map[string]string{"X-Real-IP": "1.0.0.8"}), "X-Real-IP"); !ok || ip != "1.0.0.8" {
-		t.Fatalf("直连 Gcore X-Real-IP 应采信: %q %v", ip, ok)
+		t.Fatalf("Gcore 开关打开后直连 X-Real-IP 应采信: %q %v", ip, ok)
 	}
 }
 

@@ -758,6 +758,20 @@ func validIPOrCIDR(s string) bool {
 	return err == nil
 }
 
+// nginxGeoBadIP 会被 nginx geo 模块拒绝、导致 nginx -t 失败的地址：
+// 255.255.255.255 与 255.255.255.255/32（v1.10.3 在保存入口直接拦，
+// 不等到下发配置 nginx -t 失败再回滚）。
+func nginxGeoBadIP(s string) bool {
+	s = strings.TrimSpace(s)
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.Equal(net.IPv4bcast)
+	}
+	if ip, _, err := net.ParseCIDR(s); err == nil {
+		return ip.Equal(net.IPv4bcast)
+	}
+	return false
+}
+
 // validCDNVendor 判断厂商 key 是否合法。
 func validCDNVendor(v string) bool {
 	for _, c := range cdnVendors {
@@ -782,6 +796,9 @@ func validateIPMode(ipMode string, customIPs, cdn []string) error {
 		for _, ip := range customIPs {
 			if !validIPOrCIDR(ip) {
 				return fmt.Errorf("IP/CIDR 无效: %s", ip)
+			}
+			if nginxGeoBadIP(ip) {
+				return fmt.Errorf("IP/CIDR 无效: %s（nginx 地区判定不支持 255.255.255.255，请换一个地址）", ip)
 			}
 		}
 	case ipModeCDN:

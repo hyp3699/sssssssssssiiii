@@ -93,10 +93,16 @@ func TestNodeTrustedRulesAssembly(t *testing.T) {
 		!aws.StripPort || !aws.FallbackXFF {
 		t.Errorf("AWS 规则不对: %+v", aws)
 	}
-	if gcore.Header != "X-Real-IP" || strings.Join(gcore.Peers, ",") != gcoreJoined ||
+	if gcore.Header != "X-Forwarded-For" || strings.Join(gcore.Peers, ",") != gcoreJoined ||
 		gcore.StripPort || !gcore.FallbackXFF {
-		t.Errorf("Gcore 规则不对: %+v", gcore)
+		t.Errorf("Gcore 默认规则应只信 X-Forwarded-For: %+v", gcore)
 	}
+	// 显式打开退路时才改回 X-Real-IP。
+	t.Setenv("FANOUT_GCORE_TRUST_X_REAL_IP", "1")
+	if p := nodeTrustedSourcePlan(cdn); len(p.rules) != 3 || p.rules[2].Header != "X-Real-IP" {
+		t.Errorf("Gcore 开关打开后应改回 X-Real-IP 优先: %+v", p.rules)
+	}
+	t.Setenv("FANOUT_GCORE_TRUST_X_REAL_IP", "")
 
 	// 隧道节点（含 Quick）：回环只进 CF 规则，AWS/Gcore 规则绝不带回环。
 	for name, n := range map[string]*node{"固定隧道": tunnel, "CDN+隧道": tunnelCDN, "专用Quick": quick} {
@@ -144,7 +150,7 @@ func TestNodeTrustedRulesAssembly(t *testing.T) {
 			t.Errorf("%s：直连规则 CF peers 不应带回环: %v", name, p.rules[0].Peers)
 		}
 		if p.rules[1].Header != "CloudFront-Viewer-Address" || !p.rules[1].StripPort || !p.rules[1].FallbackXFF ||
-			p.rules[2].Header != "X-Real-IP" || p.rules[2].StripPort || !p.rules[2].FallbackXFF {
+			p.rules[2].Header != "X-Forwarded-For" || p.rules[2].StripPort || !p.rules[2].FallbackXFF {
 			t.Errorf("%s：AWS/Gcore 规则不对: %+v", name, p.rules)
 		}
 		for _, r := range p.rules {
@@ -403,7 +409,7 @@ func TestSyncTrustedSourceRulesReconcile(t *testing.T) {
 		t.Fatalf("CDN 节点应对账出三家规则: %v", cdnRules)
 	}
 	if cdnRules[0]["header"] != "CF-Connecting-IP" || cdnRules[1]["header"] != "CloudFront-Viewer-Address" ||
-		cdnRules[2]["header"] != "X-Real-IP" {
+		cdnRules[2]["header"] != "X-Forwarded-For" {
 		t.Errorf("CDN 规则顺序/头名不对: %v", cdnRules)
 	}
 	if boolVal(cdnRules[1]["strip_port"]) != true || boolVal(cdnRules[1]["fallback_xff"]) != true ||
@@ -470,7 +476,7 @@ func TestSyncTrustedSourceRulesReconcile(t *testing.T) {
 	if strings.Contains(strings.Join(strList(directLimRules[0]["peers"]), ","), "127.0.0.1") {
 		t.Errorf("直连节点规则 CF 不应带回环: %v", directLimRules[0]["peers"])
 	}
-	if directLimRules[1]["header"] != "CloudFront-Viewer-Address" || directLimRules[2]["header"] != "X-Real-IP" {
+	if directLimRules[1]["header"] != "CloudFront-Viewer-Address" || directLimRules[2]["header"] != "X-Forwarded-For" {
 		t.Errorf("直连节点规则头名不对: %v", directLimRules)
 	}
 	st = loadUserLimits()
