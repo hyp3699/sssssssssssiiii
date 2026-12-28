@@ -325,7 +325,7 @@ func TestRejectLogEnabledSnapshotPassed(t *testing.T) {
 	if strings.Contains(geo, "fanout_reject_log_8443") {
 		t.Errorf("空快照不应生成拒绝日志 map:\n%s", geo)
 	}
-	if got := renderNginxRejectLogFmtPorts(ports, nil, map[int]bool{}); got != "" {
+	if got := renderNginxRejectLogFmtPorts(ports, nil, map[int]bool{}, nil); got != "" {
 		t.Errorf("空快照不应生成 log_format:\n%s", got)
 	}
 	site := "server {\n    listen 8443 ssl;\n}\n"
@@ -349,7 +349,7 @@ func TestRejectLogEnabledSnapshotPassed(t *testing.T) {
 	if !strings.Contains(geo2, "fanout_reject_log_8443") {
 		t.Errorf("快照开着应生成拒绝日志 map:\n%s", geo2)
 	}
-	if got := renderNginxRejectLogFmtPorts(ports, nil, snap); !strings.Contains(got, "fanout_reject_8443") {
+	if got := renderNginxRejectLogFmtPorts(ports, nil, snap, nil); !strings.Contains(got, "fanout_reject_8443") {
 		t.Errorf("快照开着应生成 log_format:\n%s", got)
 	}
 	out, _ := injectProvinceChecksWithLog([]byte(site), ports, nil, nil, snap)

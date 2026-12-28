@@ -615,3 +615,42 @@ func TestMainScriptClearsAccessLogOffRestore(t *testing.T) {
 		}
 	}
 }
+
+// v1.10.3 补修：隧道端口的 403 拒绝日志 client 必须与 geo 判定同口径记
+// $fanout_client_ip_tun（否则回环对端记成 127.0.0.1），普通端口仍记
+// $fanout_client_ip；隧道端口集合收窄到当前受限端口内。
+func TestRenderNginxRejectLogFmtTunnelClient(t *testing.T) {
+	setupProvinceTest(t)
+	installSampleDB(t)
+	enablePortConnLogForTest(t, 8443, 443, 9443)
+	ports := map[int][]string{8443: {"广东"}, 443: {"广东"}}
+	custom := map[int][]string{9443: {"9.9.9.9"}}
+	snap := map[int]bool{8443: true, 443: true, 9443: true}
+	tunnel := nginxPortTunnelSet(ports, custom, map[int]bool{8443: true, 9999: true})
+	if len(tunnel) != 1 || !tunnel[8443] {
+		t.Fatalf("隧道端口集合应只保留受限端口内的端口: %v", tunnel)
+	}
+	got := renderNginxRejectLogFmtPorts(ports, custom, snap, tunnel)
+	if !strings.Contains(got, `"port":8443,"client":"$fanout_client_ip_tun"`) {
+		t.Errorf("隧道端口 8443 的 client 应记 $fanout_client_ip_tun:\n%s", got)
+	}
+	if !strings.Contains(got, `"port":443,"client":"$fanout_client_ip"`) {
+		t.Errorf("普通端口 443 应仍记 $fanout_client_ip:\n%s", got)
+	}
+	if !strings.Contains(got, `"port":9443,"client":"$fanout_client_ip"`) {
+		t.Errorf("普通特定 IP 端口 9443 应仍记 $fanout_client_ip:\n%s", got)
+	}
+	// 与 geo 判定同口径：传了隧道端口，geo 必须定义 $fanout_client_ip_tun，
+	// 否则 00-fanout-reject-log.conf 的 log_format 会引用未定义变量。
+	geo, _, err := renderNginxProvinceGeoTLog(ports, provinceDBCurrent(), nil, custom, nil, tunnel, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(geo, "map \"$fanout_peer_any_cdn|$fanout_client_ip_tun_chain_nonpub\" $fanout_client_ip_tun") {
+		t.Errorf("隧道端口 geo 应定义 $fanout_client_ip_tun:\n%s", geo)
+	}
+	// 日志快照为空时不生成任何 log_format（即使有隧道端口）。
+	if s := renderNginxRejectLogFmtPorts(ports, custom, map[int]bool{}, tunnel); s != "" {
+		t.Errorf("空日志快照不应生成 log_format:\n%s", s)
+	}
+}

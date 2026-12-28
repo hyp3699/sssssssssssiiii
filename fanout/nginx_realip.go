@@ -792,17 +792,36 @@ func renderNginxProvinceGeoTLog(ports map[int][]string, db *provinceDBState, orS
 	return b.String(), warnings, nil
 }
 
+// nginxPortTunnelSet 把本机隧道回源端口集合收窄到当前受限端口（ports /
+// custom）里：geo 判定与 00-fanout-reject-log.conf 的 client 字段都用它，
+// 保证隧道端口两处口径一致。
+func nginxPortTunnelSet(ports map[int][]string, custom map[int][]string, tunnel map[int]bool) map[int]bool {
+	out := map[int]bool{}
+	for p := range tunnel {
+		if _, ok := ports[p]; ok {
+			out[p] = true
+		} else if _, ok := custom[p]; ok {
+			out[p] = true
+		}
+	}
+	return out
+}
+
 // renderNginxRejectLogFmt 生成 00-fanout-reject-log.conf 内容：开了端口连接
 // 日志的受限端口各一条 log_format fanout_reject_<端口>。没有需要写的端口
 // 返回空串（调用方据此删除文件，不留空文件）。
 func renderNginxRejectLogFmt(ports map[int][]string, custom map[int][]string) string {
-	return renderNginxRejectLogFmtPorts(ports, custom, nginxRejectLogEnabledPorts())
+	return renderNginxRejectLogFmtPorts(ports, custom, nginxRejectLogEnabledPorts(),
+		nginxPortTunnelSet(ports, custom, tunnelTargetPorts()))
 }
 
 // renderNginxRejectLogFmtPorts 同 renderNginxRejectLogFmt，logEnabled 由调用方
-// 快照传入。log_format 用 escape=json 的 JSON 行：头值含空白/引号/异常字符时
-// nginx 会转义，解析端不会因字段数不对整行丢弃（v1.10.3）。
-func renderNginxRejectLogFmtPorts(ports map[int][]string, custom map[int][]string, logEnabled map[int]bool) string {
+// 快照传入；tunnel 是隧道回源端口集合（与 geo 判定的 clientVar 同口径）。
+// 隧道端口的 client 记 $fanout_client_ip_tun（$fanout_client_ip 对回环对端
+// 只会是 127.0.0.1），普通端口仍记 $fanout_client_ip。log_format 用
+// escape=json 的 JSON 行：头值含空白/引号/异常字符时 nginx 会转义，解析端
+// 不会因字段数不对整行丢弃（v1.10.3）。
+func renderNginxRejectLogFmtPorts(ports map[int][]string, custom map[int][]string, logEnabled map[int]bool, tunnel map[int]bool) string {
 	keySet := map[int]bool{}
 	for p := range ports {
 		keySet[p] = true
@@ -829,8 +848,12 @@ func renderNginxRejectLogFmtPorts(ports map[int][]string, custom map[int][]strin
 		if hasCustom {
 			customExpr = "$" + customGeoVar(port)
 		}
-		lines = append(lines, fmt.Sprintf("log_format %s escape=json '{\"ts\":\"$time_iso8601\",\"port\":%d,\"client\":\"$fanout_client_ip\",\"peer\":\"$remote_addr\",\"prov\":\"%s\",\"custom\":\"%s\",\"host\":\"$host\",\"uri\":\"$request_uri\"}';",
-			nginxRejectFormatName(port), port, provExpr, customExpr))
+		clientExpr := "$fanout_client_ip"
+		if tunnel[port] {
+			clientExpr = "$fanout_client_ip_tun"
+		}
+		lines = append(lines, fmt.Sprintf("log_format %s escape=json '{\"ts\":\"$time_iso8601\",\"port\":%d,\"client\":\"%s\",\"peer\":\"$remote_addr\",\"prov\":\"%s\",\"custom\":\"%s\",\"host\":\"$host\",\"uri\":\"$request_uri\"}';",
+			nginxRejectFormatName(port), port, clientExpr, provExpr, customExpr))
 	}
 	if len(lines) == 0 {
 		return ""
@@ -1243,19 +1266,12 @@ func syncNginxProvinceLocked() ([]string, error) {
 	for p := range custom {
 		customPorts[p] = true
 	}
-	tunnel := map[int]bool{}
-	for p := range tunnelTargetPorts() {
-		if _, ok := ports[p]; ok {
-			tunnel[p] = true
-		} else if _, ok := custom[p]; ok {
-			tunnel[p] = true
-		}
-	}
+	tunnel := nginxPortTunnelSet(ports, custom, tunnelTargetPorts())
 	geoWant, warnings, err := renderNginxProvinceGeoTLog(ports, provinceDBCurrent(), orSrc, custom, orPorts, tunnel, logPorts)
 	if err != nil {
 		return nil, err
 	}
-	rejectFmtWant := renderNginxRejectLogFmtPorts(ports, custom, logPorts)
+	rejectFmtWant := renderNginxRejectLogFmtPorts(ports, custom, logPorts, tunnel)
 	// 443 SNI 分流的 stream 层判定（偷自己 Reality / 无 SNI 分支）。
 	streamText, streamOn := streamSNIActive()
 	streamWant := ""
