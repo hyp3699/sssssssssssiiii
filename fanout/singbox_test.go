@@ -82,25 +82,32 @@ func TestScanAdoptedFindsExistingInbounds(t *testing.T) {
 		t.Errorf("tuic 解析不对: %+v", list[2])
 	}
 
-	// anytls：多用户各出一条链接，自签证书带 insecure 与 SNI（取证书 CN）
+	// anytls：多用户各出一条链接，自签证书有 SHA256 指纹时带 pinSHA256 与 SNI（取证书 CN），
+	// 不再开启 insecure。
 	at := list[1].toNative()
 	if len(at.Clients) != 2 {
 		t.Fatalf("anytls 用户数 = %d", len(at.Clients))
 	}
 	link := shareLink(at, at.Clients[0], "1.2.3.4")
-	for _, want := range []string{"anytls://pa1@1.2.3.4:31001?", "insecure=1", "sni=bing.com", "#anytls-1"} {
+	for _, want := range []string{"anytls://pa1@1.2.3.4:31001?", "pinSHA256=", "sni=bing.com", "#anytls-1"} {
 		if !strings.Contains(link, want) {
 			t.Errorf("anytls 链接缺少 %s: %s", want, link)
 		}
+	}
+	if strings.Contains(link, "insecure") {
+		t.Errorf("anytls 自签指纹链接不应带 insecure: %s", link)
 	}
 
 	tu := list[2].toNative()
 	link = shareLink(tu, tu.Clients[0], "1.2.3.4")
 	for _, want := range []string{"tuic://11111111-1111-4111-8111-111111111111:pt1@1.2.3.4:31002?",
-		"alpn=h3", "congestion_control=bbr", "allow_insecure=1", "sni=bing.com"} {
+		"alpn=h3", "congestion_control=bbr", "pinSHA256=", "sni=bing.com"} {
 		if !strings.Contains(link, want) {
 			t.Errorf("tuic 链接缺少 %s: %s", want, link)
 		}
+	}
+	if strings.Contains(link, "insecure") {
+		t.Errorf("tuic 自签指纹链接不应带 insecure: %s", link)
 	}
 
 	// REALITY：公钥由私钥推出

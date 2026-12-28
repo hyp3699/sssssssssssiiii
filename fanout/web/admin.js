@@ -643,13 +643,14 @@ function certFpHintHtml(text){
   return '<div class="certfp"><div class="fphint">' + esc(text) + '</div></div>';
 }
 // 解绑按入站的 TLS 类型定（nodes.go nodeKindInfos 的 TLS 列）：
-// domain 类（vless-tcp-tls / xhttp-udp-tls / naiveproxy）TLS 是强制的、创建时就必须有域名证书，
-// 解绑会让入站没 TLS 可用，后端会拒绝，前端也不给解绑按钮。
+// domain 类（xhttp-udp-tls / naiveproxy）TLS 是强制的、创建时就必须有域名证书，
+// 解绑会让入站没 TLS 可用，后端会拒绝，前端也不给解绑按钮；
+// vless-tcp-tls / hysteria2 / TUIC / AnyTLS 支持自签，解绑恢复成共享自签证书。
 function nodeCertCanUnbind(n){
-  return !['xhttp-udp-tls', 'vless-tcp-tls', 'naiveproxy'].includes(n.kind);
+  return !['xhttp-udp-tls', 'naiveproxy'].includes(n.kind);
 }
 function nodeCertUnbindText(n){
-  if(['hysteria2', 'tuic', 'anytls'].includes(n.kind)) return '解绑证书？将恢复成共享自签证书。';
+  if(['hysteria2', 'tuic', 'anytls', 'vless-tcp-tls'].includes(n.kind)) return '解绑证书？将恢复成共享自签证书。';
   return '解绑证书？将移除 TLS，回到明文。';
 }
 // 当前打开的入站管理弹窗的证书可选列表（GET /api/nodes/cert-options 的返回）
@@ -3475,6 +3476,25 @@ function ncSelectedSelfCert(){
   if(!dom) return nodesState.self_shared || null;
   return (nodesState.self_certs || []).find(c => c && c.domain === dom) || null;
 }
+// 自签证书有 SHA-256 指纹（或创建时自动生成带指纹的自签证书）时，
+// 链接用 pinSHA256 校验，不能开启 allow_insecure。
+function ncSelfCertPinned(){
+  if(ncCertKindShown !== 'self') return false;
+  const domSel = $('#ncDomain');
+  if(!domSel || (domSel.value || '') !== '') return false; // 选了域名/IP 证书
+  const cert = ncSelectedSelfCert();
+  if(!cert) return true; // 新自签域名：创建时自动生成 10 年自签证书并写入指纹
+  return !!certFpFields(cert);
+}
+function syncNcAllowInsecure(){
+  const box = $('#ncAllowInsecure');
+  if(!box) return;
+  const pinned = ncSelfCertPinned();
+  if(pinned) box.checked = false;
+  box.disabled = pinned;
+  const hint = $('#ncAllowInsecureHint');
+  if(hint) hint.hidden = !pinned;
+}
 function renderNcCertFp(){
   const box = $('#ncCertFp');
   if(!box) return;
@@ -3490,7 +3510,7 @@ function renderNcCertFp(){
   box.hidden = false;
 }
 
-// v1.7.27：VLESS 流控只对 TCP + TLS / Reality 且没开 VLESS 加密时显示
+// v1.7.27：VLESS 流控对纯 TCP + TLS / Reality（正规证书与自签证书都支持）且没开 VLESS 加密时显示
 // （Vision 跑不了传输层、无 TLS、加密连接）。组合一变就回到该组合的默认：
 // Reality 默认 vision（同脚本模板），TLS 默认无。
 // v1.7.28：本机内核支持 Vision + VLESS 加密（/api/nodes 的 vision_enc）时，开加密也显示，
@@ -3537,6 +3557,7 @@ function syncNcSelfDomain(){
     if(inp && !inp.value.trim()) inp.value = 'www.bing.com';
   }
   renderNcCertFp();
+  syncNcAllowInsecure();
 }
 
 // Reality 密钥对：重新生成一对；手填私钥后自动推算公钥。
@@ -6713,7 +6734,7 @@ function initAdmin(){
       body.tls_min = $('#ncTLSMin').value;
       body.tls_max = $('#ncTLSMax').value;
       body.disable_sni = !!$('#ncDisableSNI').checked;
-      body.allow_insecure = !!$('#ncAllowInsecure').checked;
+      body.allow_insecure = !ncSelfCertPinned() && !!$('#ncAllowInsecure').checked;
       body.ech = !!$('#ncECH').checked;
     }
     if(!$('#ncRealityOptions').hidden){

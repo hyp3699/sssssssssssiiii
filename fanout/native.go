@@ -612,8 +612,9 @@ func shareLink(ib *nativeInbound, c nativeClient, host string) string {
 	frag := url.PathEscape(ib.Remark)
 	hostPort := fmt.Sprintf("%s:%d", bracketIPv6(host), ib.Port)
 
-	// TLS 公共参数：SNI，自签证书再带上跳过验证与证书指纹
-	tlsQuery := func(q url.Values) {
+	// TLS 公共参数：SNI，自签证书再带上跳过验证与证书指纹。
+	// pinParam：hysteria2/anytls/tuic 用 pinSHA256，VLESS 用 Xray/v2rayN 标准的 pcs。
+	tlsQuery := func(q url.Values, pinParam string) {
 		if ib.TLS == nil {
 			return
 		}
@@ -621,10 +622,13 @@ func shareLink(ib *nativeInbound, c nativeClient, host string) string {
 			q.Set("sni", ib.TLS.ServerName)
 		}
 		if ib.TLS.SelfSigned {
-			q.Set("insecure", "1")
-			q.Set("allowInsecure", "1")
+			// 有 SHA-256 指纹时用指纹参数校验，不再带 insecure / allowInsecure；
+			// 拿不到指纹才退回跳过证书校验。
 			if ib.TLS.CertSha256 != "" {
-				q.Set("pinSHA256", ib.TLS.CertSha256)
+				q.Set(pinParam, ib.TLS.CertSha256)
+			} else {
+				q.Set("insecure", "1")
+				q.Set("allowInsecure", "1")
 			}
 		}
 	}
@@ -632,15 +636,15 @@ func shareLink(ib *nativeInbound, c nativeClient, host string) string {
 	switch ib.Protocol {
 	case "anytls":
 		q := url.Values{}
-		tlsQuery(q)
+		tlsQuery(q, "pinSHA256")
 		return fmt.Sprintf("anytls://%s@%s?%s#%s", url.PathEscape(c.Password), hostPort, q.Encode(), frag)
 	case "hysteria2":
 		q := url.Values{}
-		tlsQuery(q)
+		tlsQuery(q, "pinSHA256")
 		return fmt.Sprintf("hysteria2://%s@%s?%s#%s", url.PathEscape(c.Password), hostPort, q.Encode(), frag)
 	case "tuic":
 		q := url.Values{}
-		tlsQuery(q)
+		tlsQuery(q, "pinSHA256")
 		if q.Get("insecure") == "1" {
 			q.Set("allow_insecure", "1")
 		}
@@ -682,7 +686,11 @@ func shareLink(ib *nativeInbound, c nativeClient, host string) string {
 
 	switch sec {
 	case "tls":
-		tlsQuery(q)
+		pinParam := "pinSHA256"
+		if ib.Protocol == "vless" {
+			pinParam = "pcs"
+		}
+		tlsQuery(q, pinParam)
 	case "reality":
 		if ib.Reality != nil {
 			if len(ib.Reality.ServerNames) > 0 {

@@ -335,7 +335,7 @@ var nodeKindInfos = map[string]nodeKindInfo{
 	"xhttp-reality": {"xhttp-reality", "xhttp-reality", "xhttp-reality-user", "vless", "tcp", "reality"},
 	"vless-xhttp":   {"vless-xhttp", "vless-xhttp", "vless-xhttp-user", "vless", "tcp", "optional"},
 	"xhttp-udp-tls": {"xhttp-udp-tls", "vless-xhttp-udptls", "vless-xhttp-udptls-user", "vless", "tcp", "domain"},
-	"vless-tcp-tls": {"vless-tcp-tls", "vless-tcp-tls", "vless-tcp-tls-user", "vless", "tcp", "domain"},
+	"vless-tcp-tls": {"vless-tcp-tls", "vless-tcp-tls", "vless-tcp-tls-user", "vless", "tcp", "self"},
 	"naiveproxy":    {"naiveproxy", "naive", "naive-user", "naive", "tcp", "domain"},
 	"vmess-ws":      {"vmess-ws", "vmess-ws", "vmess-ws-user", "vmess", "tcp", "optional"},
 	"vless-ws":      {"vless-ws", "vless-ws", "vless-ws-user", "vless", "tcp", "optional"},
@@ -1328,8 +1328,9 @@ func buildInboundDoc(spec nodeCreateSpec, number, port int) (map[string]any, nod
 	case "self":
 		// v1.5.18：hy2/tuic/anytls 创建时也能选域名/IP 证书（不填就用共享自签证书）。
 		// v1.5.19：自签证书可以填域名（默认 www.bing.com）：该域名已有自签证书就复用，
-		// 没有就新生成一张；链接里的 sni 就是这个域名（走 insecure + 指纹分支，
+		// 没有就新生成一张；链接里的 sni 就是这个域名（走指纹分支，
 		// 与「更换证书」里绑指定域名自签同款）。
+		// v1.10.4：VLESS TCP+TLS 也走这里（支持自签证书 + pcs 指纹）。
 		if strings.TrimSpace(spec.Domain) != "" {
 			c, k := certPathsFor(spec.Domain)
 			if !pathExists(c) || !pathExists(k) {
@@ -1582,11 +1583,15 @@ func buildInboundDoc(spec nodeCreateSpec, number, port int) (map[string]any, nod
 		ib["transport"] = tr
 	case "vless-tcp-tls":
 		// v1.7.11：TCP+TLS 可选 xtls-rprx-vision；v1.7.27 起与 Reality+TCP 同走 resolveCreateFlow。
+		// v1.10.4：域名证书与自签证书都支持（自签走 pcs 指纹校验）。
 		user.Flow = createFlow
 		ib["users"] = []any{userMap(user)}
 		tlsMap := map[string]any{
-			"enabled": true, "server_name": sni,
+			"enabled":          true,
 			"certificate_path": certPath, "key_path": keyPath,
+		}
+		if sni != "" {
+			tlsMap["server_name"] = sni
 		}
 		if err := applyTLSOptions(tlsMap, spec, false); err != nil {
 			return nil, user, err
@@ -2159,6 +2164,12 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 		return nil, err
 	}
 	syncEncMarker(file)
+	// 自签证书带 SHA-256 指纹时链接用 pinSHA256 校验，不记录 allow_insecure。
+	if spec.AllowInsecure {
+		if self, pin := docSelfSignedPin(doc); self && pin != "" {
+			spec.AllowInsecure = false
+		}
+	}
 	if err := saveNodeMeta(file, buildNodeMetaFromSpec(spec)); err != nil {
 		_ = os.Remove(filepath.Join(lp.ConfDir, file))
 		return nil, fmt.Errorf("保存节点扩展参数失败: %w", err)
@@ -2407,15 +2418,14 @@ func buildNodeLinksBase(n *node, user nodeUser, shadow []string) []string {
 		path = "/" + path
 	}
 
-	// 自签证书要带指纹，客户端才肯连（v1.7.63 与 openssl 同款大写冒号 + %3A 编码）
-	fingerprint, insecure := "", false
-	if n.TLS && !n.Reality && n.CertPath != "" {
-		if self, _, _, err := certInfo(n.CertPath); err == nil {
-			insecure = self
-			if self {
-				fingerprint = certFingerprints(n.CertPath).PinSHA256
-			}
-		}
+	// 自签证书要带指纹，客户端才肯连（v1.7.63 与 openssl 同款大写冒号 + %3A 编码）。
+	// 有 SHA-256 指纹时链接用 pinSHA256 校验，不再自动开启 insecure=1（允许不安全连接）；
+	// 只有读不出指纹的自签证书才退回旧的 insecure=1。
+	selfSigned, fingerprint := nodeSelfSignedPin(n)
+	insecure := selfSigned && fingerprint == ""
+	certHex := ""
+	if selfSigned && fingerprint != "" {
+		certHex = certFingerprints(n.CertPath).SHA256
 	}
 	// 自签证书的链接 SNI：绑了指定域名的自签证书就用那个域名，
 	// 共享自签证书（没写 server_name）才回退到 www.bing.com。
@@ -2481,16 +2491,29 @@ func buildNodeLinksBase(n *node, user nodeUser, shadow []string) []string {
 	case "vless-tcp-tls":
 		sni := n.SNI
 		if sni == "" {
-			sni = host
+			if selfSigned {
+				sni = selfSNI
+			} else {
+				sni = host
+			}
 		}
 		q := fmt.Sprintf("%s&security=tls&sni=%s&type=tcp", vlessEncParam(n), sni)
 		if user.Flow != "" {
 			q = fmt.Sprintf("%s&flow=%s&security=tls&sni=%s&type=tcp", vlessEncParam(n), user.Flow, sni)
 		}
+		// 自签证书：有 SHA-256 指纹时带 Xray/v2rayN/Throne 标准的 pcs 固定校验，不开 allowInsecure；
+		// 读不出指纹才退回 allowInsecure=1。
+		if selfSigned && certHex != "" {
+			q += "&pcs=" + certHex
+		} else if insecure {
+			q += "&allowInsecure=1&insecure=1"
+		}
 		return []string{fmt.Sprintf("vless://%s@%s:%d?%s#%s", user.UUID, bracketIPv6(host), port, q, eq)}
 	case "hysteria2":
 		q := "alpn=h3"
-		if insecure {
+		if selfSigned && fingerprint != "" {
+			q = "sni=" + selfSNI + "&pinSHA256=" + fingerprint + "&alpn=h3"
+		} else if insecure {
 			q = "insecure=1&sni=" + selfSNI + "&pinSHA256=" + fingerprint + "&alpn=h3"
 		} else if n.SNI != "" {
 			q = "sni=" + n.SNI + "&alpn=h3"
@@ -2502,7 +2525,9 @@ func buildNodeLinksBase(n *node, user nodeUser, shadow []string) []string {
 			congestion = "bbr"
 		}
 		q := "congestion_control=" + congestion + "&udp_relay_mode=native&alpn=h3"
-		if insecure {
+		if selfSigned && fingerprint != "" {
+			q = "sni=" + selfSNI + "&pinSHA256=" + fingerprint + "&congestion_control=" + congestion + "&udp_relay_mode=native&alpn=h3"
+		} else if insecure {
 			// v1.7.63 补全 tuic 自签证书链接指纹（与 hysteria2 / anytls 一致）
 			q = "insecure=1&sni=" + selfSNI + "&pinSHA256=" + fingerprint + "&congestion_control=" + congestion + "&udp_relay_mode=native&alpn=h3"
 		} else if n.SNI != "" {
@@ -2511,7 +2536,9 @@ func buildNodeLinksBase(n *node, user nodeUser, shadow []string) []string {
 		return []string{fmt.Sprintf("tuic://%s:%s@%s:%d/?%s#%s", user.UUID, user.Password, bracketIPv6(host), port, q, eq)}
 	case "anytls":
 		q := ""
-		if insecure {
+		if selfSigned && fingerprint != "" {
+			q = "sni=" + selfSNI + "&pinSHA256=" + fingerprint
+		} else if insecure {
 			q = "insecure=1&sni=" + selfSNI + "&pinSHA256=" + fingerprint
 		} else if n.SNI != "" {
 			q = "sni=" + n.SNI

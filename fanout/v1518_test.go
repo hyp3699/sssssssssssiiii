@@ -224,7 +224,7 @@ func TestV1518Hy2CreateWithDomainCert(t *testing.T) {
 	}
 	checkInboundWithRealBin(t, ib)
 
-	// 不选证书：还是共享自签，链接走 insecure+指纹
+	// 不选证书：还是共享自签，链接走指纹分支、不开启 insecure
 	doc2, user2, err := buildInboundDoc(nodeCreateSpec{Protocol: "hysteria2", Transport: "native", Security: "tls"}, 2, 23457)
 	if err != nil {
 		t.Fatalf("hy2 默认创建失败: %v", err)
@@ -235,8 +235,8 @@ func TestV1518Hy2CreateWithDomainCert(t *testing.T) {
 	}
 	n2 := describeNode("hysteria2-2.json", doc2)
 	links2 := buildNodeLinks(n2, user2, nil)
-	if !strings.Contains(links2[0], "insecure=1") || !strings.Contains(links2[0], "pinSHA256=") {
-		t.Errorf("hy2 自签链接应走 insecure+指纹: %s", links2[0])
+	if !strings.Contains(links2[0], "pinSHA256=") || strings.Contains(links2[0], "insecure=1") {
+		t.Errorf("hy2 自签有指纹链接应带 pinSHA256、不带 insecure: %s", links2[0])
 	}
 }
 

@@ -388,17 +388,14 @@ func TestNodeCertOptions(t *testing.T) {
 		t.Errorf("hy2 的 current 不对: %+v", cur)
 	}
 
-	// vless-tcp-tls：self 不可用（带原因），domain/ip 可用
+	// vless-tcp-tls：self / domain / ip 都可用（v1.10.4 起支持自签 + pcs 指纹）
 	out, err = nodeCertOptions("vless-tcp-tls-1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	types, _ = out["types"].([]nodeCertTypeOption)
-	if types[0].Available || !strings.Contains(types[0].Reason, "仅 hysteria2 / TUIC / AnyTLS") {
-		t.Errorf("tcp-tls 的 self 应不可用并注明原因: %+v", types[0])
-	}
-	if len(types[0].Certs) != 0 {
-		t.Errorf("self 不可用时 certs 应为空（前端显示“暂无”）: %+v", types[0])
+	if !types[0].Available || len(types[0].Certs) == 0 || types[0].Certs[0].Domain != "self" {
+		t.Errorf("tcp-tls 的 self 应可用并列出共享自签: %+v", types[0])
 	}
 	if !types[1].Available || !types[2].Available {
 		t.Errorf("tcp-tls 的 domain/ip 应可用: %+v", types)
@@ -499,8 +496,8 @@ func TestSetNodeCertBindAndSwap(t *testing.T) {
 		t.Errorf("换回自签后配置不对: %+v", tls)
 	}
 	blob, _ = os.ReadFile(filepath.Join(lp.URLDir, "hysteria2-1.txt"))
-	if !strings.Contains(string(blob), "insecure=1") || !strings.Contains(string(blob), "pinSHA256=") {
-		t.Errorf("换回自签后链接应走 insecure+指纹: %s", blob)
+	if !strings.Contains(string(blob), "pinSHA256=") || strings.Contains(string(blob), "insecure=1") {
+		t.Errorf("换回自签后链接应带指纹、不带 insecure: %s", blob)
 	}
 }
 
@@ -518,8 +515,8 @@ func TestSetNodeCertRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 自签绑到 vless-tcp-tls / vless-ws：报错，配置不变
-	for _, file := range []string{"vless-tcp-tls-1.json", "vless-ws-1.json"} {
+	// 自签绑到 vless-ws：报错，配置不变（vless-tcp-tls 已支持自签，不在此列）
+	for _, file := range []string{"vless-ws-1.json"} {
 		before, _ := os.ReadFile(filepath.Join(lp.ConfDir, file))
 		if _, err := setNodeCert(file, "self"); err == nil || !strings.Contains(err.Error(), "仅 hysteria2 / TUIC / AnyTLS") {
 			t.Errorf("%s 绑自签应该报错并注明原因，实际 %v", file, err)
@@ -591,8 +588,8 @@ func TestUnbindNodeCert(t *testing.T) {
 		t.Errorf("hy2 解绑后配置不对: %+v", tls)
 	}
 	blob, _ := os.ReadFile(filepath.Join(lp.URLDir, "hysteria2-1.txt"))
-	if !strings.Contains(string(blob), "insecure=1") {
-		t.Errorf("hy2 解绑后链接应走 insecure: %s", blob)
+	if !strings.Contains(string(blob), "pinSHA256=") || strings.Contains(string(blob), "insecure=1") {
+		t.Errorf("hy2 解绑回自签后链接应带指纹、不带 insecure: %s", blob)
 	}
 
 	// vless-ws（带 TLS）→ 解绑删掉整个 tls 节，回到明文
@@ -614,15 +611,21 @@ func TestUnbindNodeCert(t *testing.T) {
 		t.Errorf("vless-ws 解绑后链接应为 security=none: %s", blob)
 	}
 
-	// vless-tcp-tls → 解绑报错，配置不变
+	// vless-tcp-tls → 解绑恢复成共享自签证书（仍保留 TLS，链接带 pcs 指纹）
 	writeTestNode(t, lp, "vless-tcp-tls-1.json", tcpTLSNodeWithCert(lp))
-	before, _ := os.ReadFile(filepath.Join(lp.ConfDir, "vless-tcp-tls-1.json"))
-	if _, err := unbindNodeCert("vless-tcp-tls-1.json"); err == nil || !strings.Contains(err.Error(), "无法解绑") {
-		t.Errorf("tcp-tls 解绑应该报错，实际 %v", err)
+	n, err = unbindNodeCert("vless-tcp-tls-1.json")
+	if err != nil {
+		t.Fatalf("vless-tcp-tls 解绑失败: %v", err)
 	}
-	after, _ := os.ReadFile(filepath.Join(lp.ConfDir, "vless-tcp-tls-1.json"))
-	if string(before) != string(after) {
-		t.Error("拒绝解绑时配置不能被改动")
+	if n.CertKind != "self" || n.CertDomain != "自签证书" {
+		t.Errorf("vless-tcp-tls 解绑后应回共享自签: %+v", n)
+	}
+	if tls := confTLS(t, lp, "vless-tcp-tls-1.json"); str(tls["certificate_path"]) != lp.SelfCert || str(tls["server_name"]) != "" {
+		t.Errorf("vless-tcp-tls 解绑后 tls 配置不对: %+v", tls)
+	}
+	blob, _ = os.ReadFile(filepath.Join(lp.URLDir, "vless-tcp-tls-1.txt"))
+	if !strings.Contains(string(blob), "pcs="+certFingerprints(lp.SelfCert).SHA256) || strings.Contains(string(blob), "insecure=1") {
+		t.Errorf("vless-tcp-tls 解绑后链接应带 pcs、不带 insecure: %s", blob)
 	}
 }
 

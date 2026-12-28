@@ -298,8 +298,15 @@ func TestBuildInboundDocMatchesScriptLayout(t *testing.T) {
 
 func TestBuildInboundDocRequiresDomainCert(t *testing.T) {
 	_, _ = setupPanel(t)
-	if _, _, err := buildInboundDoc(nodeCreateSpec{Kind: "vless-tcp-tls"}, 1, 1000); err == nil {
-		t.Fatal("没有域名证书时应该报错")
+	// domain 类入站（xhttp-udp-tls / vless-grpc-tls 等）没有域名证书必须报错
+	for _, kind := range []string{"xhttp-udp-tls", "vless-grpc-tls"} {
+		if _, _, err := buildInboundDoc(nodeCreateSpec{Kind: kind}, 1, 1000); err == nil {
+			t.Errorf("%s 没有域名证书时应该报错", kind)
+		}
+	}
+	// VLESS TCP+TLS 支持自签证书，不填域名也能建
+	if _, _, err := buildInboundDoc(nodeCreateSpec{Kind: "vless-tcp-tls"}, 1, 1000); err != nil {
+		t.Errorf("vless-tcp-tls 应支持自签证书: %v", err)
 	}
 	if _, _, err := buildInboundDoc(nodeCreateSpec{Kind: "nope"}, 1, 1000); err == nil {
 		t.Fatal("未知类型应该报错")

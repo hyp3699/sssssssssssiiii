@@ -148,7 +148,7 @@ func TestV1519CreateNodeSelfDomain(t *testing.T) {
 	if !strings.Contains(string(links), "sni=self.example.com") {
 		t.Errorf("链接里的 sni 应是自签域名，实际: %s", links)
 	}
-	if !strings.Contains(string(links), "insecure=1") || !strings.Contains(string(links), "pinSHA256=") {
-		t.Errorf("自签证书链接应走 insecure + 指纹分支，实际: %s", links)
+	if !strings.Contains(string(links), "pinSHA256=") || strings.Contains(string(links), "insecure=1") {
+		t.Errorf("自签证书有指纹时链接应带 pinSHA256、不带 insecure，实际: %s", links)
 	}
 }

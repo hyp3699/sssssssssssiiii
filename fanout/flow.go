@@ -17,7 +17,8 @@ import (
 //   - TCP 无 TLS + vision：连接时报 "vision: not a valid supported TLS connection"；
 //   - TLS / Reality + VLESS 加密 + vision：同样报错（加密把连接包成 *encryption.CommonConn），
 //     而 sing-box check 全部通过，所以只能在面板里挡。
-// 因此只开放 vless-reality（TCP）与 vless-tcp-tls 两种入站，且 VLESS 加密开着时一律无流控。
+// 因此只开放 vless-reality（TCP）与 vless-tcp-tls 两种入站（vless-tcp-tls 的自签证书走 pcs 固定校验，
+// 正规证书与自签证书均可，默认流控为无、显式选 vision 才开），且 VLESS 加密开着时一律无流控。
 //
 // v1.7.28：sing-box 分支（hyp3699/sssssssssssiiii 16094ac 起的 -xhttp-limiter 构建，Release v1.14.9-xhttp-limiter 已重发）
 // 照 Xray 做了 Vision over VLESS 加密（TLS / Reality / 裸 TCP 均可，与 Xray 客户端互通实测通过）。

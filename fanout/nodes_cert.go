@@ -12,14 +12,14 @@ import (
 // 入站绑证书（节点入站管理“添加证书”）。
 //
 // 哪种证书能用在哪种入站上，以 buildNodeLinks 的生成逻辑为准：
-//   - 自签证书只在 hysteria2 / TUIC / AnyTLS 上能用（链接走 insecure +
-//     指纹校验）；其他 TLS 入站的客户端会校验证书，自签通不过。
+//   - 自签证书可用在 hysteria2 / TUIC / AnyTLS（链接走 pinSHA256 指纹校验）
+//     与 VLESS TCP+TLS（链接走 pcs 指纹校验）。
 //   - 域名证书与 IP 证书在所有 TLS 入站上能用（链接走 sni=域名/IP +
 //     公开信任校验）。
 // CDN 开着不影响选择：CDN 链接的 sni 是 CDN 域名，与源站证书无关。
 
 // selfCertKinds 是支持自签证书的入站类型。
-var selfCertKinds = map[string]bool{"hysteria2": true, "tuic": true, "anytls": true}
+var selfCertKinds = map[string]bool{"hysteria2": true, "tuic": true, "anytls": true, "vless-tcp-tls": true}
 
 // optionalTLSKinds 是可选 TLS 的入站类型：没加 TLS 时“添加证书”= 启用 TLS
 // 并绑一张证书。
@@ -191,7 +191,7 @@ func nodeCertOptions(file string) (map[string]any, error) {
 				SHA256: c.SHA256, SHA256Colon: c.SHA256Colon, PinSHA256: c.PinSHA256, SPKISHA256: c.SPKISHA256})
 		}
 	} else if eligible {
-		selfReason = "该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS 支持自签证书指纹校验）"
+		selfReason = "该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS / VLESS TCP+TLS 支持自签证书指纹校验）"
 	} else {
 		selfReason = reason
 	}
@@ -233,7 +233,7 @@ func handleNodeCertOptions(w http.ResponseWriter, r *http.Request) {
 // "self" 表示共享自签证书。只改该入站 tls 节的 certificate_path /
 // key_path / server_name：绑域名/IP 证书时 server_name = 域名/IP
 // （所有 TLS 入站都要设，buildNodeLinks 靠它生成链接里的 sni）；
-// 绑自签时删掉 server_name（链接走 insecure + 指纹分支）。
+// 绑自签时删掉 server_name（链接走指纹分支，有 SHA-256 指纹时不再开启 insecure）。
 // Reality / 非 TLS / 临时隧道入站直接报错，绝不写配置、绝不重载、绝不改链接。
 func setNodeCert(file, domain string) (*node, error) {
 	domain = strings.TrimSpace(domain)
@@ -250,7 +250,7 @@ func setNodeCert(file, domain string) (*node, error) {
 	var certPath, keyPath, sni string
 	if domain == "self" {
 		if !nodeCertSelfAllowed(n) {
-			return nil, fmt.Errorf("该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS 支持自签证书指纹校验）")
+			return nil, fmt.Errorf("该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS / VLESS TCP+TLS 支持自签证书指纹校验）")
 		}
 		c, k, err := ensureSelfSignedCert()
 		if err != nil {
@@ -262,10 +262,10 @@ func setNodeCert(file, domain string) (*node, error) {
 		if c == nil {
 			return nil, fmt.Errorf("没有找到 %s 的证书", domain)
 		}
-		// 自签证书只在 hysteria2 / TUIC / AnyTLS 上能用：域名证书组里
-		// 不会列它，但直接调接口也要拦住，别让 VLESS/VMess 入站绑上。
+		// 自签证书只在支持指纹校验的入站上能用：域名证书组里不会列它，
+		// 但直接调接口也要拦住，别让其他 TLS 入站绑上。
 		if c.SelfSign && !nodeCertSelfAllowed(n) {
-			return nil, fmt.Errorf("该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS 支持自签证书指纹校验）")
+			return nil, fmt.Errorf("该入站的客户端会校验证书，自签证书无法通过验证（仅 hysteria2 / TUIC / AnyTLS / VLESS TCP+TLS 支持自签证书指纹校验）")
 		}
 		cp, kp := certPathsFor(domain)
 		if !pathExists(cp) || !pathExists(kp) {
@@ -301,7 +301,8 @@ func setNodeCert(file, domain string) (*node, error) {
 //   - hysteria2 / TUIC / AnyTLS → 恢复成共享自签证书；
 //   - vless-ws / vmess-ws / vless-xhttp / trojan-ws / vmess-xhttp / trojan-xhttp /
 //     http-proxy / mixed → 整个删掉 tls 节（回到明文）；
-//   - vless-tcp-tls / xhttp-udp-tls / naiveproxy 等必须用受信任证书的入站 → 报错。
+//   - xhttp-udp-tls / naiveproxy 等必须用受信任证书的入站 → 报错。
+//   - vless-tcp-tls 必须保留 TLS → 恢复成共享自签证书。
 func unbindNodeCert(file string) (*node, error) {
 	n, doc, err := loadNode(file)
 	if err != nil {
@@ -321,7 +322,7 @@ func unbindNodeCert(file string) (*node, error) {
 		return nil, fmt.Errorf("入站配置为空")
 	}
 	switch n.Kind {
-	case "hysteria2", "tuic", "anytls":
+	case "hysteria2", "tuic", "anytls", "vless-tcp-tls":
 		tls := obj(ib["tls"])
 		if tls == nil {
 			return nil, fmt.Errorf("该入站没有 TLS 配置")

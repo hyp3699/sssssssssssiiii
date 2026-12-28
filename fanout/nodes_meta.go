@@ -552,6 +552,11 @@ func applyNodeLinkMeta(lines []string, n *node) []string {
 	if n.ECHEnabled && n.ECHConfigPEM != "" {
 		echParam = echLinkParam(n.ECHConfigPEM)
 	}
+	// 自签证书带 SHA-256 指纹时链接用证书指纹校验（pinSHA256 / pcs），手动勾的 allow_insecure 也不开启。
+	allowInsecure := n.AllowInsecure
+	if self, pin := nodeSelfSignedPin(n); self && pin != "" {
+		allowInsecure = false
+	}
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
 		if strings.HasPrefix(line, "vmess://") {
@@ -581,7 +586,7 @@ func applyNodeLinkMeta(lines []string, n *node) []string {
 				vm["disable_sni"] = true
 				changed = true
 			}
-			if n.AllowInsecure {
+			if allowInsecure {
 				vm["allowInsecure"] = true
 				if _, has := vm["insecure"]; !has {
 					vm["insecure"] = true
@@ -615,7 +620,7 @@ func applyNodeLinkMeta(lines []string, n *node) []string {
 		if n.DisableSNI {
 			line = setQueryParam(line, "disable_sni", "1", true)
 		}
-		if n.AllowInsecure {
+		if allowInsecure {
 			line = setQueryParam(line, "allowInsecure", "1", true)
 			if !linkHasParam(line, "insecure") {
 				line = setQueryParam(line, "insecure", "1", true)

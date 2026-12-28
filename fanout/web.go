@@ -681,6 +681,7 @@ const indexTemplate = `<!DOCTYPE html>
           </div>
           <label class="chk"><input type="checkbox" id="ncDisableSNI"> 链接带 disable_sni（客户端不发送 SNI）</label>
           <label class="chk"><input type="checkbox" id="ncAllowInsecure"> 链接带 allow_insecure（客户端跳过证书校验）</label>
+          <div class="hintline" id="ncAllowInsecureHint" hidden>自签证书已有 SHA256 指纹：链接改用证书指纹校验（pcs / pinSHA256），不再开启 allow_insecure。</div>
           <label class="chk"><input type="checkbox" id="ncECH"> 开启 ECH（Encrypted Client Hello，自动生成密钥对）</label>
           <div class="hintline" id="ncECHHint" hidden>创建时自动用 sing-box 生成 ECH 密钥对写入入站配置，并把客户端 ECH 配置编进链接 ech= 参数。</div>
         </div>
@@ -1932,7 +1933,7 @@ const indexTemplate = `<!DOCTYPE html>
       </div>
       <div id="ciSelfWrap" hidden>
         <label class="field"><span>域名</span><input id="ciSelfDomain" type="text" spellcheck="false" autocapitalize="off" placeholder="node.example.com"></label>
-        <div class="hintline">自签证书只给 hysteria2 / TUIC / AnyTLS 用（链接走 insecure + 指纹校验），VLESS / VMess 客户端不认；不用 Cloudflare 凭证。</div>
+        <div class="hintline">自签证书可用在 hysteria2 / TUIC / AnyTLS（pinSHA256 指纹校验）与 VLESS TCP+TLS（pcs 指纹校验）；不用 Cloudflare 凭证。</div>
       </div>
       <textarea id="ciLog" class="code" spellcheck="false" hidden></textarea>
     </div>

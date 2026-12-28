@@ -6124,8 +6124,8 @@ hy2_port_hopping() {
         return 1
     fi
     ip=$(get_realip)
-    # 保留原链接的 insecure / pinSHA256（自签证书用 insecure=1+pinSHA256，
-    # 硬编码 insecure=0 会让自签证书的链接握手失败）。
+    # 保留原链接的 insecure / pinSHA256（自签证书带 SHA256 指纹时用 pinSHA256，
+    # 不再加 insecure=1；旧链接里的 insecure 原样保留，硬编码 insecure=0 会让自签链接握手失败）。
     local _old_query="" _old_insecure="" _old_pin=""
     if [ -f "$url_file" ]; then
         _old_query=$(sed -n 's/^hysteria2:\/\/[^?]*?//p' "$url_file" | head -n 1)
@@ -6142,6 +6142,9 @@ hy2_port_hopping() {
     url_param="sni=${custom_sni}"
     if [ -n "$_old_insecure" ]; then
         url_param="insecure=${_old_insecure}&${url_param}"
+    elif [ -n "$_old_pin" ]; then
+        # 有 pinSHA256 时不再加 insecure=1
+        :
     elif [[ "$key_path" =~ /root/cert/ ]]; then
         url_param="insecure=0&${url_param}"
     else
@@ -9647,7 +9650,12 @@ EOF
     else
         cert_path="$work_dir/cert.pem"
         key_path="$work_dir/private.key"
-        url_param="insecure=1&sni=www.bing.com&pinSHA256=${fingerprint}"
+        # 有 SHA256 指纹时用 pinSHA256 校验，不再开启 insecure=1；读不出指纹才退回 insecure=1。
+        if [ -n "$fingerprint" ]; then
+            url_param="sni=www.bing.com&pinSHA256=${fingerprint}"
+        else
+            url_param="insecure=1&sni=www.bing.com"
+        fi
     fi
 	cat > "$config_file" << EOF
 {
@@ -9699,6 +9707,7 @@ EOF
         tuic)
 	generate_vars
     server_ip=$(get_realip)
+	fingerprint=$(openssl x509 -noout -fingerprint -sha256 -in "${work_dir}/cert.pem" | cut -d'=' -f2 | sed 's/:/%3A/g')
     echo -e "\n请选择 TLS 证书类型:"
     echo -e " 1) \e[32m使用自签名证书\e[0m"
     echo -e " 2) \e[32m使用真实域名证书\e[0m"
@@ -9715,7 +9724,12 @@ EOF
     else
         cert_path="$work_dir/cert.pem"
         key_path="$work_dir/private.key"
-        url_param="insecure=1&sni=www.bing.com"
+        # 有 SHA256 指纹时用 pinSHA256 校验，不再开启 insecure=1；读不出指纹才退回 insecure=1。
+        if [ -n "$fingerprint" ]; then
+            url_param="sni=www.bing.com&pinSHA256=${fingerprint}"
+        else
+            url_param="insecure=1&sni=www.bing.com"
+        fi
     fi
 	cat > "$config_file" << EOF
 {
@@ -9913,7 +9927,12 @@ EOF
     else
         cert_path="$work_dir/cert.pem"
         key_path="$work_dir/private.key"
-        url_param="insecure=1&sni=www.bing.com&pinSHA256=${fingerprint}"
+        # 有 SHA256 指纹时用 pinSHA256 校验，不再开启 insecure=1；读不出指纹才退回 insecure=1。
+        if [ -n "$fingerprint" ]; then
+            url_param="sni=www.bing.com&pinSHA256=${fingerprint}"
+        else
+            url_param="insecure=1&sni=www.bing.com"
+        fi
     fi
     cat > "$config_file" << EOF
 {
@@ -10185,7 +10204,39 @@ EOF
         vless-tcp-tls)
 	generate_vars
     server_ip=$(get_realip)
-    check_and_issue_ssl || return 1
+    echo -e "\n请选择 TLS 证书类型:"
+    echo -e " 1) \e[32m使用自签名证书\e[0m"
+    echo -e " 2) \e[32m使用真实域名证书\e[0m"
+    read -rp "请输入数字 [1-2] (默认 1): " cert_type
+    [ -z "$cert_type" ] && cert_type=1
+    pcs_param=""
+    url_flow=""
+    flow_opt=""
+    if [ "$cert_type" = "2" ]; then
+        check_and_issue_ssl || return 1
+        cert_path="$cert_file"
+        key_path="$key_file"
+        sni_val="${domain:-$server_ip}"
+        link_host="${domain:-$server_ip}"
+    else
+        cert_path="$work_dir/cert.pem"
+        key_path="$work_dir/private.key"
+        sni_val="www.bing.com"
+        link_host="$server_ip"
+        # 自签证书有 SHA256 指纹时链接带 pcs 固定校验（Xray/v2rayN/Throne 标准），不开 allowInsecure
+        fingerprint_hex=$(openssl x509 -noout -fingerprint -sha256 -in "${work_dir}/cert.pem" | cut -d'=' -f2 | tr -d ':' | tr 'A-Z' 'a-z')
+        if [ -n "$fingerprint_hex" ]; then
+            pcs_param="&pcs=${fingerprint_hex}"
+        else
+            pcs_param="&allowInsecure=1&insecure=1"
+        fi
+    fi
+    echo -e "\n是否开启 VLESS 流控（xtls-rprx-vision）？"
+    read -rp "开启流控 [y/N]（默认不开）: " flow_yn
+    if [[ "$flow_yn" =~ ^[yY] ]]; then
+        flow_opt='"flow": "xtls-rprx-vision",'
+        url_flow="&flow=xtls-rprx-vision"
+    fi
     cat > "$config_file" << EOF
 {
   "inbounds": [
@@ -10197,18 +10248,20 @@ EOF
       "users": [
         {
 		  "name": "vless-tcp-tls-user${inbound_number}",
+          $flow_opt
           "uuid": "$uuid"
         },
 		{
           "name": "tttttt",
+          $flow_opt
           "uuid": "$uuid99"
         }
       ],
       "tls": {
         "enabled": true,
-        "server_name": "${domain:-$server_ip}",
-        "certificate_path": "$cert_file",
-        "key_path": "$key_file"
+        "server_name": "$sni_val",
+        "certificate_path": "$cert_path",
+        "key_path": "$key_path"
       }
     }
   ]
@@ -10219,7 +10272,7 @@ EOF
 	node_remark_enc=$(printf '%s' "$node_remark" | jq -sRr @uri)
 	add_v2ray_api_user "vless-tcp-tls-user${inbound_number}"
     enc=$(vless_client_enc "$config_file")
-    url="vless://${uuid}@${domain:-$server_ip}:${vless_tcp_tls}?encryption=${enc}&security=tls&sni=${domain:-$server_ip}&type=tcp#${node_remark_enc}"
+    url="vless://${uuid}@${link_host}:${vless_tcp_tls}?encryption=${enc}${url_flow}&security=tls&sni=${sni_val}&type=tcp${pcs_param}#${node_remark_enc}"
 	url_file="$URL_DIR/${inbound_type}-${inbound_number}.txt"
     echo "$url" > "$url_file"
 	update_sub_file

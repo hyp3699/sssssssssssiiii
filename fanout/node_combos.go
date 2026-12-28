@@ -78,7 +78,7 @@ var comboSecurityLabels = map[string]string{
 var comboTable = []comboEntry{
 	// ---- VLESS ----
 	{Protocol: "vless", Transport: "tcp", Security: "none", Kind: "vless-tcp", Cert: "none"},
-	{Protocol: "vless", Transport: "tcp", Security: "tls", Kind: "vless-tcp-tls", Cert: "domain"},
+	{Protocol: "vless", Transport: "tcp", Security: "tls", Kind: "vless-tcp-tls", Cert: "self"},
 	{Protocol: "vless", Transport: "tcp", Security: "reality", Kind: "vless-reality", Cert: "none", NeedsSNI: true},
 	{Protocol: "vless", Transport: "ws", Security: "none", Kind: "vless-ws", Cert: "none"},
 	{Protocol: "vless", Transport: "ws", Security: "tls", Kind: "vless-ws", Cert: "domain"},

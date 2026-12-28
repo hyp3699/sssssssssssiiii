@@ -120,5 +120,39 @@ func certFingerprints(certFile string) certFingerprint {
 	return fingerprintsFromCert(cert)
 }
 
+// certSelfSignedPin 读证书文件：证书是自签时返回 self=true 与整证 SHA-256 指纹
+// （链接 pinSHA256 参数，冒号转 %3A）。读不出来按非自签处理。
+func certSelfSignedPin(certPath string) (self bool, pin string) {
+	if certPath == "" {
+		return false, ""
+	}
+	isSelf, _, _, err := certInfo(certPath)
+	if err != nil || !isSelf {
+		return false, ""
+	}
+	return true, certFingerprints(certPath).PinSHA256
+}
+
+// nodeSelfSignedPin 节点走标准 TLS（非 Reality）且绑的是自签证书时返回自签与指纹。
+func nodeSelfSignedPin(n *node) (bool, string) {
+	if n == nil || !n.TLS || n.Reality {
+		return false, ""
+	}
+	return certSelfSignedPin(n.CertPath)
+}
+
+// docSelfSignedPin 从刚生成的入站配置取 tls.certificate_path 判自签证书与指纹。
+func docSelfSignedPin(doc map[string]any) (bool, string) {
+	ib := firstInbound(doc)
+	if ib == nil {
+		return false, ""
+	}
+	tls := obj(ib["tls"])
+	if tls == nil || tls["enabled"] != true {
+		return false, ""
+	}
+	return certSelfSignedPin(str(tls["certificate_path"]))
+}
+
 // quicProtocols 跑在 QUIC 上（UDP），分享链接要带 alpn=h3 等参数。
 var quicProtocols = map[string]bool{"tuic": true, "hysteria2": true}

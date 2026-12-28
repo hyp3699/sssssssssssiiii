@@ -467,9 +467,12 @@ assert(certSheet.includes('当前证书：node.example.com（域名）'), '入�
 assert(certSheet.includes('剩 100 天'), '入站面板显示当前证书剩余天数');
 assert(certSheet.includes('nCertUnbind'), 'WS 入站有解绑按钮');
 assert(certSheet.includes('nCertChange'), '入站面板有更换证书按钮');
-const domNode = Object.assign({}, certNode, { file: 'vless-tcp-tls-1.json', kind: 'vless-tcp-tls', tag: 'vless-tcp-tls-1' });
+const domNode = Object.assign({}, certNode, { file: 'xhttp-udp-tls-1.json', kind: 'xhttp-udp-tls', tag: 'xhttp-udp-tls-1' });
 const domSheet = ctx.nodeSheetHTML(domNode, '{}');
 assert(domSheet.includes('更换证书') && !domSheet.includes('nCertUnbind'), 'domain 类入站没有解绑按钮');
+const flowTlsNode = Object.assign({}, certNode, { file: 'vless-tcp-tls-1.json', kind: 'vless-tcp-tls', tag: 'vless-tcp-tls-1' });
+const flowTlsSheet = ctx.nodeSheetHTML(flowTlsNode, '{}');
+assert(flowTlsSheet.includes('更换证书') && flowTlsSheet.includes('nCertUnbind'), 'VLESS TCP+TLS 支持自签，有解绑按钮');
 const rSheet2 = ctx.nodeSheetHTML(ctx.nodesState.nodes[0], '{}');
 assert(!rSheet2.includes('nCertChange'), 'Reality 入站没有证书入口');
 assert(!rSheet2.includes('证书'), 'Reality 入站面板不出现证书区块');
@@ -540,7 +543,7 @@ function comboRow(p, t, s, kind, cert, extra = {}) {
   comboRows.push({ protocol: p, transport: t, security: s, kind, cert, needs_sni: !!extra.sni, needs_hs: !!extra.hs, note: extra.note || '' });
 }
 comboRow('vless', 'tcp', 'none', 'vless-tcp', 'none');
-comboRow('vless', 'tcp', 'tls', 'vless-tcp-tls', 'domain');
+comboRow('vless', 'tcp', 'tls', 'vless-tcp-tls', 'self');
 comboRow('vless', 'tcp', 'reality', 'vless-reality', 'none', { sni: true });
 comboRow('vless', 'ws', 'none', 'vless-ws', 'none');
 comboRow('vless', 'ws', 'tls', 'vless-ws', 'domain');
@@ -609,8 +612,8 @@ assert(el('#ncSecurity').innerHTML.includes('Reality'), 'VLESS + TCP 有 Reality
 el('#ncSecurity').value = 'tls';
 ctx.updateComboFields();
 assert(!el('#ncTLSWrap').hidden && !el('#ncDomainWrap').hidden, 'VLESS + TLS 显示证书域名');
-assert(el('#ncDomainLabel').textContent === '证书域名', 'VLESS + TLS 时证书下拉标题是证书域名');
-assert(el('#ncDomain').innerHTML.includes('node.example.com') && !el('#ncDomain').innerHTML.includes('自签'), 'VLESS 选 TLS 时证书列表只有域名/IP 证书、没有自签');
+assert(el('#ncDomainLabel').textContent === '证书', 'VLESS + TCP + TLS 支持自签证书，证书下拉标题是证书');
+assert(el('#ncDomain').innerHTML.includes('node.example.com') && el('#ncDomain').innerHTML.includes('自签证书（自动生成）'), 'VLESS 选 TLS 时证书列表含自签证书与域名/IP 证书');
 // v1.7.27：流控只在 VLESS + TCP + TLS/Reality、没开加密时出现；Reality 默认 vision，TLS 默认无
 assert(!el('#ncFlowWrap').hidden && el('#ncFlow').value === '', 'VLESS TCP+TLS 显示流控，默认无');
 el('#ncSecurity').value = 'reality';
@@ -8067,4 +8070,88 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.fetch = realFetchLog;
   ctx.closeModal('connlogbox');
   ctx.closeModal('fwmanage');
+}
+
+// ---- v1.10.4：自签证书带 SHA256 指纹时添加节点不开启 allow_insecure ----
+{
+  const webGoPin = fs.readFileSync('web.go', 'utf8');
+  assert(webGoPin.includes('id="ncAllowInsecureHint"') && webGoPin.includes('证书指纹校验（pcs / pinSHA256），不再开启 allow_insecure'),
+    '添加节点有自签指纹不再开启 allow_insecure 的提示');
+  const savedNodesStatePin = ctx.nodesState;
+  const savedSrvDataPin = Object.assign({}, ctx.srvData);
+  ctx.nodesState = {
+    nodes: [], kinds: [], reality_sites: ['www.iij.ad.jp'], cert_domains: ['node.example.com'], quick: [], public_ip: '203.0.113.9',
+    vision_enc: false,
+    combos: {
+      protocols: [{ id: 'vless', label: 'VLESS' }, { id: 'anytls', label: 'AnyTLS' }],
+      combos: comboRows,
+      transport_labels: { tcp: 'TCP', native: '原生' },
+      security_labels: { tls: 'TLS' },
+      transport_order: ['tcp', 'native'],
+    },
+    self_shared: { domain: 'self', label: '自签证书（共享）', days: 3650, sha256: '1122', sha256_colon: '11:22:33', pin_sha256: '11%3A22%3A33', spki_sha256: 'SPKI-SHARED==' },
+    self_certs: [{ domain: 'self.example.com', label: 'self.example.com（自签）', days: 3000, sha256: '4455', sha256_colon: '44:55:66', pin_sha256: '44%3A55%3A66', spki_sha256: 'SPKI-DOM==' }],
+    outbound_options: [],
+  };
+  ctx.srvData.nodes = ctx.srvCur; ctx.srvData.selfsteal = ctx.srvCur;
+  await ctx.openNodeCreate();
+  el('#ncProto').value = 'anytls'; ctx.updateComboProto();
+  el('#ncTransport').value = 'native'; ctx.updateComboTransport();
+  el('#ncSecurity').value = 'tls'; ctx.updateComboFields();
+  // 填已有自签域名（带 SHA256 指纹）
+  el('#ncDomain').value = ''; el('#ncSelfDomain').value = 'self.example.com'; ctx.syncNcSelfDomain();
+  assert(el('#ncAllowInsecure').checked === false && el('#ncAllowInsecure').disabled === true,
+    '自签证书带 SHA256 指纹时 allow_insecure 默认不勾选并禁用');
+  assert(el('#ncAllowInsecureHint').hidden === false, '自签证书带指纹时显示不开启 allow_insecure 提示');
+  // 手动勾上后切到域名证书：恢复可用，提示隐藏
+  el('#ncAllowInsecure').checked = true;
+  el('#ncDomain').value = 'node.example.com'; ctx.syncNcSelfDomain();
+  assert(el('#ncAllowInsecure').disabled === false && el('#ncAllowInsecureHint').hidden === true,
+    '选域名证书时 allow_insecure 手动开关保留');
+  // 切回共享自签（有指纹）：自动取消勾选并禁用
+  el('#ncDomain').value = ''; el('#ncSelfDomain').value = ''; ctx.syncNcSelfDomain();
+  assert(el('#ncAllowInsecure').checked === false && el('#ncAllowInsecure').disabled === true,
+    '切回自签证书时自动取消勾选并禁用 allow_insecure');
+  // 新自签域名（创建时自动生成带指纹证书）也禁用
+  el('#ncSelfDomain').value = 'brand-new.example.com'; ctx.syncNcSelfDomain();
+  assert(el('#ncAllowInsecure').checked === false && el('#ncAllowInsecure').disabled === true,
+    '新自签域名自动生成指纹时也禁用 allow_insecure');
+  // 提交体里即使强行勾选，自签带指纹也提交 false
+  let pinBody = null;
+  const realFetchPin = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    if (url === 'api/nodes/create' && opts && opts.body) {
+      pinBody = JSON.parse(opts.body);
+      return { ok: true, status: 200, json: async () => ({ node: { tag: 'ok-pin' } }) };
+    }
+    if (url === 'api/nodes') {
+      return { ok: true, status: 200, json: async () => ({
+        nodes: [], kinds: [], reality_sites: ['www.iij.ad.jp'], cert_domains: ['node.example.com'], quick: [],
+        public_ip: '203.0.113.9', vision_enc: false, combos: ctx.nodesState.combos,
+        self_shared: ctx.nodesState.self_shared, self_certs: ctx.nodesState.self_certs, outbound_options: [],
+      }) };
+    }
+    return realFetchPin(url, opts);
+  };
+  el('#ncAllowInsecure').checked = true; // 模拟强行勾选
+  pinBody = null;
+  await el('#ncGo').onclick();
+  assert(pinBody && pinBody.allow_insecure === false, '自签带指纹提交体 allow_insecure 恒为 false');
+  // VLESS + TCP + TLS + 自签证书：流控可选并可提交 xtls-rprx-vision
+  el('#ncProto').value = 'vless'; ctx.updateComboProto();
+  el('#ncTransport').value = 'tcp'; ctx.updateComboTransport();
+  el('#ncSecurity').value = 'tls'; ctx.updateComboFields();
+  el('#ncDomain').value = ''; el('#ncSelfDomain').value = 'self.example.com'; ctx.syncNcSelfDomain();
+  assert(el('#ncTLSOptions').hidden === false, 'VLESS TCP+TLS 自签仍显示 TLS 细项');
+  assert(el('#ncFlowWrap').hidden === false && el('#ncFlow').value === '', 'VLESS TCP+TLS 自签显示流控，默认无');
+  assert(el('#ncAllowInsecure').disabled === true && el('#ncAllowInsecure').checked === false, 'VLESS TCP+TLS 自签禁用 allow_insecure');
+  el('#ncFlow').value = 'xtls-rprx-vision';
+  pinBody = null;
+  await el('#ncGo').onclick();
+  assert(pinBody && pinBody.flow === 'xtls-rprx-vision' && pinBody.self_domain === 'self.example.com' && pinBody.allow_insecure === false,
+    'VLESS TCP+TLS 自签提交 flow=vision 且 allow_insecure=false');
+  ctx.fetch = realFetchPin;
+  ctx.nodesState = savedNodesStatePin;
+  Object.assign(ctx.srvData, savedSrvDataPin);
+  ctx.closeModal('nodecreate');
 }

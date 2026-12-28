@@ -1430,7 +1430,7 @@ func selfSignedCertPath() (string, string, error) { return ensureSelfSignedCert(
 // 80 端口释放/恢复脚本（release_80.sh / restore_80.sh）与相关状态处理见 cert_port80.go。
 
 // issueSelfSignedCert 给指定域名造一张 10 年自签证书，存进 /root/cert/<域名>/。
-// 只给 hysteria2 / TUIC / AnyTLS 用（链接走 insecure + 指纹校验），
+// 给 hysteria2 / TUIC / AnyTLS（pinSHA256 指纹校验）与 VLESS TCP+TLS（pcs 指纹校验）用，
 // 不用 Cloudflare 凭证、不写 DNS 记录、不经过 acme.sh。
 func issueSelfSignedCert(spec certIssueSpec) (*certItem, string, error) {
 	domain := strings.TrimSpace(spec.Domain)

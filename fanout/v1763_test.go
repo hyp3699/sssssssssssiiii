@@ -231,7 +231,9 @@ func TestV1763CreateNodeExtras(t *testing.T) {
 
 func TestV1763TransportAndTLSDetails(t *testing.T) {
 	lp, _ := setupPanel(t)
-	setupFakeDomainCert(t, lp)
+	// 必须用 CA 签发的域名证书：假自签证书按新规则会关掉 allow_insecure
+	domPEM, domKey := makeCAIssuedCert(t, "example.com", "Test CA")
+	writeTestCertDir(t, lp, "example.com", domPEM, domKey)
 	stubECHKeypair(t)
 	// VLESS TCP+TLS：ALPN / TLS 版本 / ECH / 备注
 	doc, user, err := buildInboundDoc(nodeCreateSpec{

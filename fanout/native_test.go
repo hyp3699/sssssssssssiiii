@@ -59,14 +59,27 @@ func TestShareLinkCarriesSecurityParams(t *testing.T) {
 		}
 	}
 
-	// 自签证书验不过 CA，链接必须带指纹，否则客户端连不上
+	// 自签证书有 SHA256 指纹时只带 pinSHA256 固定校验，不再开启 insecure / allowInsecure
 	tl := shareLink(&nativeInbound{
 		Port: 200, Protocol: "vless", Network: "tcp", Security: "tls", Remark: "t",
 		TLS: &tlsConfig{ServerName: "demo.local", SelfSigned: true, CertSha256: "AABB"},
 	}, nativeClient{ID: "u", Enable: true}, "h")
-	for _, want := range []string{"pinSHA256=AABB", "allowInsecure=1", "insecure=1", "sni=demo.local"} {
+	for _, want := range []string{"pcs=AABB", "sni=demo.local"} {
 		if !strings.Contains(tl, want) {
 			t.Errorf("自签 TLS 链接缺少 %s: %s", want, tl)
+		}
+	}
+	if strings.Contains(tl, "insecure") || strings.Contains(tl, "allowInsecure") {
+		t.Errorf("自签有指纹链接不应带 insecure/allowInsecure: %s", tl)
+	}
+	// 没有指纹的自签证书才保留旧的 insecure / allowInsecure
+	tlNoPin := shareLink(&nativeInbound{
+		Port: 201, Protocol: "vless", Network: "tcp", Security: "tls", Remark: "t2",
+		TLS: &tlsConfig{ServerName: "demo.local", SelfSigned: true},
+	}, nativeClient{ID: "u", Enable: true}, "h")
+	for _, want := range []string{"allowInsecure=1", "insecure=1", "sni=demo.local"} {
+		if !strings.Contains(tlNoPin, want) {
+			t.Errorf("无指纹自签 TLS 链接缺少 %s: %s", want, tlNoPin)
 		}
 	}
 }
