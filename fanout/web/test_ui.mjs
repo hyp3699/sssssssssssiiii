@@ -4494,6 +4494,57 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   assert(web.includes('id="linkbox"') && web.includes('/vendor/qrcode.js') && fs.existsSync('web/vendor/LICENSE-qrcode'), '链接弹窗与二维码库已内置');
 }
 
+// ==== 节点链接弹窗：原 IPv4/IPv6 卡不动，下面追加 Throne 分片链接卡 ====
+{
+  ctx.srvCur = 'local';
+  const L4 = 'vless://u@1.2.3.4:443?security=reality#t', L6 = 'vless://u@[2a01:4f8::2]:443?security=reality#t-v6', LC = 'vless://u@cdn.example.com:443#c';
+  const T4 = 'throne://add/' + 'A'.repeat(200), T6 = 'throne://add/' + 'B'.repeat(210), TC = 'throne://add/' + 'C'.repeat(180);
+  responses['api/nodes/detail?file=frag.json'] = {
+    node: {tag: 'F', protocol: 'vless', links: [L4, LC]}, ipv6: '2a01:4f8::2',
+    links_v6: [L6, ''], links_frag: [T4, TC], links_v6_frag: [T6, ''],
+  };
+  await ctx.showNodeLinks('frag.json');
+  let h = el('#lkbody').innerHTML;
+  assert((h.split('class="client lcard"').length - 1) === 6,
+    'IPv4/IPv6 原卡 + 下面分片卡：IP 直连两张原卡/两张分片卡，CDN 一张原卡/一张分片卡');
+  let pos = -1, okOrder = true;
+  for(const t of ['IPv4', 'IPv6', 'IPv4 分片 (Throne)', 'IPv6 分片 (Throne)', '分片 (Throne)']) {
+    const i = h.indexOf('>' + t + '<');
+    if(i < 0 || i < pos) okOrder = false;
+    pos = i;
+  }
+  assert(okOrder, '顺序：原 IPv4、原 IPv6 在前，下面才是分片卡（标题带 IPv4/IPv6 与 Throne）');
+  assert(h.includes('data-copy="' + T4 + '"') && h.includes('data-link="' + T4 + '"') &&
+    h.includes('data-copy="' + T6 + '"') && h.includes('data-copy="' + TC + '"'),
+    '分片卡的复制（data-copy）与二维码（data-link）都拿 throne://add/ 深链');
+  assert(h.split('data-lqr').length - 1 === 6, '分片卡各有二维码按钮');
+  assert(h.split('data-copy="' + L4 + '"').length - 1 === 1 && h.includes('data-copy="' + L6 + '"') && h.includes('data-copy="' + LC + '"'),
+    '原链接卡完全没改');
+  const realCopy = ctx.copy, copied = [];
+  ctx.copy = (t) => copied.push(t);
+  const copyBtn = {dataset: {copy: T4}, closest: sel => sel === '[data-copy]' ? copyBtn : null};
+  for(const [t, fn] of docListeners) if(t === 'click') await fn({target: copyBtn});
+  ctx.copy = realCopy;
+  assert(copied.length === 1 && copied[0] === T4, '点分片卡的复制按钮，复制内容就是 throne://add/ 深链');
+  // 不支持的协议（hy2 等）或老后端没有 links_frag：不追加分片卡、不出现分片字样
+  responses['api/nodes/detail?file=nfrag.json'] = {node: {tag: 'N', protocol: 'hysteria2', links: [L4]}};
+  await ctx.showNodeLinks('nfrag.json');
+  h = el('#lkbody').innerHTML;
+  assert((h.split('class="client lcard"').length - 1) === 1 && !h.includes('分片'), '不支持分片的节点不追加分片卡、不出现分片字样');
+  // 只有 IPv4（无 IPv6）：单张分片卡叫「分片 (Throne)」，不标 IPv4
+  responses['api/nodes/detail?file=frag4.json'] = {node: {tag: 'F4', protocol: 'vless', links: [L4]}, links_frag: [T4]};
+  await ctx.showNodeLinks('frag4.json');
+  h = el('#lkbody').innerHTML;
+  assert(h.includes('>分片 (Throne)<') && !h.includes('IPv4 分片') && (h.split('class="client lcard"').length - 1) === 2,
+    '无 IPv6 时只加一张「分片 (Throne)」卡');
+  // 长分片链接（约 700 字符）还能编成二维码
+  const qctx = vm.createContext({});
+  vm.runInContext(fs.readFileSync('web/vendor/qrcode.js', 'utf8'), qctx);
+  let qrSrc = '';
+  try{ qrSrc = ctx.qrDataURL(qctx.qrcode, 'throne://add/' + 'A'.repeat(720)); }catch(e){ qrSrc = ''; }
+  assert(/^data:image\/gif;base64,/.test(qrSrc) && qrSrc.length > 200, '长约 730 字符的 throne://add/ 深链能编成二维码');
+}
+
 // ==== v1.7.14 / v1.7.15：真浏览器 + 真 xterm.js 模拟安卓输入法事件序列 ====
 // 有 chromium 时跑（无头，--dump-dom 读结果）；没有就跳过，不算失败。
 // 每个序列：先点 Ctrl，再按输入法会发的顺序派发 keydown(229) / beforeinput / composition* / input，
