@@ -33,7 +33,7 @@ type nodeMeta struct {
 	ECHConfigPEM  string `json:"ech_config,omitempty"`
 	Sniff         bool   `json:"sniff,omitempty"`
 	BoundOutbound string `json:"bound_outbound,omitempty"`
-	// HY2 Gecko 客户端包长（链接 obfs-min/obfs-max）：服务端包长在入站
+	// HY2 Gecko 客户端包长（链接 min_packet_size/max_packet_size）：服务端包长在入站
 	// 配置里，客户端这组只在链接里，另存一份免得链接重建时丢掉。
 	Hy2ClientMin int `json:"hy2_client_min,omitempty"`
 	Hy2ClientMax int `json:"hy2_client_max,omitempty"`

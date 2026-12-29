@@ -6351,7 +6351,7 @@ PY
     if [ "$obfs_type" = "salamander" ]; then
         obfs_link_param="obfs=salamander&obfs-password=${obfs_pwd}"
     else
-        obfs_link_param="obfs=gecko&obfs-password=${obfs_pwd}&obfs-min=512&obfs-max=1200"
+        obfs_link_param="obfs=gecko&obfs-password=${obfs_pwd}&min_packet_size=512&max_packet_size=1200"
     fi
     if ! hy2_link_set_obfs "$url_file" "$obfs_link_param" "$mport_param"; then
         red "链接更新失败"
@@ -7027,7 +7027,7 @@ def keys(parsed):
     # 会串行——现把 port/path 加回 loose；改路径/改端口的兜底交给下面的 fuzzy 层。
     # 注意 vless/vmess 类链接的 WS/XHTTP 路径在 path 查询参数里（URL path 为空），
     # 所以这里的 path 取查询参数 path（无则取 URL path）。
-    loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path", "obfs", "obfs-password", "obfs-min", "obfs-max", "mport")))
+    loose_q = tuple(sorted((k, v) for k, v in query if k not in ("sni", "encryption", "path", "obfs", "obfs-password", "obfs-min", "obfs-max", "min_packet_size", "max_packet_size", "mport")))
     qpath = dict(query).get("path", path)
     loose = (scheme, host, port, qpath, loose_q)
     # fuzzy：旧版 loose（scheme/host + 其余 query），只在 loose 命中不到时用，
@@ -10534,12 +10534,14 @@ hy2_obfs_label() {
     esac
 }
 hy2_obfs_link_param() {
-    printf '%s' "$1" | grep -oP '(?<=[?&])obfs=(gecko|salamander)(&obfs-(password|min|max)=[^&#]+)*' | head -n1
+    # 新旧包长参数名都认（min_packet_size/max_packet_size 与旧 obfs-min/obfs-max），
+    # 输出统一改成 Throne 认的新名，数值不变。
+    printf '%s' "$1" | grep -oP '(?<=[?&])obfs=(gecko|salamander)(&(obfs-password|min_packet_size|max_packet_size|obfs-min|obfs-max)=[^&#]+)*' | head -n1 | sed 's/&obfs-min=/\&min_packet_size=/; s/&obfs-max=/\&max_packet_size=/'
 }
 hy2_obfs_param_from_config() {
     local config_file="$1"
     command -v jq >/dev/null 2>&1 || return 0
-    jq -r '.inbounds[0].obfs // empty | if .type == "gecko" and (.password // "") != "" then "obfs=gecko&obfs-password=\(.password)&obfs-min=\(.min_packet_size // 512)&obfs-max=\(.max_packet_size // 1200)" elif .type == "salamander" and (.password // "") != "" then "obfs=salamander&obfs-password=\(.password)" else empty end' "$config_file" 2>/dev/null
+    jq -r '.inbounds[0].obfs // empty | if .type == "gecko" and (.password // "") != "" then "obfs=gecko&obfs-password=\(.password)&min_packet_size=\(.min_packet_size // 512)&max_packet_size=\(.max_packet_size // 1200)" elif .type == "salamander" and (.password // "") != "" then "obfs=salamander&obfs-password=\(.password)" else empty end' "$config_file" 2>/dev/null
 }
 hy2_link_set_obfs() {
     local url_file="$1"
@@ -10548,7 +10550,7 @@ hy2_link_set_obfs() {
     python3 - "$url_file" "$obfs_param" "$mport_param" <<'PY'
 import os, sys, tempfile
 path, obfs, mport = sys.argv[1], sys.argv[2], sys.argv[3]
-drop = ("obfs", "obfs-password", "obfs-min", "obfs-max", "mport")
+drop = ("obfs", "obfs-password", "obfs-min", "obfs-max", "min_packet_size", "max_packet_size", "mport")
 try:
     with open(path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()

@@ -232,8 +232,8 @@ func loadSpeedUsersForTest(t *testing.T) map[string]map[string]any {
 
 // ---- v1.5.39：Hysteria2 添加时开端口跳跃 / 混淆，管理里切换混淆类型 ----
 
-// 脚本 hy2_port_hopping 识别 Gecko 混淆用的正则（grep -oP 去掉 \K 等价）。
-var scriptGeckoRe = regexp.MustCompile(`obfs=gecko&obfs-password=[^&#]+&obfs-min=[^&#]+&obfs-max=[^&#]+`)
+// 脚本 hy2_obfs_link_param 识别 Gecko 混淆用的正则（新参数名，Throne 认的写法）。
+var scriptGeckoRe = regexp.MustCompile(`obfs=gecko&obfs-password=[^&#]+&min_packet_size=[^&#]+&max_packet_size=[^&#]+`)
 
 func TestV1539Hy2ObfsConfigRealCheck(t *testing.T) {
 	setupPanel(t)
@@ -302,7 +302,7 @@ func TestV1539CreateHy2WithHopAndObfs(t *testing.T) {
 	}
 	blob, _ = os.ReadFile(filepath.Join(lp.URLDir, "hysteria2-1.txt"))
 	link = string(blob)
-	if strings.Contains(link, "obfs-min") || !strings.Contains(link, "obfs=salamander&obfs-password="+pw2+"&mport=23456,20000-20100") {
+	if strings.Contains(link, "obfs-min") || strings.Contains(link, "min_packet_size") || !strings.Contains(link, "obfs=salamander&obfs-password="+pw2+"&mport=23456,20000-20100") {
 		t.Errorf("切到 salamander 后链接不对: %s", link)
 	}
 	doc, _ = readNodeDoc("hysteria2-1.json")

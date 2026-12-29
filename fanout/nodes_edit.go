@@ -768,11 +768,12 @@ func disableHy2Hopping(file string) error {
 // salamander 是 sing-box 标准混淆：obfs {type, password}，链接 obfs=salamander&obfs-password=…
 // gecko 是 -xhttp-limiter 内核的混淆，与脚本 modify_hy2_obfs 一致：
 // obfs {type: gecko, password, min_packet_size: 512, max_packet_size: 1200}，
-// 链接 obfs=gecko&obfs-password=…&obfs-min=512&obfs-max=1200（脚本按这串连续参数识别）。
+// 链接 obfs=gecko&obfs-password=...&min_packet_size=512&max_packet_size=1200
+// （Throne 认的参数名；旧版 obfs-min/obfs-max 只在解析/迁移时认，生成不再写）。
 
 var hy2ObfsTypes = []string{"salamander", "gecko"}
 
-var hy2ObfsLinkKeys = []string{"obfs", "obfs-password", "obfs-min", "obfs-max"}
+var hy2ObfsLinkKeys = []string{"obfs", "obfs-password", "obfs-min", "obfs-max", "min_packet_size", "max_packet_size"}
 
 // hy2PktSizes 是 Gecko 两组包长：服务端（配置）+ 客户端（链接）。
 type hy2PktSizes struct {
@@ -837,13 +838,14 @@ func hy2ObfsConfig(typ, password string, pkt hy2PktSizes) (map[string]any, error
 func hy2ObfsLinkParams(typ, password string, pkt hy2PktSizes) []string {
 	if typ == "gecko" {
 		return []string{"obfs=gecko", "obfs-password=" + password,
-			"obfs-min=" + strconv.Itoa(pkt.ClientMin), "obfs-max=" + strconv.Itoa(pkt.ClientMax)}
+			"min_packet_size=" + strconv.Itoa(pkt.ClientMin), "max_packet_size=" + strconv.Itoa(pkt.ClientMax)}
 	}
 	return []string{"obfs=" + typ, "obfs-password=" + password}
 }
 
 // hy2ObfsSizes 读当前两组包长供界面回填：服务端从配置读、客户端先看
-// node-meta 再看链接 obfs-min/obfs-max，读不到用默认 512/1200。
+// node-meta 再看链接 min_packet_size/max_packet_size（旧 obfs-min/obfs-max 也认），
+// 读不到用默认 512/1200。
 func hy2ObfsSizes(n *node) hy2PktSizes {
 	pkt := hy2PktSizes{hy2PktDefaultMin, hy2PktDefaultMax, hy2PktDefaultMin, hy2PktDefaultMax}
 	if doc, err := readNodeDoc(n.File); err == nil {
@@ -865,8 +867,14 @@ func hy2ObfsSizes(n *node) hy2PktSizes {
 		links = readNodeLinks(n)
 	}
 	for _, line := range links {
-		lo := linkQueryInt(line, "obfs-min")
-		hi := linkQueryInt(line, "obfs-max")
+		lo := linkQueryInt(line, "min_packet_size")
+		if lo == 0 {
+			lo = linkQueryInt(line, "obfs-min")
+		}
+		hi := linkQueryInt(line, "max_packet_size")
+		if hi == 0 {
+			hi = linkQueryInt(line, "obfs-max")
+		}
 		if lo > 0 && hi > 0 {
 			pkt.ClientMin, pkt.ClientMax = lo, hi
 			break
@@ -894,6 +902,46 @@ func linkQueryInt(line, key string) int {
 	return 0
 }
 
+// migrateHy2PktLinkParams 把链接里旧的 Gecko 包长参数名 obfs-min/obfs-max
+// 改成 Throne 认的 min_packet_size/max_packet_size，数值不变；新名已存在时
+// 旧名直接去掉，不留重复参数。非 HY2 行原样返回。
+func migrateHy2PktLinkParams(line string) string {
+	if !strings.HasPrefix(line, "hysteria2://") && !strings.HasPrefix(line, "hy2://") {
+		return line
+	}
+	i := strings.Index(line, "?")
+	if i < 0 {
+		return line
+	}
+	head, rest := line[:i+1], line[i+1:]
+	frag := ""
+	if j := strings.Index(rest, "#"); j >= 0 {
+		frag, rest = rest[j:], rest[:j]
+	}
+	parts := strings.Split(rest, "&")
+	hasNew := map[string]bool{}
+	for _, kv := range parts {
+		if k, _, ok := strings.Cut(kv, "="); ok && (k == "min_packet_size" || k == "max_packet_size") {
+			hasNew[k] = true
+		}
+	}
+	rename := map[string]string{"obfs-min": "min_packet_size", "obfs-max": "max_packet_size"}
+	var out []string
+	for _, kv := range parts {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			if nk, isOld := rename[k]; isOld {
+				if hasNew[nk] {
+					continue
+				}
+				kv = nk + "=" + v
+			}
+		}
+		out = append(out, kv)
+	}
+	return head + strings.Join(out, "&") + frag
+}
+
 // ensureHy2ObfsLinkParams 链接重建时兜底：配置里开了混淆但新行没带
 // obfs 参数（旧链接丢了参数、carry 没带到），按配置类型/密码与
 // node-meta 里的客户端包长补回去，mport 仍在最后。
@@ -911,6 +959,8 @@ func ensureHy2ObfsLinkParams(n *node, lines []string) []string {
 		out[i] = line
 		if strings.HasPrefix(line, "hysteria2://") && !strings.Contains(line, "obfs=") {
 			out[i] = strings.TrimSuffix(rewriteHy2ObfsLink(line, typ, password, pkt), "\n")
+		} else {
+			out[i] = migrateHy2PktLinkParams(line)
 		}
 	}
 	return out

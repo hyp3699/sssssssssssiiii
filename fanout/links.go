@@ -182,6 +182,11 @@ func looseKey(sl *parsedShareLink) string {
 	// 对不上新行被刷掉，一并忽略。不忽略的话用户订阅里的 wg 行每次
 	// 刷新都会对不上被刷掉。
 	skip := []string{"sni", "encryption", "flow", "congestion_control"}
+	// HY2 Gecko 包长参数改名（obfs-min/obfs-max → min_packet_size/
+	// max_packet_size）与数值调整都不该让用户订阅里的旧行对不上新行被刷掉。
+	if scheme == "hysteria2" || scheme == "hy2" {
+		skip = append(skip, "obfs-min", "obfs-max", "min_packet_size", "max_packet_size")
+	}
 	if scheme == "wg" {
 		skip = append(skip, "private_key", "local_address", "mtu", "persistent_keepalive_interval")
 	}

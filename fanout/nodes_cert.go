@@ -423,6 +423,7 @@ func isPreservedLinkLine(line string) bool {
 // 直接重建会把跳跃/混淆悄悄关掉。
 var certLinkExtraKeys = map[string]bool{
 	"mport": true, "obfs": true, "obfs-password": true, "obfs-min": true, "obfs-max": true,
+	"min_packet_size": true, "max_packet_size": true,
 }
 
 // certLinkExtraParams 取一行链接里要带走的额外参数（只认 certLinkExtraKeys）。
@@ -438,15 +439,31 @@ func certLinkExtraParams(line string) []string {
 	if j := strings.Index(rest, "#"); j >= 0 {
 		rest = rest[:j]
 	}
+	parts := strings.Split(rest, "&")
+	hasNew := map[string]bool{}
+	for _, kv := range parts {
+		if k, _, ok := strings.Cut(kv, "="); ok && (k == "min_packet_size" || k == "max_packet_size") {
+			hasNew[k] = true
+		}
+	}
+	rename := map[string]string{"obfs-min": "min_packet_size", "obfs-max": "max_packet_size"}
 	var out []string
-	for _, kv := range strings.Split(rest, "&") {
+	for _, kv := range parts {
 		k := kv
 		if j := strings.Index(kv, "="); j >= 0 {
 			k = kv[:j]
 		}
-		if certLinkExtraKeys[k] {
-			out = append(out, kv)
+		if !certLinkExtraKeys[k] {
+			continue
 		}
+		// 旧包长参数名带过去时顺手迁移成 Throne 认的新名；新名已在就不重复带。
+		if nk, isOld := rename[k]; isOld {
+			if hasNew[nk] {
+				continue
+			}
+			kv = nk + kv[len(k):]
+		}
+		out = append(out, kv)
 	}
 	return out
 }

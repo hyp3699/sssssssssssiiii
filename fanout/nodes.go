@@ -797,6 +797,24 @@ func fillNodeRuntime(nodes []*node) {
 				corrected = true
 			}
 		}
+		// HY2 Gecko 包长参数名迁移（v1.10.10）：旧链接写 obfs-min/obfs-max，
+		// Throne 不认，只认 min_packet_size/max_packet_size。面板加载时把存量
+		// 链接就地改名（数值不变），只在真改了的时候写回（一次迁移）。
+		if n.Kind == "hysteria2" && len(links) > 0 {
+			fixed := make([]string, len(links))
+			changed := false
+			for i, l := range links {
+				fixed[i] = migrateHy2PktLinkParams(l)
+				if fixed[i] != l {
+					changed = true
+				}
+			}
+			if changed {
+				_ = writeNodeLinks(n, fixed)
+				links = fixed
+				corrected = true
+			}
+		}
 		// Snell 配置迁移（v1.5.23）：老入站的 ib["psk"] 还是标准 base64，
 		// 链接却是 base64url，sing-box 把 psk 当原样字符串做密钥，
 		// 两边不一致就全连不上。把配置里的 psk 也转成 base64url，
