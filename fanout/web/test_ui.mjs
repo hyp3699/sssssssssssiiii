@@ -8178,15 +8178,28 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#tsubasanode').innerHTML.includes('还没有 Tsubasa 节点'), 'Tsubasa 空状态');
   assert(el('#tsubasaAddWrap').hidden === false, '没节点时显示端口输入+添加');
 
-  const tLink = 'tsubasa://abcdefghijklmnopqrstuvwxyz234567@203.0.113.9:20000?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa';
+  const tLink = 'tsubasa://abcdefghijklmnopqrstuvwxyz234567@203.0.113.9:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa';
+  const tLink6 = 'tsubasa://abcdefghijklmnopqrstuvwxyz234567@[2001:db8::1]:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa';
+  assert(!tLink.includes('transport=auto') && !adminSrcT.includes('x-transport'),
+    'Tsubasa 链接不带旧 transport=auto 参数');
   ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', active: true,
-    tcp_listen: true, link: tLink, created_at: '2026-12-29 20:00:00'}});
+    tcp_listen: true, link: tLink, link_ipv4: tLink, link_ipv6: tLink6, created_at: '2026-12-29 20:00:00'}});
   const tHTML = el('#tsubasanode').innerHTML;
   assert(tHTML.includes('运行中') && tHTML.includes('UDP 20000-20007') && tHTML.includes('TCP 20000')
     && tHTML.includes('v313.43'), 'Tsubasa 卡片显示运行状态/端口段/版本');
-  assert(tHTML.includes('data-tact="link"') && tHTML.includes('data-tact="restart"')
+  assert(tHTML.includes('data-tact="link">链接</button>') && tHTML.includes('data-tact="restart"')
     && tHTML.includes('data-tact="log"') && tHTML.includes('data-tact="delete"'),
-    'Tsubasa 卡片有复制链接/重启/日志/删除按钮');
+    'Tsubasa 卡片有链接/重启/日志/删除按钮（复制按钮已改链接）');
+  assert(adminSrcT.includes("linkCardHTML(n.link_ipv4, 'IPv4')")
+    && adminSrcT.includes("linkCardHTML(n.link_ipv6, 'IPv6')")
+    && adminSrcT.includes("openModal('linkbox')"),
+    'Tsubasa 链接按钮弹出窗口列 IPv4/IPv6 两条链接卡');
+  // 弹窗两条链接卡：IPv6 方括号、各自复制；缺 IPv6 只剩 IPv4 一条
+  const tCards = ctx.linkCardHTML(tLink, 'IPv4') + ctx.linkCardHTML(tLink6, 'IPv6');
+  assert(tCards.includes('IPv4') && tCards.includes('IPv6')
+    && tCards.includes('[2001:db8::1]:20000')
+    && (tCards.match(/data-copy=/g) || []).length === 2,
+    'Tsubasa 链接弹窗 IPv4/IPv6 两条、v6 方括号、各自复制按钮');
   // 长链接只显示截断预览，完整链接只进 data-link（复制用），不全量渲染
   assert(tHTML.includes('…（共 ' + tLink.length + ' 字符）')
     && tHTML.includes('data-link="' + tLink.replace(/&/g, '&amp;') + '"')

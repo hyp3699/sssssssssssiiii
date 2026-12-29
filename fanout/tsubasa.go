@@ -103,11 +103,14 @@ func saveTsubasaState(st *tsubasaState) error {
 	return writeFileAtomic(tsubasaStatePath(), append(blob, '\n'), 0600)
 }
 
-// tsubasaLink 按官方 subscribe.go + s.sh 口径拼链接，参数顺序逐字固定：
-// tsubasa://<urlencode密码>@<公网IP>:<port>?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa
-// 读不到公网 IP 返回空串，界面提示而不是给一条假链接。
-func tsubasaLink(st *tsubasaState) string {
-	host := hostPublicIP()
+// tsubasaLinkFor 按官方 subscribe 口径拼链接，参数顺序逐字固定：
+// tsubasa://<urlencode密码>@<公网IP>:<port>?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa
+// 不带 transport：新版内核（312.25 起）移除了旧 TCP 通道，链接里
+// transport=auto/tcp 已按 udp 读（UDP 不通才写 faketcp-auto），默认
+// UDP 就不写该参数（huang 2026-12-29 指出旧参数）。obfs/fec/cc/
+// streams/hop 仍是现行参数且与服务端 -obfs -fec -streams 口径一致。
+// host 为空返回空串，界面提示而不是给一条假链接。
+func tsubasaLinkFor(st *tsubasaState, host string) string {
 	if host == "" || st == nil {
 		return ""
 	}
@@ -118,10 +121,41 @@ func tsubasaLink(st *tsubasaState) string {
 		Scheme:   "tsubasa",
 		User:     url.User(st.Password),
 		Host:     host + ":" + strconv.Itoa(st.Port),
-		RawQuery: "x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m",
+		RawQuery: "obfs=tls&fec=1&cc=0&streams=1&hop=10m",
 		Fragment: "tsubasa",
 	}
 	return u.String()
+}
+
+// tsubasaLinks 给 IPv4 / IPv6 两条链接（缺哪族哪条为空串）：
+// IPv4 用面板公网 IP 探测（hostPublicIP），IPv6 用本机全局 IPv6
+// （hostGlobalIPv6，与节点链接弹窗同一探测）；显式覆盖的公网地址
+// 若是 IPv6 则归到 IPv6 条。
+func tsubasaLinks(st *tsubasaState) (v4, v6 string) {
+	if st == nil {
+		return "", ""
+	}
+	var host4, host6 string
+	if pub := hostPublicIP(); pub != "" {
+		if strings.Contains(pub, ":") {
+			host6 = pub
+		} else {
+			host4 = pub
+		}
+	}
+	if host6 == "" {
+		host6 = hostGlobalIPv6()
+	}
+	return tsubasaLinkFor(st, host4), tsubasaLinkFor(st, host6)
+}
+
+// tsubasaLink 是主链接（优先 IPv4，没有 IPv4 用 IPv6），卡片预览用。
+func tsubasaLink(st *tsubasaState) string {
+	v4, v6 := tsubasaLinks(st)
+	if v4 != "" {
+		return v4
+	}
+	return v6
 }
 
 func tsubasaUnitActive() bool {
@@ -134,13 +168,20 @@ func tsubasaUnitActive() bool {
 
 // tsubasaView 是给界面的节点卡数据（链接含密码，响应带 no-store）。
 func tsubasaView(st *tsubasaState) map[string]any {
+	v4, v6 := tsubasaLinks(st)
+	link := v4
+	if link == "" {
+		link = v6
+	}
 	return map[string]any{
 		"port":       st.Port,
 		"port_end":   st.Port + tsubasaPortSpan - 1,
 		"version":    st.Version,
 		"active":     tsubasaUnitActive(),
 		"tcp_listen": st.TCPListen,
-		"link":       tsubasaLink(st),
+		"link":       link,
+		"link_ipv4":  v4,
+		"link_ipv6":  v6,
 		"created_at": st.CreatedAt,
 	}
 }

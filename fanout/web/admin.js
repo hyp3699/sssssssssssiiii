@@ -5677,7 +5677,7 @@ function tsubasaCardHTML(n){
     + tag(n.active ? 'ok' : 'bad', n.active ? '运行中' : '已停止')
     + tag('', 'v' + (n.version || ''))
     + '<span class="tsubasaacts">'
-    + '<button type="button" class="icon" data-tact="link" title="复制链接">' + ICON.copy + '</button>'
+    + '<button type="button" data-tact="link">链接</button>'
     + '<button type="button" data-tact="restart">重启</button>'
     + '<button type="button" data-tact="log">日志</button>'
     + '<button type="button" class="danger" data-tact="delete">删除</button>'
@@ -5713,10 +5713,17 @@ document.addEventListener('click', async e => {
   const act = btn.dataset.tact;
   const gen = srvGen;
   if(act === 'link'){
-    const card = btn.closest('[data-link]');
-    const link = card && card.dataset.link;
-    if(link) copy(link, 'Tsubasa 链接已复制');
-    else toast('还没有链接（读不到公网 IP）', true);
+    // 链接弹窗列 IPv4 / IPv6 两条（缺哪族不显示哪条），复用节点
+    // 分享链接弹窗与链接卡（截断预览 + 各自复制/二维码）。
+    const n = (tsubasaState && tsubasaState.node) || {};
+    // 老版子机只有 link 没有 link_ipv4/6：退回单条卡，不给空弹窗。
+    const cards = (n.link_ipv4 ? linkCardHTML(n.link_ipv4, 'IPv4') : '')
+      + (n.link_ipv6 ? linkCardHTML(n.link_ipv6, 'IPv6') : '')
+      || (n.link ? linkCardHTML(n.link, '') : '');
+    $('#lktitle').textContent = '分享链接 · tsubasa';
+    $('#lkbody').innerHTML = cards
+      || '<div class="empty small">读不到公网 IP，链接生成不了</div>';
+    openModal('linkbox');
     return;
   }
   if(act === 'log'){

@@ -99,7 +99,7 @@ func TestTsubasaAddFlow(t *testing.T) {
 	}
 	link, _ := node["link"].(string)
 	if !strings.HasPrefix(link, "tsubasa://") ||
-		!strings.HasSuffix(link, "@203.0.113.9:20000?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa") {
+		!strings.HasSuffix(link, "@203.0.113.9:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa") {
 		t.Errorf("链接格式不对: %s", link)
 	}
 	// 状态落盘 0600，密码 32 位，链接里的密码与状态一致
@@ -172,15 +172,55 @@ func TestTsubasaAddFlow(t *testing.T) {
 func TestTsubasaLinkExact(t *testing.T) {
 	setupPanel(t) // 公网 IP 覆盖为 203.0.113.9
 	st := &tsubasaState{Port: 20000, Password: "abcXYZ123"}
-	want := "tsubasa://abcXYZ123@203.0.113.9:20000?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"
+	want := "tsubasa://abcXYZ123@203.0.113.9:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"
 	if got := tsubasaLink(st); got != want {
 		t.Errorf("链接逐字不对:\n got %s\nwant %s", got, want)
 	}
 	// 密码含特殊字符要 urlencode（userinfo 转义）
 	st.Password = "a b@c/d"
-	want = "tsubasa://a%20b%40c%2Fd@203.0.113.9:20000?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"
+	want = "tsubasa://a%20b%40c%2Fd@203.0.113.9:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"
 	if got := tsubasaLink(st); got != want {
 		t.Errorf("特殊字符密码链接不对:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestTsubasaLinksV4V6NoOldTransport(t *testing.T) {
+	setupPanel(t) // 公网 IPv4 覆盖为 203.0.113.9
+	oldFn := hostIPv6Fn
+	hostIPv6Fn = func() string { return "2001:db8::1" }
+	hostIPv6Mu.Lock()
+	hostIPv6At = hostIPv6At.Add(-2 * hostIPv6TTL)
+	hostIPv6Mu.Unlock()
+	t.Cleanup(func() {
+		hostIPv6Fn = oldFn
+		hostIPv6Mu.Lock()
+		hostIPv6At = hostIPv6At.Add(-2 * hostIPv6TTL)
+		hostIPv6Mu.Unlock()
+	})
+	st := &tsubasaState{Port: 20000, Password: "abcXYZ123"}
+	v4, v6 := tsubasaLinks(st)
+	if want := "tsubasa://abcXYZ123@203.0.113.9:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"; v4 != want {
+		t.Errorf("IPv4 链接不对:\n got %s\nwant %s", v4, want)
+	}
+	if want := "tsubasa://abcXYZ123@[2001:db8::1]:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa"; v6 != want {
+		t.Errorf("IPv6 链接不对（应加方括号）:\n got %s\nwant %s", v6, want)
+	}
+	for _, l := range []string{v4, v6} {
+		if strings.Contains(l, "transport=auto") || strings.Contains(l, "x-transport") {
+			t.Errorf("链接不该带旧 transport 参数: %s", l)
+		}
+	}
+	// 没有全局 IPv6 时 IPv6 条为空，IPv4 条照常
+	hostIPv6Fn = func() string { return "" }
+	hostIPv6Mu.Lock()
+	hostIPv6At = hostIPv6At.Add(-2 * hostIPv6TTL)
+	hostIPv6Mu.Unlock()
+	if v4, v6 := tsubasaLinks(st); v4 == "" || v6 != "" {
+		t.Errorf("缺 IPv6 时应只有 IPv4 条: v4=%q v6=%q", v4, v6)
+	}
+	view := tsubasaView(st)
+	if view["link_ipv4"] == "" || view["link_ipv6"] != "" || view["link"] != view["link_ipv4"] {
+		t.Errorf("view 链接字段不对: %v", view)
 	}
 }
 
