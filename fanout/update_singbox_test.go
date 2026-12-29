@@ -462,4 +462,13 @@ func TestPickSingboxReleaseRebuildSuffix(t *testing.T) {
 			t.Errorf("%s 固定哈希应为 %s，实际 %q", key, want, singboxPinnedHashes[key])
 		}
 	}
+	for arch, want := range map[string]string{
+		"amd64": "6ccca082a7665a5a2a113d6ec12ffb65b832f92c62c2493034dd300de9d6297f",
+		"arm64": "85a2b5982ee570af4d1112429e0c2290a892a5d0e685c67721956a9627c7f8c2",
+	} {
+		key := "v1.14.12-xhttp-limiter/linux-" + arch
+		if singboxPinnedHashes[key] != want {
+			t.Errorf("%s 固定哈希应为 %s，实际 %q", key, want, singboxPinnedHashes[key])
+		}
+	}
 }
