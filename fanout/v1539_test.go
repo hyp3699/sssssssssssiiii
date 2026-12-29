@@ -296,7 +296,7 @@ func TestV1539CreateHy2WithHopAndObfs(t *testing.T) {
 	}
 
 	// 切到 salamander：gecko 参数去掉，mport 保留在最后
-	pw2, err := setHy2Obfs("hysteria2-1.json", "salamander", "")
+	pw2, err := setHy2Obfs("hysteria2-1.json", "salamander", "", hy2PktSizes{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestV1539CreateHy2WithHopAndObfs(t *testing.T) {
 		t.Errorf("读回的混淆状态不对: %v %q", n2.ObfsOn, n2.ObfsType)
 	}
 	// 关混淆：mport 不受影响
-	if _, err := setHy2Obfs("hysteria2-1.json", "", ""); err != nil {
+	if _, err := setHy2Obfs("hysteria2-1.json", "", "", hy2PktSizes{}); err != nil {
 		t.Fatal(err)
 	}
 	blob, _ = os.ReadFile(filepath.Join(lp.URLDir, "hysteria2-1.txt"))

@@ -134,7 +134,8 @@ ctx.nodesState = {
     file: 'hysteria2-1.json', kind: 'hysteria2', number: 1, tag: 'hysteria2-1',
     protocol: 'hysteria2', port: 23457, users: [], port_ok: { tcp: false, udp: false },
     cdn_domains: ['cdn.example.com'], quick: false,
-    hop_on: true, hop_range: '20000-20100', obfs_on: true, obfs_type: 'gecko', links: [],
+    hop_on: true, hop_range: '20000-20100', obfs_on: true, obfs_type: 'gecko',
+    obfs_server_min: 400, obfs_server_max: 1100, obfs_client_min: 350, obfs_client_max: 1050, links: [],
   }, {
     file: 'vmess-ws-1.json', kind: 'vmess-ws', number: 1, tag: 'vmess-ws-1',
     protocol: 'vmess', port: 8101, listen: '127.0.0.1', users: [{ name: 'u1', uuid: 'y' }], port_ok: { tcp: true, udp: false },
@@ -243,6 +244,43 @@ const hy2Off = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[1], { ho
 assert(hy2Off.includes('未开启') && !hy2Off.includes('nHopOff') && !hy2Off.includes('nObfsOff') && hy2Off.includes('>开启<'), 'hy2 未开时只有开启按钮');
 assert(hy2Off.includes('value="salamander" selected'), 'hy2 未开混淆时默认选 Salamander');
 assert(!hy2Sheet.includes('固定隧道'), 'hysteria2 没有固定隧道区块');
+// Gecko 包长：存量节点显示现有两组值、包长区展开；未开混淆时收起
+assert(hy2Sheet.includes('id="nPktBox">') && hy2Sheet.includes('id="nPktServerMin"') &&
+  hy2Sheet.includes('value="400"') && hy2Sheet.includes('value="1100"') &&
+  hy2Sheet.includes('value="350"') && hy2Sheet.includes('value="1050"') &&
+  hy2Sheet.includes('id="nPktRandom">再次随机<'), 'hy2 存量 Gecko 显示现有服务端/客户端包长与再次随机');
+assert(hy2Off.includes('id="nPktBox" hidden'), 'hy2 未选 Gecko 时包长区收起');
+{
+  const inRange = (lo, hi) => hi >= 1000 && hi <= 1250 && lo >= 300 && lo <= hi - 250;
+  let ok = true;
+  for (let i = 0; i < 200; i++) { const [lo, hi] = ctx.geckoPktRandom(); if (!inRange(lo, hi)) ok = false; }
+  assert(ok, 'gecko 随机包长公式范围 max 1000-1250、min 300..max-250');
+  // 存量 Gecko 打开管理弹窗不自动重随机；点再次随机才换
+  el('#nObfsType').value = 'gecko';
+  el('#nPktServerMin').value = '400'; el('#nPktServerMax').value = '1100';
+  el('#nPktClientMin').value = '350'; el('#nPktClientMax').value = '1050';
+  ctx.bindNodeSheet(ctx.nodesState.nodes[1]);
+  el('#nObfsType').onchange();
+  assert(el('#nPktServerMin').value === '400' && el('#nPktClientMax').value === '1050',
+    '存量 Gecko 切回 Gecko 不自动覆盖现有包长');
+  el('#nPktServerMin').value = '1'; el('#nPktServerMax').value = '2';
+  el('#nPktClientMin').value = '3'; el('#nPktClientMax').value = '4';
+  el('#nPktRandom').onclick();
+  assert(inRange(Number(el('#nPktServerMin').value), Number(el('#nPktServerMax').value)) &&
+    inRange(Number(el('#nPktClientMin').value), Number(el('#nPktClientMax').value)),
+    '再次随机重新抽两组包长且在公式范围内');
+  // salamander 节点切到 Gecko 立即随机
+  const salNode = Object.assign({}, ctx.nodesState.nodes[1], { obfs_type: 'salamander' });
+  el('#nPktServerMin').value = '1'; el('#nPktServerMax').value = '2';
+  el('#nPktClientMin').value = '3'; el('#nPktClientMax').value = '4';
+  ctx.bindNodeSheet(salNode);
+  el('#nObfsType').value = 'gecko';
+  el('#nObfsType').onchange();
+  assert(el('#nPktBox').hidden === false &&
+    inRange(Number(el('#nPktServerMin').value), Number(el('#nPktServerMax').value)) &&
+    inRange(Number(el('#nPktClientMin').value), Number(el('#nPktClientMax').value)),
+    '管理弹窗切到 Gecko 立即随机两组包长');
+}
 // v1.7.11：HY2 参数区 / TUIC 拥塞 / VLESS flow / Trojan fallback 编辑区
 const hy2ParamsSheet = ctx.nodeSheetHTML(Object.assign({}, ctx.nodesState.nodes[1], {
   masquerade: { type: '', url: 'https://example.org' }, bbr_profile: 'aggressive', up_mbps: 50, down_mbps: 100, ignore_client_bw: true,
@@ -825,6 +863,24 @@ el('#ncObfs').value = 'salamander';
 await el('#ncGo').onclick();
 assert(lastCreateBody && lastCreateBody.hop_min === 30000 && lastCreateBody.hop_max === 30200 && lastCreateBody.obfs === 'salamander', 'hy2 跳跃区间与混淆进提交体');
 assert(lastCreateBody && !('masquerade' in lastCreateBody), 'hy2 masquerade 默认关，提交体不带 masquerade');
+assert(!('server_min' in lastCreateBody), 'hy2 salamander 提交体不带包长');
+// 新建选 Gecko 立即随机两组，提交体带两组包长
+el('#ncPktServerMin').value = '1'; el('#ncPktServerMax').value = '2';
+el('#ncPktClientMin').value = '3'; el('#ncPktClientMax').value = '4';
+el('#ncObfs').value = 'gecko';
+el('#ncObfs').onchange();
+{
+  const inRange = (lo, hi) => hi >= 1000 && hi <= 1250 && lo >= 300 && lo <= hi - 250;
+  assert(el('#ncPktBox').hidden === false &&
+    inRange(Number(el('#ncPktServerMin').value), Number(el('#ncPktServerMax').value)) &&
+    inRange(Number(el('#ncPktClientMin').value), Number(el('#ncPktClientMax').value)),
+    '新建选 Gecko 立即随机两组包长');
+  await el('#ncGo').onclick();
+  assert(lastCreateBody && lastCreateBody.obfs === 'gecko' &&
+    inRange(lastCreateBody.server_min, lastCreateBody.server_max) &&
+    inRange(lastCreateBody.client_min, lastCreateBody.client_max),
+    '新建 Gecko 提交体带服务端/客户端两组包长');
+}
 lastCreateBody = null;
 el('#ncHopMax').value = '29000';
 await el('#ncGo').onclick();

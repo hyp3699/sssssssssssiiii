@@ -774,8 +774,52 @@ var hy2ObfsTypes = []string{"salamander", "gecko"}
 
 var hy2ObfsLinkKeys = []string{"obfs", "obfs-password", "obfs-min", "obfs-max"}
 
+// hy2PktSizes 是 Gecko 两组包长：服务端（配置）+ 客户端（链接）。
+type hy2PktSizes struct {
+	ServerMin, ServerMax int
+	ClientMin, ClientMax int
+}
+
+const (
+	hy2PktDefaultMin = 512
+	hy2PktDefaultMax = 1200
+)
+
+// normalize 补默认值并校验：整组都为 0 用默认 512/1200，只填一半报错；
+// 范围按 sing-quic 约束 0 < min <= max <= 2048。
+func (p hy2PktSizes) normalize() (hy2PktSizes, error) {
+	pair := func(name string, lo, hi int) (int, int, error) {
+		if lo == 0 && hi == 0 {
+			return hy2PktDefaultMin, hy2PktDefaultMax, nil
+		}
+		if lo <= 0 || hi <= 0 {
+			return 0, 0, fmt.Errorf("%s包长 min 和 max 要一起填", name)
+		}
+		if lo > hi {
+			return 0, 0, fmt.Errorf("%s包长 min 不能大于 max", name)
+		}
+		if hi > 2048 {
+			return 0, 0, fmt.Errorf("%s包长 max 不能超过 2048", name)
+		}
+		return lo, hi, nil
+	}
+	var err error
+	if p.ServerMin, p.ServerMax, err = pair("服务端", p.ServerMin, p.ServerMax); err != nil {
+		return p, err
+	}
+	if p.ClientMin, p.ClientMax, err = pair("客户端", p.ClientMin, p.ClientMax); err != nil {
+		return p, err
+	}
+	return p, nil
+}
+
+func (p hy2PktSizes) anySet() bool {
+	return p.ServerMin != 0 || p.ServerMax != 0 || p.ClientMin != 0 || p.ClientMax != 0
+}
+
 // hy2ObfsConfig 生成入站配置里的 obfs；password 为空时随机生成。
-func hy2ObfsConfig(typ, password string) (map[string]any, error) {
+// pkt 只对 gecko 用（调用方先 normalize）。
+func hy2ObfsConfig(typ, password string, pkt hy2PktSizes) (map[string]any, error) {
 	if password == "" {
 		password = randomAPIKey(20)
 	}
@@ -784,17 +828,92 @@ func hy2ObfsConfig(typ, password string) (map[string]any, error) {
 		return map[string]any{"type": "salamander", "password": password}, nil
 	case "gecko":
 		return map[string]any{"type": "gecko", "password": password,
-			"min_packet_size": 512, "max_packet_size": 1200}, nil
+			"min_packet_size": pkt.ServerMin, "max_packet_size": pkt.ServerMax}, nil
 	}
 	return nil, fmt.Errorf("不支持的混淆类型 %q（只支持 salamander / gecko）", typ)
 }
 
 // hy2ObfsLinkParams 是链接里的混淆参数，顺序与脚本一致。
-func hy2ObfsLinkParams(typ, password string) []string {
+func hy2ObfsLinkParams(typ, password string, pkt hy2PktSizes) []string {
 	if typ == "gecko" {
-		return []string{"obfs=gecko", "obfs-password=" + password, "obfs-min=512", "obfs-max=1200"}
+		return []string{"obfs=gecko", "obfs-password=" + password,
+			"obfs-min=" + strconv.Itoa(pkt.ClientMin), "obfs-max=" + strconv.Itoa(pkt.ClientMax)}
 	}
 	return []string{"obfs=" + typ, "obfs-password=" + password}
+}
+
+// hy2ObfsSizes 读当前两组包长供界面回填：服务端从配置读、客户端先看
+// node-meta 再看链接 obfs-min/obfs-max，读不到用默认 512/1200。
+func hy2ObfsSizes(n *node) hy2PktSizes {
+	pkt := hy2PktSizes{hy2PktDefaultMin, hy2PktDefaultMax, hy2PktDefaultMin, hy2PktDefaultMax}
+	if doc, err := readNodeDoc(n.File); err == nil {
+		if o := obj(firstInbound(doc)["obfs"]); o != nil && str(o["type"]) == "gecko" {
+			if v := num(o["min_packet_size"]); v > 0 {
+				pkt.ServerMin = v
+			}
+			if v := num(o["max_packet_size"]); v > 0 {
+				pkt.ServerMax = v
+			}
+		}
+	}
+	if m := loadNodeMeta(n.File); m.Hy2ClientMin > 0 && m.Hy2ClientMax > 0 {
+		pkt.ClientMin, pkt.ClientMax = m.Hy2ClientMin, m.Hy2ClientMax
+		return pkt
+	}
+	links := n.Links
+	if len(links) == 0 {
+		links = readNodeLinks(n)
+	}
+	for _, line := range links {
+		lo := linkQueryInt(line, "obfs-min")
+		hi := linkQueryInt(line, "obfs-max")
+		if lo > 0 && hi > 0 {
+			pkt.ClientMin, pkt.ClientMax = lo, hi
+			break
+		}
+	}
+	return pkt
+}
+
+// linkQueryInt 取链接 query 里某个整数参数，取不到返回 0。
+func linkQueryInt(line, key string) int {
+	i := strings.Index(line, "?")
+	if i < 0 {
+		return 0
+	}
+	rest := line[i+1:]
+	if j := strings.Index(rest, "#"); j >= 0 {
+		rest = rest[:j]
+	}
+	for _, kv := range strings.Split(rest, "&") {
+		if strings.HasPrefix(kv, key+"=") {
+			v, _ := strconv.Atoi(strings.TrimPrefix(kv, key+"="))
+			return v
+		}
+	}
+	return 0
+}
+
+// ensureHy2ObfsLinkParams 链接重建时兜底：配置里开了混淆但新行没带
+// obfs 参数（旧链接丢了参数、carry 没带到），按配置类型/密码与
+// node-meta 里的客户端包长补回去，mport 仍在最后。
+func ensureHy2ObfsLinkParams(n *node, lines []string) []string {
+	if n.Kind != "hysteria2" {
+		return lines
+	}
+	typ, password := hy2ObfsOf(n)
+	if typ == "" || password == "" {
+		return lines
+	}
+	pkt := hy2ObfsSizes(n)
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = line
+		if strings.HasPrefix(line, "hysteria2://") && !strings.Contains(line, "obfs=") {
+			out[i] = strings.TrimSuffix(rewriteHy2ObfsLink(line, typ, password, pkt), "\n")
+		}
+	}
+	return out
 }
 
 // hy2ObfsOf 读入站配置里的混淆类型和密码。
@@ -848,8 +967,17 @@ func hy2ObfsPassword(n *node) string {
 }
 
 // setHy2Obfs 开 / 换 / 关混淆：typ 为空 = 关；password 为空时随机生成。
+// pkt 是 gecko 两组包长（整组为 0 用默认）；校验不过不改任何东西。
 // 链接里的 mport 等参数原样保留。
-func setHy2Obfs(file, typ, password string) (string, error) {
+func setHy2Obfs(file, typ, password string, pkt hy2PktSizes) (string, error) {
+	if typ == "gecko" {
+		var err error
+		if pkt, err = pkt.normalize(); err != nil {
+			return "", err
+		}
+	} else if pkt.anySet() {
+		return "", fmt.Errorf("只有 Gecko 混淆能设包长")
+	}
 	n, doc, err := loadNode(file)
 	if err != nil {
 		return "", err
@@ -868,13 +996,16 @@ func setHy2Obfs(file, typ, password string) (string, error) {
 			return "", err
 		}
 		if blob, err := os.ReadFile(urlFile); err == nil {
-			_ = writeFileAtomic(urlFile, []byte(rewriteHy2ObfsLink(string(blob), "", "")), 0644)
+			_ = writeFileAtomic(urlFile, []byte(rewriteHy2ObfsLink(string(blob), "", "", hy2PktSizes{})), 0644)
 		}
+		meta := loadNodeMeta(file)
+		meta.Hy2ClientMin, meta.Hy2ClientMax = 0, 0
+		_ = saveNodeMeta(file, meta)
 		_ = rebuildSubFile()
 		_ = refreshUserSubs()
 		return "", applySingboxReload()
 	}
-	o, err := hy2ObfsConfig(typ, password)
+	o, err := hy2ObfsConfig(typ, password, pkt)
 	if err != nil {
 		return "", err
 	}
@@ -883,8 +1014,17 @@ func setHy2Obfs(file, typ, password string) (string, error) {
 	if err := saveNodeDoc(file, doc); err != nil {
 		return "", err
 	}
+	meta := loadNodeMeta(file)
+	if typ == "gecko" {
+		meta.Hy2ClientMin, meta.Hy2ClientMax = pkt.ClientMin, pkt.ClientMax
+	} else {
+		meta.Hy2ClientMin, meta.Hy2ClientMax = 0, 0
+	}
+	if err := saveNodeMeta(file, meta); err != nil {
+		return "", fmt.Errorf("保存客户端包长失败: %w", err)
+	}
 	if blob, err := os.ReadFile(urlFile); err == nil {
-		_ = writeFileAtomic(urlFile, []byte(rewriteHy2ObfsLink(string(blob), typ, password)), 0644)
+		_ = writeFileAtomic(urlFile, []byte(rewriteHy2ObfsLink(string(blob), typ, password, pkt)), 0644)
 	}
 	_ = rebuildSubFile()
 	_ = refreshUserSubs()
@@ -892,7 +1032,7 @@ func setHy2Obfs(file, typ, password string) (string, error) {
 }
 
 // rewriteHy2ObfsLink 换链接里的混淆参数；mport 挪到最后（与脚本顺序一致：…&obfs…&mport=…）。
-func rewriteHy2ObfsLink(text, typ, password string) string {
+func rewriteHy2ObfsLink(text, typ, password string, pkt hy2PktSizes) string {
 	mport := ""
 	if m := regexp.MustCompile(`mport=[^&#\s]+`).FindString(text); m != "" {
 		mport = m
@@ -900,7 +1040,7 @@ func rewriteHy2ObfsLink(text, typ, password string) string {
 	body := dropQueryParams(text, append(append([]string{}, hy2ObfsLinkKeys...), "mport")...)
 	var add []string
 	if typ != "" {
-		add = hy2ObfsLinkParams(typ, password)
+		add = hy2ObfsLinkParams(typ, password, pkt)
 	}
 	if mport != "" {
 		add = append(add, mport)

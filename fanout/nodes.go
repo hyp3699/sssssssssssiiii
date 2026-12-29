@@ -284,6 +284,10 @@ type node struct {
 	HopRange           string          `json:"hop_range,omitempty"` // 端口跳跃区间 min-max
 	ObfsOn             bool            `json:"obfs_on"`
 	ObfsType           string          `json:"obfs_type,omitempty"` // salamander / gecko
+	ObfsServerMin      int             `json:"obfs_server_min,omitempty"`
+	ObfsServerMax      int             `json:"obfs_server_max,omitempty"`
+	ObfsClientMin      int             `json:"obfs_client_min,omitempty"`
+	ObfsClientMax      int             `json:"obfs_client_max,omitempty"`
 	Remark             string          `json:"remark,omitempty"`
 	Links              []string        `json:"links,omitempty"`
 }
@@ -743,6 +747,9 @@ func fillNodeRuntime(nodes []*node) {
 			if n.ObfsOn {
 				n.ObfsType = hy2ObfsType(n)
 			}
+			pkt := hy2ObfsSizes(n)
+			n.ObfsServerMin, n.ObfsServerMax = pkt.ServerMin, pkt.ServerMax
+			n.ObfsClientMin, n.ObfsClientMax = pkt.ClientMin, pkt.ClientMax
 		}
 		links := readNodeLinks(n)
 		// 链接文件可能是老脚本留下的，WS 路径还是写死的旧值：改成配置里的真实路径，
@@ -1069,6 +1076,11 @@ type nodeCreateSpec struct {
 	HopMin     int    `json:"hop_min"`     // Hysteria2 端口跳跃区间（两个都填才开）
 	HopMax     int    `json:"hop_max"`
 	Obfs       string `json:"obfs"` // Hysteria2 混淆：salamander / gecko，空 = 不开
+	// Gecko 包长（两组都为 0 = 默认 512/1200；只填一半报错）
+	ServerMin int `json:"server_min"`
+	ServerMax int `json:"server_max"`
+	ClientMin int `json:"client_min"`
+	ClientMax int `json:"client_max"`
 
 	// v1.7.11 放开的协议可选参数（空/零 = 用默认值，与存量行为一致）
 	Congestion     string          `json:"congestion"`       // TUIC：cubic / new_reno / bbr，空 = bbr
@@ -1220,6 +1232,7 @@ func buildInboundDoc(spec nodeCreateSpec, number, port int) (map[string]any, nod
 		return nil, nodeUser{}, fmt.Errorf("不支持的入站类型 %q", spec.Kind)
 	}
 	if spec.Kind != "hysteria2" && (spec.Obfs != "" || spec.HopMin != 0 || spec.HopMax != 0 ||
+		spec.ServerMin != 0 || spec.ServerMax != 0 || spec.ClientMin != 0 || spec.ClientMax != 0 ||
 		spec.Masquerade != nil || spec.BBRProfile != "" || spec.UpMbps != 0 || spec.DownMbps != 0 || spec.IgnoreClientBW) {
 		return nil, nodeUser{}, fmt.Errorf("只有 Hysteria2 能开端口跳跃 / 混淆 / 伪装站点等参数")
 	}
@@ -1478,8 +1491,17 @@ func buildInboundDoc(spec nodeCreateSpec, number, port int) (map[string]any, nod
 			return nil, user, err
 		}
 		ib["tls"] = tlsHy2
+		pkt := hy2PktSizes{spec.ServerMin, spec.ServerMax, spec.ClientMin, spec.ClientMax}
+		if spec.Obfs == "gecko" {
+			var err error
+			if pkt, err = pkt.normalize(); err != nil {
+				return nil, nodeUser{}, err
+			}
+		} else if pkt.anySet() {
+			return nil, nodeUser{}, fmt.Errorf("只有 Gecko 混淆能设包长")
+		}
 		if spec.Obfs != "" {
-			o, err := hy2ObfsConfig(spec.Obfs, "")
+			o, err := hy2ObfsConfig(spec.Obfs, "", pkt)
 			if err != nil {
 				return nil, nodeUser{}, err
 			}
@@ -2238,7 +2260,9 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	// Hysteria2 混淆：链接带上 obfs 参数（与脚本 modify_hy2_obfs 同格式）
 	if n.Kind == "hysteria2" && len(links) > 0 {
 		if o := obj(firstInbound(doc)["obfs"]); o != nil {
-			body := addQueryParams(strings.Join(links, "\n"), hy2ObfsLinkParams(str(o["type"]), str(o["password"]))...)
+			pkt := hy2PktSizes{spec.ServerMin, spec.ServerMax, spec.ClientMin, spec.ClientMax}
+			pkt, _ = pkt.normalize()
+			body := addQueryParams(strings.Join(links, "\n"), hy2ObfsLinkParams(str(o["type"]), str(o["password"]), pkt)...)
 			links = splitLinkLines(body)
 		}
 	}
@@ -2279,6 +2303,12 @@ func createNode(spec nodeCreateSpec) (retNode *node, retErr error) {
 	}
 	if o := obj(firstInbound(doc)["obfs"]); o != nil {
 		n.ObfsOn, n.ObfsType = true, str(o["type"])
+	}
+	if n.Kind == "hysteria2" {
+		pkt := hy2PktSizes{spec.ServerMin, spec.ServerMax, spec.ClientMin, spec.ClientMax}
+		pkt, _ = pkt.normalize()
+		n.ObfsServerMin, n.ObfsServerMax = pkt.ServerMin, pkt.ServerMax
+		n.ObfsClientMin, n.ObfsClientMax = pkt.ClientMin, pkt.ClientMax
 	}
 
 	if spec.Quick {

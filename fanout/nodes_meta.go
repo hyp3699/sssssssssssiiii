@@ -33,6 +33,10 @@ type nodeMeta struct {
 	ECHConfigPEM  string `json:"ech_config,omitempty"`
 	Sniff         bool   `json:"sniff,omitempty"`
 	BoundOutbound string `json:"bound_outbound,omitempty"`
+	// HY2 Gecko 客户端包长（链接 obfs-min/obfs-max）：服务端包长在入站
+	// 配置里，客户端这组只在链接里，另存一份免得链接重建时丢掉。
+	Hy2ClientMin int `json:"hy2_client_min,omitempty"`
+	Hy2ClientMax int `json:"hy2_client_max,omitempty"`
 }
 
 func nodeMetaDir() string {
@@ -636,7 +640,7 @@ func applyNodeLinkMeta(lines []string, n *node) []string {
 
 // buildNodeMetaFromSpec 把建节点表单里只影响链接 / 路由的字段整理成元数据。
 func buildNodeMetaFromSpec(spec nodeCreateSpec) nodeMeta {
-	return nodeMeta{
+	m := nodeMeta{
 		Remark:        strings.TrimSpace(spec.Remark),
 		ExternalHost:  strings.TrimSpace(spec.ExternalHost),
 		ExternalPort:  spec.ExternalPort,
@@ -649,6 +653,11 @@ func buildNodeMetaFromSpec(spec nodeCreateSpec) nodeMeta {
 		Sniff:         spec.Sniff,
 		BoundOutbound: strings.TrimSpace(spec.BoundOutbound),
 	}
+	if spec.Obfs == "gecko" {
+		pkt, _ := hy2PktSizes{spec.ServerMin, spec.ServerMax, spec.ClientMin, spec.ClientMax}.normalize()
+		m.Hy2ClientMin, m.Hy2ClientMax = pkt.ClientMin, pkt.ClientMax
+	}
+	return m
 }
 
 // TLS 细项与 ECH 共用：给 tls 节补 alpn / min_version / max_version / ech。

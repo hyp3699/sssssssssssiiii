@@ -627,6 +627,15 @@ const indexTemplate = `<!DOCTYPE html>
           </div>
           <div class="ncsub">
             <label class="field nclast"><span>混淆</span><select id="ncObfs"><option value="">不开</option><option value="salamander">Salamander</option><option value="gecko">Gecko</option></select></label>
+            <div id="ncPktBox" hidden>
+              <div class="ncgrid" style="margin-top:9px">
+                <label class="field"><span>服务端包长 min</span><input id="ncPktServerMin" type="text" inputmode="numeric" value="512"></label>
+                <label class="field"><span>服务端包长 max</span><input id="ncPktServerMax" type="text" inputmode="numeric" value="1200"></label>
+                <label class="field"><span>客户端包长 min</span><input id="ncPktClientMin" type="text" inputmode="numeric" value="512"></label>
+                <label class="field"><span>客户端包长 max</span><input id="ncPktClientMax" type="text" inputmode="numeric" value="1200"></label>
+              </div>
+              <div class="rowbtn" style="margin-top:8px"><button type="button" id="ncPktRandom">再次随机</button></div>
+            </div>
           </div>
           <div id="ncMasqBox"></div>
         </div>

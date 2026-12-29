@@ -1335,7 +1335,13 @@ function nodeSheetHTML(n, config){
       + '<div class="rowbtn" style="margin-top:8px"><select id="nObfsType" style="flex:1;min-width:130px">'
       + ['salamander', 'gecko'].map(t => '<option value="' + t + '"' + ((n.obfs_type || 'salamander') === t ? ' selected' : '') + '>' + hy2ObfsName(t) + '</option>').join('')
       + '</select><button id="nObfsOn">' + (n.obfs_on ? '切换 / 换密码' : '开启') + '</button>'
-      + (n.obfs_on ? '<button class="danger" id="nObfsOff">关闭</button>' : '') + '</div></div>'
+      + (n.obfs_on ? '<button class="danger" id="nObfsOff">关闭</button>' : '') + '</div>'
+      + '<div id="nPktBox"' + (n.obfs_type === 'gecko' ? '' : ' hidden') + '>'
+      + '<div class="row2" style="margin-top:9px"><label class="field"><span>服务端包长 min</span><input id="nPktServerMin" type="text" inputmode="numeric" value="' + esc(n.obfs_server_min || 512) + '"></label>'
+      + '<label class="field"><span>服务端包长 max</span><input id="nPktServerMax" type="text" inputmode="numeric" value="' + esc(n.obfs_server_max || 1200) + '"></label></div>'
+      + '<div class="row2"><label class="field"><span>客户端包长 min</span><input id="nPktClientMin" type="text" inputmode="numeric" value="' + esc(n.obfs_client_min || 512) + '"></label>'
+      + '<label class="field"><span>客户端包长 max</span><input id="nPktClientMax" type="text" inputmode="numeric" value="' + esc(n.obfs_client_max || 1200) + '"></label></div>'
+      + '<div class="rowbtn"><button id="nPktRandom">再次随机</button></div></div></div>'
       + masqFormHTML('n', n.masquerade)
       + '<div class="fgrp"><label class="field"><span>bbr_profile</span><select id="nBBRProfile">'
       + ['standard', 'aggressive', 'conservative'].map(t => '<option value="' + t + '"' + ((n.bbr_profile || 'standard') === t ? ' selected' : '') + '>' + t + '</option>').join('')
@@ -1491,9 +1497,26 @@ function bindNodeSheet(n){
     if(!(await confirmBox('关闭端口跳跃？'))) return;
     run('/api/nodes/hy2', {file, action: 'hop_off'}, '端口跳跃已关闭', (e && e.currentTarget));
   };
+  let pktAutoRandomed = false;
+  if($('#nObfsType')) $('#nObfsType').onchange = () => {
+    const gecko = $('#nObfsType').value === 'gecko';
+    if($('#nPktBox')) $('#nPktBox').hidden = !gecko;
+    // 从不开 / salamander 切到 Gecko 立即两组随机；存量 Gecko 显示现有值不覆盖
+    if(gecko && n.obfs_type !== 'gecko' && !pktAutoRandomed){
+      geckoPktFillRandom('n');
+      pktAutoRandomed = true;
+    }
+  };
+  if($('#nPktRandom')) $('#nPktRandom').onclick = () => geckoPktFillRandom('n');
   if($('#nObfsOn')) $('#nObfsOn').onclick = e => {
     const t = $('#nObfsType').value;
-    run('/api/nodes/hy2', {file, action: 'obfs_on', type: t}, hy2ObfsName(t) + ' 混淆已开启', (e && e.currentTarget));
+    const body = {file, action: 'obfs_on', type: t};
+    if(t === 'gecko'){
+      const pkt = geckoPktRead('n');
+      if(!pkt) return toast('包长要填整数，0 < min ≤ max ≤ 2048', true);
+      Object.assign(body, pkt);
+    }
+    run('/api/nodes/hy2', body, hy2ObfsName(t) + ' 混淆已开启', (e && e.currentTarget));
   };
   if($('#nObfsOff')) $('#nObfsOff').onclick = async e => {
     if(!(await confirmBox('关闭混淆？'))) return;
@@ -3295,6 +3318,9 @@ async function openNodeCreate(){
   $('#ncPort').value = '';
   $('#ncHop').checked = false; $('#ncHopRange').hidden = true;
   $('#ncHopMin').value = ''; $('#ncHopMax').value = ''; $('#ncObfs').value = '';
+  if($('#ncPktBox')) $('#ncPktBox').hidden = true;
+  $('#ncPktServerMin').value = '512'; $('#ncPktServerMax').value = '1200';
+  $('#ncPktClientMin').value = '512'; $('#ncPktClientMax').value = '1200';
   $('#ncMasqBox').innerHTML = masqFormHTML('nc', null); masqBind('nc');
   $('#ncBBRProfile').value = 'standard';
   $('#ncUpMbps').value = ''; $('#ncDownMbps').value = ''; $('#ncIgnoreClientBW').checked = false;
@@ -5217,6 +5243,33 @@ function fwCDNVendorsFromDetail(detail){
   return out;
 }
 
+// Gecko 包长随机（dun 公式）：max 1000-1250，min 300 到 max-250。
+function geckoPktRandom(){
+  const max = 1000 + Math.floor(Math.random() * 251);
+  const min = 300 + Math.floor(Math.random() * (max - 250 - 300 + 1));
+  return [min, max];
+}
+// 两组独立随机填入 prefix 的四个输入框（n / nc）。
+function geckoPktFillRandom(prefix){
+  const sv = geckoPktRandom(), cl = geckoPktRandom();
+  $('#' + prefix + 'PktServerMin').value = sv[0];
+  $('#' + prefix + 'PktServerMax').value = sv[1];
+  $('#' + prefix + 'PktClientMin').value = cl[0];
+  $('#' + prefix + 'PktClientMax').value = cl[1];
+}
+// 读两组包长并校验；不合法返回 null。
+function geckoPktRead(prefix){
+  const v = {
+    server_min: Number($('#' + prefix + 'PktServerMin').value),
+    server_max: Number($('#' + prefix + 'PktServerMax').value),
+    client_min: Number($('#' + prefix + 'PktClientMin').value),
+    client_max: Number($('#' + prefix + 'PktClientMax').value),
+  };
+  for(const k of Object.keys(v)) if(!Number.isInteger(v[k])) return null;
+  if(!(v.server_min > 0 && v.server_min <= v.server_max && v.server_max <= 2048)) return null;
+  if(!(v.client_min > 0 && v.client_min <= v.client_max && v.client_max <= 2048)) return null;
+  return v;
+}
 function hy2ObfsName(t){ return t === 'gecko' ? 'Gecko' : t === 'salamander' ? 'Salamander' : (t || ''); }
 function hopPart(r, i){ const p = String(r || '').split('-'); return p.length === 2 ? p[i] : ''; }
 
@@ -6832,6 +6885,12 @@ function initAdmin(){
   $('#ncRealityRegen').onclick = regenerateNcRealityKeypair;
   $('#ncRealityPriv').onchange = deriveNcRealityPub;
   $('#ncHop').onchange = () => { $('#ncHopRange').hidden = !$('#ncHop').checked; };
+  $('#ncObfs').onchange = () => {
+    const gecko = $('#ncObfs').value === 'gecko';
+    if($('#ncPktBox')) $('#ncPktBox').hidden = !gecko;
+    if(gecko) geckoPktFillRandom('nc');
+  };
+  if($('#ncPktRandom')) $('#ncPktRandom').onclick = () => geckoPktFillRandom('nc');
   $('#ncCancel').onclick = () => closeModal('nodecreate');
   $('#ncGo').onclick = async () => {
     const certDomain = $('#ncDomain').value || '';
@@ -6905,6 +6964,11 @@ function initAdmin(){
     }
     if($('#ncProto').value === 'hysteria2'){
       body.obfs = $('#ncObfs').value;
+      if(body.obfs === 'gecko'){
+        const pkt = geckoPktRead('nc');
+        if(!pkt) return toast('包长要填整数，0 < min ≤ max ≤ 2048', true);
+        Object.assign(body, pkt);
+      }
       const mq = masqRead('nc');
       if(!mq.ok) return toast(mq.error, true);
       if(mq.spec) body.masquerade = mq.spec;

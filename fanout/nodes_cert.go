@@ -381,6 +381,7 @@ func rebuildNodeLinkFile(oldNode *node, file string) (*node, error) {
 		direct = append(direct, buildNodeLinks(n, u, nil)...)
 	}
 	direct = carryCertLinkParams(oldLines, n, direct)
+	direct = ensureHy2ObfsLinkParams(n, direct)
 	all := append(append([]string{}, direct...), preserved...)
 	body := ""
 	if len(all) > 0 {

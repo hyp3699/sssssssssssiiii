@@ -384,6 +384,11 @@ func handleNodeHy2(w http.ResponseWriter, r *http.Request) {
 		MinPort  int    `json:"min_port"`
 		MaxPort  int    `json:"max_port"`
 		Password string `json:"password"`
+		// Gecko 包长两组（整组为 0 = 默认 512/1200，兼容老前端）
+		ServerMin int `json:"server_min"`
+		ServerMax int `json:"server_max"`
+		ClientMin int `json:"client_min"`
+		ClientMax int `json:"client_max"`
 	}
 	if !c.decode(&body) {
 		return
@@ -402,10 +407,11 @@ func handleNodeHy2(w http.ResponseWriter, r *http.Request) {
 		if typ == "" {
 			typ = "gecko"
 		}
-		password, err = setHy2Obfs(body.File, typ, body.Password)
+		password, err = setHy2Obfs(body.File, typ, body.Password,
+			hy2PktSizes{body.ServerMin, body.ServerMax, body.ClientMin, body.ClientMax})
 		recordOp("Hysteria2 混淆", body.File+" "+typ, err)
 	case "obfs_off":
-		_, err = setHy2Obfs(body.File, "", "")
+		_, err = setHy2Obfs(body.File, "", "", hy2PktSizes{})
 		recordOp("Hysteria2 混淆", body.File+" 关闭", err)
 	default:
 		c.fail(http.StatusBadRequest, "未知操作 %q", body.Action)
