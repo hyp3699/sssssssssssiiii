@@ -163,6 +163,15 @@ const indexTemplate = `<!DOCTYPE html>
     </div>
     <div id="warpnodes"></div>
 
+    <div class="bar" style="margin-top:22px">
+      <h2>Tsubasa 节点</h2>
+      <span class="count" id="tcount"></span>
+      <span class="spacer"></span>
+      <span id="tsubasaAddWrap"><input id="tsubasaPort" type="number" inputmode="numeric" value="20000" min="1024" max="65528" title="端口（占连续 8 个 UDP 端口）">
+      <button class="primary" id="tsubasaAdd">添加</button></span>
+    </div>
+    <div id="tsubasanode"></div>
+
   </section>
 
   <section class="pane" id="pane-subs">

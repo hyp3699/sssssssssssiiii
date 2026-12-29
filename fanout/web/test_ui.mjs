@@ -8155,3 +8155,55 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   Object.assign(ctx.srvData, savedSrvDataPin);
   ctx.closeModal('nodecreate');
 }
+
+// ---- Tsubasa 单节点栏（节点入站页，添加只有端口输入）----
+{
+  const webGoT = fs.readFileSync('web.go', 'utf8');
+  const adminSrcT = fs.readFileSync('web/admin.js', 'utf8');
+  assert(webGoT.includes('<h2>Tsubasa 节点</h2>') && webGoT.includes('id="tsubasanode"'),
+    '节点入站页有 Tsubasa 节点栏');
+  const barSeg = webGoT.slice(webGoT.indexOf('<h2>Tsubasa 节点</h2>'), webGoT.indexOf('id="tsubasanode"'));
+  assert((barSeg.match(/<input/g) || []).length === 1 && barSeg.includes('id="tsubasaPort"')
+    && barSeg.includes('value="20000"') && !barSeg.includes('<select')
+    && barSeg.includes('id="tsubasaAdd"'),
+    'Tsubasa 添加只有端口输入（默认 20000）+ 添加按钮，不用选别的');
+  assert(adminSrcT.includes("postJSON('/api/tsubasa/add', {port})"),
+    'Tsubasa 添加只提交端口，后端自动安装生成链接');
+  assert(adminSrcT.includes('配置、程序、端口放行一起删干净'),
+    'Tsubasa 删除确认文案写明配置、程序、端口放行一起删');
+  assert(adminSrcT.includes('tsubasa: SRV_STALE') && adminSrcT.includes('srvData.tsubasa'),
+    'Tsubasa 栏切子机走 srvData/srvStale 防串台');
+
+  ctx.renderTsubasa({node: null, orphan: false});
+  assert(el('#tsubasanode').innerHTML.includes('还没有 Tsubasa 节点'), 'Tsubasa 空状态');
+  assert(el('#tsubasaAddWrap').hidden === false, '没节点时显示端口输入+添加');
+
+  const tLink = 'tsubasa://abcdefghijklmnopqrstuvwxyz234567@203.0.113.9:20000?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa';
+  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', active: true,
+    tcp_listen: true, link: tLink, created_at: '2026-12-29 20:00:00'}});
+  const tHTML = el('#tsubasanode').innerHTML;
+  assert(tHTML.includes('运行中') && tHTML.includes('UDP 20000-20007') && tHTML.includes('TCP 20000')
+    && tHTML.includes('v313.43'), 'Tsubasa 卡片显示运行状态/端口段/版本');
+  assert(tHTML.includes('data-tact="link"') && tHTML.includes('data-tact="restart"')
+    && tHTML.includes('data-tact="log"') && tHTML.includes('data-tact="delete"'),
+    'Tsubasa 卡片有复制链接/重启/日志/删除按钮');
+  // 长链接只显示截断预览，完整链接只进 data-link（复制用），不全量渲染
+  assert(tHTML.includes('…（共 ' + tLink.length + ' 字符）')
+    && tHTML.includes('data-link="' + tLink.replace(/&/g, '&amp;') + '"')
+    && !tHTML.includes('<div class="sub">' + tLink + '</div>'),
+    'Tsubasa 链接截断预览 + 复制按钮，完整链接不全量渲染');
+  assert(el('#tsubasaAddWrap').hidden === true && el('#tcount').textContent === '1 个',
+    '已有 Tsubasa 节点时藏起添加（单节点，先删再加）');
+
+  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', active: false,
+    tcp_listen: false, link: '', created_at: ''}});
+  assert(el('#tsubasanode').innerHTML.includes('已停止')
+    && el('#tsubasanode').innerHTML.includes('读不到公网 IP'),
+    'Tsubasa 已停止/无公网 IP 时卡片明示，不给假链接');
+
+  ctx.renderTsubasa({node: null, orphan: true});
+  assert(el('#tsubasanode').innerHTML.includes('删除清理')
+    && el('#tsubasaAddWrap').hidden === true,
+    'Tsubasa 残留时显示删除清理并藏起添加');
+  ctx.renderTsubasa({node: null, orphan: false});
+}

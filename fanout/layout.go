@@ -59,6 +59,7 @@ type panelLayout struct {
 	WGPeersFile       string // WireGuard 入站 peer 身份（/etc/sing-box/wg-peers.json，0600，含私钥）
 	SelfStealFile     string // 偷自己伪装站状态（/etc/sing-box/selfsteal.json，0600，含网盘密码）
 	SelfStealDir      string // 偷自己伪装站数据目录（网盘文件与二进制）
+	TsubasaDir        string // tsubasa 单节点目录（/etc/sing-box/tsubasa，0700，含程序/配置/状态，删除时整目录删）
 	AcmeSh            string // acme.sh 路径
 	FanoutDir         string // /var/lib/fanout
 	SubServiceURL     string // 订阅服务地址（脚本写死 127.0.0.1:18080）
@@ -111,6 +112,7 @@ func panelPaths() panelLayout {
 		WGPeersFile:          filepath.Join(base, "wg-peers.json"),
 		SelfStealFile:        filepath.Join(base, "selfsteal.json"),
 		SelfStealDir:         filepath.Join(base, "selfsteal"),
+		TsubasaDir:           filepath.Join(base, "tsubasa"),
 		AcmeSh:               filepath.Join(homeDir(), ".acme.sh", "acme.sh"),
 		FanoutDir:            fanoutWorkDir(),
 		SubServiceURL:        "http://127.0.0.1:18080",

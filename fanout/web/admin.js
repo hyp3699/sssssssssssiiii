@@ -419,7 +419,7 @@ document.addEventListener('click', e => {
 });
 
 function loadPane(name){
-  if(name === 'nodes'){ loadNodes(); loadWarp(true); }
+  if(name === 'nodes'){ loadNodes(); loadWarp(true); loadTsubasa(true); }
   if(name === 'subs') loadSubs();
   if(name === 'infra') loadInfra();
   if(name === 'system'){ loadSystem(); }
@@ -450,7 +450,7 @@ var nodeCur = null;
 // 每份 per-VPS 缓存记着它是从哪台 VPS 读回来的。切 VPS 时整组标成 SRV_STALE，
 // 读回来之前按「没有数据」处理：绝不能拿上一台的入站 / 证书去建东西。
 var SRV_STALE = '\u0000srv';
-var srvData = {nodes: '', subs: '', infra: '', system: '', selfsteal: '', warp: ''};
+var srvData = {nodes: '', subs: '', infra: '', system: '', selfsteal: '', warp: '', tsubasa: ''};
 
 // 列表位置先放一句话，不要留着上一台的内容。
 function srvPaneMsg(id, text){
@@ -466,18 +466,20 @@ function srvDropCaches(){
   nodeCur = null;
   ssState = null;
   warpState = [];
+  tsubasaState = null;
   subsState = {subs: [], nodes: []};
   const cfCreds = (infraState && infraState.cfCreds) || {};
   infraState = {status: {}, sub_domain: '', sub_port: '', sites: [], certs: [], zones: [], cf: {}, cfCreds: cfCreds, autoRenew: {enabled: true}};
   sysState = null;
   xState = {users: [], servers: []};
-  srvData = {nodes: SRV_STALE, subs: SRV_STALE, infra: SRV_STALE, system: SRV_STALE, selfsteal: SRV_STALE, warp: SRV_STALE};
+  srvData = {nodes: SRV_STALE, subs: SRV_STALE, infra: SRV_STALE, system: SRV_STALE, selfsteal: SRV_STALE, warp: SRV_STALE, tsubasa: SRV_STALE};
   if(typeof srvClearView === 'function') srvClearView();
   if(tab === 'nodes'){
-    srvPaneMsg('nodes', '读取中…'); srvPaneMsg('quicknodes', '读取中…'); srvPaneMsg('warpnodes', '读取中…');
+    srvPaneMsg('nodes', '读取中…'); srvPaneMsg('quicknodes', '读取中…'); srvPaneMsg('warpnodes', '读取中…'); srvPaneMsg('tsubasanode', '读取中…');
     if($('#ncount')) $('#ncount').textContent = '';
     if($('#qcount')) $('#qcount').textContent = '';
     if($('#wcount')) $('#wcount').textContent = '';
+    if($('#tcount')) $('#tcount').textContent = '';
   }else if(tab === 'subs'){
     srvPaneMsg('subs', '读取中…');
     if($('#scount')) $('#scount').textContent = '';
@@ -5639,6 +5641,114 @@ function renderWarp(nodes){
   }
 }
 
+// ---- Tsubasa 单节点（外部服务程序 fanout-tsubasa，最多一个）----
+// 添加极简：栏里只有一个端口输入 + 添加按钮，点后后端自动下载官方程序、
+// 生成密码与链接。不进订阅，链接手动导入 Throne-tsubasa / TsuXray。
+// 子机切换照 WARP 栏：srvData.tsubasa / srvStale 防串台，请求带
+// X-Fanout-Server 由主面板转给子机，每台 VPS 各自一个。
+var tsubasaState = null; // {node: {...}|null, orphan: bool}
+
+async function loadTsubasa(quiet){
+  const gen = srvGen;
+  try{
+    const d = await api('/api/tsubasa');
+    if(srvStale(gen)) return;
+    srvData.tsubasa = srvCur;
+    renderTsubasa(d);
+    if(d.error && !quiet) toast(d.error, true);
+  }catch(e){ tsubasaFailed(String((e && e.message) || e), quiet); }
+}
+
+function tsubasaFailed(msg, quiet){
+  if(!quiet) toast(msg || '读取 Tsubasa 节点失败', true);
+  if(srvData.tsubasa !== SRV_STALE) return;
+  srvData.tsubasa = srvCur;
+  srvPaneMsg('tsubasanode', '读取失败：' + (msg || '读取 Tsubasa 节点失败'));
+  if($('#tcount')) $('#tcount').textContent = '';
+}
+
+function tsubasaCardHTML(n){
+  const ports = 'UDP ' + n.port + '-' + n.port_end + (n.tcp_listen ? ' · TCP ' + n.port : '');
+  const linkLine = n.link
+    ? '<div class="sub">' + esc(warpLinkPreview(n.link)) + '</div>'
+    : '<div class="sub">读不到公网 IP，链接生成不了</div>';
+  return '<div class="card lcard tsubasacard" data-link="' + esc(n.link || '') + '">'
+    + '<div class="top"><span class="name">tsubasa</span>'
+    + tag(n.active ? 'ok' : 'bad', n.active ? '运行中' : '已停止')
+    + tag('', 'v' + (n.version || ''))
+    + '<span class="tsubasaacts">'
+    + '<button type="button" class="icon" data-tact="link" title="复制链接">' + ICON.copy + '</button>'
+    + '<button type="button" data-tact="restart">重启</button>'
+    + '<button type="button" data-tact="log">日志</button>'
+    + '<button type="button" class="danger" data-tact="delete">删除</button>'
+    + '</span></div>'
+    + '<div class="sub">' + esc(ports) + (n.created_at ? ' · ' + esc(n.created_at) : '') + '</div>'
+    + linkLine
+    + '</div>';
+}
+
+function renderTsubasa(d){
+  tsubasaState = d || {node: null};
+  const box = $('#tsubasanode');
+  if(!box) return;
+  const n = tsubasaState.node;
+  if($('#tcount')) $('#tcount').textContent = n ? '1 个' : '';
+  // 单节点：已有节点（或残留待清理）时藏起端口输入+添加，先删再加。
+  const wrap = $('#tsubasaAddWrap');
+  if(wrap) wrap.hidden = !!(n || tsubasaState.orphan);
+  if(n){ box.innerHTML = tsubasaCardHTML(n); return; }
+  if(tsubasaState.orphan){
+    box.innerHTML = '<div class="card lcard tsubasacard"><div class="top">'
+      + '<span class="name">tsubasa 残留</span>' + tag('bad', '无状态记录')
+      + '<span class="tsubasaacts"><button type="button" class="danger" data-tact="delete">删除清理</button></span></div>'
+      + '<div class="sub">服务单元或目录还在，先删干净再添加</div></div>';
+    return;
+  }
+  box.innerHTML = '<div class="empty small">还没有 Tsubasa 节点</div>';
+}
+
+document.addEventListener('click', async e => {
+  const btn = e.target.closest && e.target.closest('[data-tact]');
+  if(!btn) return;
+  const act = btn.dataset.tact;
+  const gen = srvGen;
+  if(act === 'link'){
+    const card = btn.closest('[data-link]');
+    const link = card && card.dataset.link;
+    if(link) copy(link, 'Tsubasa 链接已复制');
+    else toast('还没有链接（读不到公网 IP）', true);
+    return;
+  }
+  if(act === 'log'){
+    $('#logtitle').textContent = '日志 · tsubasa';
+    $('#logtext').value = '读取中…';
+    openModal('logbox');
+    const d = await api('/api/tsubasa/log').catch(err => ({error: String((err && err.message) || err)}));
+    if(srvStale(gen)) return;
+    $('#logtext').value = d.log || d.error || '（空）';
+    $('#logcopy').onclick = () => copy($('#logtext').value);
+    return;
+  }
+  if(act === 'restart'){
+    const d = await withBusy(btn, () => postJSON('/api/tsubasa/restart', {}));
+    if(srvStale(gen)) return;
+    if(d.error) return toast(d.error, true);
+    toast('Tsubasa 已重启');
+    if(d.node) renderTsubasa({node: d.node});
+    else loadTsubasa(true);
+    return;
+  }
+  if(act === 'delete'){
+    if(!(await confirmBox('删除 Tsubasa 节点？配置、程序、端口放行一起删干净，链接立即失效。'))) return;
+    if(srvStale(gen)) return;
+    const d = await withBusy(btn, () => postJSON('/api/tsubasa/delete', {}));
+    if(srvStale(gen)) return;
+    if(d.error && !d.cleaned) return toast(d.error, true);
+    toast(d.error || 'Tsubasa 节点已删除干净', !!d.error);
+    loadTsubasa(true);
+  }
+});
+
 // WARP 订阅小窗（v1.7.87）：顶部「VPN Gate / WARP端点」两组独立订阅切换，
 // 每组单页完成——开关、域名、状态与链接、用法说明。不再勾选面板节点或地区，
 // 固定包含 WARP 直连 + 全部 VPN Gate 出口 / 当前节点对应端点池。
@@ -6478,6 +6588,18 @@ function initAdmin(){
 
   $('#nodeNew').onclick = openNodeCreate;
   loadWarp(true);
+  loadTsubasa(true);
+  if($('#tsubasaAdd')) $('#tsubasaAdd').onclick = async e => {
+    const port = parseInt(($('#tsubasaPort') || {}).value, 10);
+    if(!port || port < 1024 || port > 65528) return toast('端口要在 1024-65528 之间（占连续 8 个 UDP 端口）', true);
+    const gen = srvGen;
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/tsubasa/add', {port}));
+    if(srvStale(gen)) return;
+    if(d.error) return toast(d.error, true);
+    toast('Tsubasa 节点已添加，链接已生成');
+    if(d.node) renderTsubasa({node: d.node});
+    else loadTsubasa(true);
+  };
   if($('#ncSelfSteal')) $('#ncSelfSteal').onchange = syncNcSelfSteal;
   // 点遮罩关弹窗也清 license/token/secret 残留（data-close 与 Esc 在文件上方已处理）。
   ['warpbox', 'warpztbox', 'warpmanage'].forEach(id => {

@@ -113,6 +113,7 @@ func setupPanel(t *testing.T) (panelLayout, *fakeExec) {
 		WGPeersFile:          filepath.Join(dir, "wg-peers.json"),
 		SelfStealFile:        filepath.Join(dir, "selfsteal.json"),
 		SelfStealDir:         filepath.Join(dir, "selfsteal"),
+		TsubasaDir:           filepath.Join(dir, "tsubasa"),
 		AcmeSh:               filepath.Join(dir, ".acme.sh", "acme.sh"),
 		FanoutDir:            dir,
 		SubServiceURL:        "http://127.0.0.1:18080",

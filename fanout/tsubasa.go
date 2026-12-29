@@ -1,0 +1,693 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Tsubasa 单节点（外部服务程序管理）。
+//
+// tsubasa（AFK-in-RL/tsubasa，PolyForm Noncommercial）不嵌代码进面板：
+// 添加节点时运行时下载官方 release 二进制（钉版本 + SHA256SUMS 校验），
+// 只装 tsubasa-tun，以独立 systemd 单元 fanout-tsubasa 运行，sing-box
+// 内核不参与。单节点限制：最多一个，已有再添加报错先删除。删除连配置、
+// 程序、端口放行一起删干净（huang 2026-12-29 口径）。
+//
+// 不进订阅（客户端支持面窄，Throne-tsubasa / TsuXray 手动导入链接即可）；
+// 设备连接数量 / 地区限制不提供入口——UDP 外部程序 sing-box 内核管不到，
+// 端口层地区限制用户可在端口管理里对该端口自行设置，卡片不加假按钮。
+//
+// 子机：/api/tsubasa 与其它 /api/ 一样带 X-Fanout-Server 时由主面板转给
+// 子机 agent 执行（servers.go serverProxy），每台 VPS 各自一个节点，
+// 前端按 srvData.tsubasa / srvStale 防串台（照 WARP 栏形态）。
+const (
+	tsubasaVersion     = "313.43" // 钉版本（2026-12-28 发布，兼容 310/312/313 客户端）
+	tsubasaUnit        = "fanout-tsubasa"
+	tsubasaDefaultPort = 20000
+	tsubasaPortSpan    = 8 // UDP 段 port..port+7（-listen :port-port+7）
+)
+
+// tsubasaReleaseBase 是官方 release 下载基址（单测注入 httptest 假包）。
+var tsubasaReleaseBase = "https://github.com/AFK-in-RL/tsubasa/releases/download/v" + tsubasaVersion
+
+// tsubasaPortInUse 给端口占用探测留注入点（单测不真绑端口）。
+var tsubasaPortInUse = portInUse
+
+// tsubasaStartWait 是 enable --now 后等服务真正起来的宽限（单测置 0）。
+var tsubasaStartWait = 600 * time.Millisecond
+
+var tsubasaMu sync.Mutex
+
+// tsubasaState 是单节点的持久状态（/etc/sing-box/tsubasa/state.json，0600，含密码）。
+type tsubasaState struct {
+	Port      int      `json:"port"`
+	Password  string   `json:"password"`
+	Version   string   `json:"version"`
+	TCPListen bool     `json:"tcp_listen"`       // 二进制支持 -tcp-listen 才开 TCP 放行
+	Opened    []string `json:"opened,omitempty"` // 本次添加实际放行的 "udp:20000" 列表，删除时只关这些
+	CreatedAt string   `json:"created_at"`
+}
+
+func tsubasaDir() string {
+	lp := panelPaths()
+	if lp.TsubasaDir != "" {
+		return lp.TsubasaDir
+	}
+	return filepath.Join(filepath.Dir(lp.ConfDir), "tsubasa")
+}
+
+func tsubasaStatePath() string { return filepath.Join(tsubasaDir(), "state.json") }
+func tsubasaBinPath() string   { return filepath.Join(tsubasaDir(), "tsubasa-tun") }
+func tsubasaEnvPath() string   { return filepath.Join(tsubasaDir(), "tsubasa.env") }
+func tsubasaUnitPath() string {
+	return filepath.Join(panelPaths().QuickUnitDir, tsubasaUnit+".service")
+}
+
+// loadTsubasaState 读状态：文件不存在返回 (nil, nil)；损坏返回错误
+// （删除流程对损坏状态按残留清理，不因此卡死）。
+func loadTsubasaState() (*tsubasaState, error) {
+	blob, err := os.ReadFile(tsubasaStatePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var st tsubasaState
+	if err := json.Unmarshal(blob, &st); err != nil {
+		return nil, fmt.Errorf("tsubasa 状态文件损坏: %w", err)
+	}
+	if st.Port <= 0 || st.Password == "" {
+		return nil, fmt.Errorf("tsubasa 状态文件不完整（缺端口或密码）")
+	}
+	return &st, nil
+}
+
+func saveTsubasaState(st *tsubasaState) error {
+	blob, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(tsubasaDir(), 0700); err != nil {
+		return err
+	}
+	return writeFileAtomic(tsubasaStatePath(), append(blob, '\n'), 0600)
+}
+
+// tsubasaLink 按官方 subscribe.go + s.sh 口径拼链接，参数顺序逐字固定：
+// tsubasa://<urlencode密码>@<公网IP>:<port>?x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa
+// 读不到公网 IP 返回空串，界面提示而不是给一条假链接。
+func tsubasaLink(st *tsubasaState) string {
+	host := hostPublicIP()
+	if host == "" || st == nil {
+		return ""
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	u := url.URL{
+		Scheme:   "tsubasa",
+		User:     url.User(st.Password),
+		Host:     host + ":" + strconv.Itoa(st.Port),
+		RawQuery: "x-transport=auto&obfs=tls&fec=1&cc=0&streams=1&hop=10m",
+		Fragment: "tsubasa",
+	}
+	return u.String()
+}
+
+func tsubasaUnitActive() bool {
+	if !hasCmd("systemctl") {
+		return false
+	}
+	out, err := adminExec("systemctl", "is-active", tsubasaUnit)
+	return err == nil && strings.TrimSpace(out) == "active"
+}
+
+// tsubasaView 是给界面的节点卡数据（链接含密码，响应带 no-store）。
+func tsubasaView(st *tsubasaState) map[string]any {
+	return map[string]any{
+		"port":       st.Port,
+		"port_end":   st.Port + tsubasaPortSpan - 1,
+		"version":    st.Version,
+		"active":     tsubasaUnitActive(),
+		"tcp_listen": st.TCPListen,
+		"link":       tsubasaLink(st),
+		"created_at": st.CreatedAt,
+	}
+}
+
+// tsubasaOrphan 判断有没有无状态记录的残留（崩溃/手删状态后剩下的
+// 单元或目录）：添加前要先删干净，界面给「删除清理」入口。
+func tsubasaOrphan() bool {
+	return pathExists(tsubasaUnitPath()) || pathExists(tsubasaDir())
+}
+
+// ---- 添加 ----
+
+func tsubasaArch() (string, error) {
+	switch machineArch() {
+	case "x86_64", "amd64":
+		return "amd64", nil
+	case "aarch64", "arm64":
+		return "arm64", nil
+	default:
+		return "", fmt.Errorf("不支持的架构：%s（tsubasa 官方包只有 amd64/arm64）", machineArch())
+	}
+}
+
+// tsubasaSHAFromSums 从 SHA256SUMS 文本里取资产的校验和。官方格式
+// "<sha256>  <文件名>"，文件名可能带 ./ 或目录前缀，按 basename 匹配。
+func tsubasaSHAFromSums(blob []byte, asset string) (string, error) {
+	for _, line := range strings.Split(string(blob), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if filepath.Base(name) == asset {
+			return fields[0], nil
+		}
+	}
+	return "", fmt.Errorf("校验文件里没有 %s", asset)
+}
+
+// tsubasaInstallBinary 下载官方包、核对 SHA256SUMS、只解出 tsubasa-tun
+// 装到 tsubasaDir。下载失败与校验失败分开报错，校验不过绝不解压安装。
+func tsubasaInstallBinary() error {
+	arch, err := tsubasaArch()
+	if err != nil {
+		return err
+	}
+	asset := fmt.Sprintf("tsubasa-%s-linux-%s.tar.gz", tsubasaVersion, arch)
+	tmp, err := os.MkdirTemp("", "tsubasa-dl-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	tarball := filepath.Join(tmp, asset)
+	if err := downloadFile(tsubasaReleaseBase+"/"+asset, tarball); err != nil {
+		return fmt.Errorf("下载 tsubasa 程序失败（%s）: %w", asset, err)
+	}
+	sumsPath := filepath.Join(tmp, "SHA256SUMS-"+tsubasaVersion)
+	if err := downloadFile(tsubasaReleaseBase+"/SHA256SUMS-"+tsubasaVersion, sumsPath); err != nil {
+		return fmt.Errorf("下载 tsubasa 校验文件失败: %w", err)
+	}
+	sums, err := os.ReadFile(sumsPath)
+	if err != nil {
+		return err
+	}
+	want, err := tsubasaSHAFromSums(sums, asset)
+	if err != nil {
+		return fmt.Errorf("tsubasa 校验失败: %w，拒绝安装", err)
+	}
+	got, err := sha256File(tarball)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(want, got) {
+		return fmt.Errorf("tsubasa 校验失败: %s 的 SHA256 与官方 SHA256SUMS 对不上，包可能损坏，拒绝安装", asset)
+	}
+	if err := os.MkdirAll(tsubasaDir(), 0700); err != nil {
+		return err
+	}
+	staged := tsubasaBinPath() + ".new"
+	if err := extractBinary(tarball, "tsubasa-tun", staged); err != nil {
+		return fmt.Errorf("解压 tsubasa 程序失败: %w", err)
+	}
+	if err := os.Chmod(staged, 0755); err != nil {
+		_ = os.Remove(staged)
+		return err
+	}
+	if err := os.Rename(staged, tsubasaBinPath()); err != nil {
+		_ = os.Remove(staged)
+		return err
+	}
+	return nil
+}
+
+// tsubasaProbeTCPListen 跑 binary -h 探测是否支持 -tcp-listen（新版 flag）：
+// 含才在单元里加并放行 TCP，不含就只开 UDP 段，不依赖它。
+func tsubasaProbeTCPListen() bool {
+	out, _ := adminExec(tsubasaBinPath(), "-h")
+	return strings.Contains(out, "tcp-listen")
+}
+
+func tsubasaUnitContent(st *tsubasaState) string {
+	exec := fmt.Sprintf("%s -mode server -listen :%d-%d -tun-addr 10.9.0.1/24,fd09::1/64 -gateway",
+		tsubasaBinPath(), st.Port, st.Port+tsubasaPortSpan-1)
+	if st.TCPListen {
+		exec += fmt.Sprintf(" -tcp-listen :%d", st.Port)
+	}
+	exec += " -multi -fec -obfs -streams"
+	// 需要 root 建 TUN + gateway NAT：单元以 root 跑，不假装降权，
+	// 不加 NoNewPrivileges（会挡 TUN/NAT）；只加不挡网络的加固。
+	return fmt.Sprintf(`[Unit]
+Description=fanout tsubasa node (tsubasa-tun)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%s
+ExecStart=%s
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+`, tsubasaEnvPath(), exec)
+}
+
+// tsubasaCheckPort 校验端口段：范围、与现有入站配置、与当前监听冲突。
+func tsubasaCheckPort(port int) error {
+	if port < 1024 || port > 65535-tsubasaPortSpan+1 {
+		return fmt.Errorf("端口要在 1024-%d 之间（要占连续 %d 个 UDP 端口）", 65535-tsubasaPortSpan+1, tsubasaPortSpan)
+	}
+	used := configuredPorts()
+	for p := port; p < port+tsubasaPortSpan; p++ {
+		if used[p] {
+			return fmt.Errorf("端口 %d 已被现有节点入站占用，换一个端口", p)
+		}
+		if tsubasaPortInUse(p, "udp") {
+			return fmt.Errorf("UDP 端口 %d 已被占用，换一个端口", p)
+		}
+	}
+	if tsubasaPortInUse(port, "tcp") {
+		return fmt.Errorf("TCP 端口 %d 已被占用，换一个端口", port)
+	}
+	return nil
+}
+
+// tsubasaOpenPorts 放行 UDP 段（+ TCP，如支持）。放行前已存在的规则
+// 不记进 opened：删除/回滚只关自己放行的，不误删用户同端口的放行。
+func tsubasaOpenPorts(st *tsubasaState) error {
+	chain := nftChain("inet filter script_input")
+	open := func(port int, proto string) error {
+		wasOpen := nftPortOpen(chain, port, proto)
+		if err := allowPort(port, proto); err != nil {
+			return fmt.Errorf("放行 %s 端口 %d 失败: %w", strings.ToUpper(proto), port, err)
+		}
+		if !wasOpen {
+			st.Opened = append(st.Opened, proto+":"+strconv.Itoa(port))
+		}
+		return nil
+	}
+	for p := st.Port; p < st.Port+tsubasaPortSpan; p++ {
+		if err := open(p, "udp"); err != nil {
+			return err
+		}
+	}
+	if st.TCPListen {
+		if err := open(st.Port, "tcp"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tsubasaCloseOpened 关掉 opened 里记录的放行（删除/回滚共用）。
+// 只删 spec 恰好是 "<proto> dport <port>" 的普通 accept 规则：
+// 同端口的 IP 限制 / 地区限制规则 spec 更长，不会被误删
+// （purgePortRules 删该端口全部规则，这里不能用）。
+// 返回逐项失败列表；删了规则就 saveNftRules 持久化。
+func tsubasaCloseOpened(opened []string) []string {
+	if len(opened) == 0 {
+		return nil
+	}
+	if !haveCmd("nft") {
+		return []string{"没有 nft 命令，端口放行没关掉"}
+	}
+	want := map[string]bool{}
+	for _, o := range opened {
+		want[o] = true
+	}
+	var failed []string
+	deleted := 0
+	for _, chain := range []string{"script_input", "input"} {
+		out, err := adminExec("nft", "-a", "list", "chain", "inet", "filter", chain)
+		if err != nil {
+			continue // 链不存在就没有规则可删
+		}
+		for _, line := range strings.Split(out, "\n") {
+			port, proto, _, spec, ok := parseAcceptRule(line)
+			if !ok || spec != proto+" dport "+strconv.Itoa(port) {
+				continue
+			}
+			if !want[proto+":"+strconv.Itoa(port)] {
+				continue
+			}
+			h := ruleHandle(line)
+			if h == "" {
+				continue
+			}
+			if _, err := adminExec("nft", "delete", "rule", "inet", "filter", chain, "handle", h); err != nil {
+				failed = append(failed, fmt.Sprintf("删除 %s 端口 %d 放行规则失败", strings.ToUpper(proto), port))
+				continue
+			}
+			deleted++
+		}
+	}
+	if deleted > 0 {
+		if err := saveNftRules(); err != nil {
+			failed = append(failed, "端口放行已关但保存 nft 规则失败（重启后可能复活）: "+err.Error())
+		}
+	}
+	return failed
+}
+
+// tsubasaRollback 添加失败全回滚：停服务、删单元、关已放行端口、
+// 删整个 tsubasa 目录（程序/配置/状态），不留残留。
+func tsubasaRollback(st *tsubasaState) {
+	if hasCmd("systemctl") {
+		_, _ = adminExec("systemctl", "disable", "--now", tsubasaUnit)
+	}
+	_ = os.Remove(tsubasaUnitPath())
+	if hasCmd("systemctl") {
+		_, _ = adminExec("systemctl", "daemon-reload")
+	}
+	_ = tsubasaCloseOpened(st.Opened)
+	_ = os.RemoveAll(tsubasaDir())
+}
+
+// tsubasaAdd 添加单节点全流程：生成密码 → 下载校验装程序 → 写环境文件
+// 与单元 → enable --now → 放行端口 → 状态落盘。任一步失败全回滚。
+func tsubasaAdd(port int) (*tsubasaState, error) {
+	tsubasaMu.Lock()
+	defer tsubasaMu.Unlock()
+	if port == 0 {
+		port = tsubasaDefaultPort
+	}
+	existing, err := loadTsubasaState()
+	if err != nil {
+		return nil, fmt.Errorf("%v，先删除清理再添加", err)
+	}
+	if existing != nil {
+		return nil, fmt.Errorf("已有 tsubasa 节点（端口 %d），最多一个，先删除再添加", existing.Port)
+	}
+	if tsubasaOrphan() {
+		return nil, fmt.Errorf("有 tsubasa 残留（单元或目录还在但没状态记录），先点删除清理再添加")
+	}
+	if !hasCmd("systemctl") {
+		return nil, fmt.Errorf("本机没有 systemd，tsubasa 服务需要 systemd 托管")
+	}
+	if !haveCmd("nft") {
+		return nil, fmt.Errorf("没有 nft 命令，无法放行 tsubasa 端口")
+	}
+	if err := tsubasaCheckPort(port); err != nil {
+		return nil, err
+	}
+	password, err := randomCredString(32)
+	if err != nil {
+		return nil, err
+	}
+	st := &tsubasaState{
+		Port:      port,
+		Password:  password,
+		Version:   tsubasaVersion,
+		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
+	}
+	fail := func(err error) (*tsubasaState, error) {
+		tsubasaRollback(st)
+		recordOp("添加 tsubasa 节点", fmt.Sprintf("端口 %d", port), err)
+		return nil, err
+	}
+	if err := tsubasaInstallBinary(); err != nil {
+		return fail(err)
+	}
+	st.TCPListen = tsubasaProbeTCPListen()
+	if err := os.MkdirAll(tsubasaDir(), 0700); err != nil {
+		return fail(err)
+	}
+	if err := writeFileAtomic(tsubasaEnvPath(), []byte("TSUBASA_PASSWORD="+password+"\n"), 0600); err != nil {
+		return fail(fmt.Errorf("写 tsubasa 配置失败: %w", err))
+	}
+	if err := os.MkdirAll(panelPaths().QuickUnitDir, 0755); err != nil {
+		return fail(err)
+	}
+	if err := writeFileAtomic(tsubasaUnitPath(), []byte(tsubasaUnitContent(st)), 0644); err != nil {
+		return fail(fmt.Errorf("写 tsubasa 服务单元失败: %w", err))
+	}
+	if out, err := adminExec("systemctl", "daemon-reload"); err != nil {
+		return fail(fmt.Errorf("systemctl daemon-reload 失败: %s", trimOut(out)))
+	}
+	if out, err := adminExec("systemctl", "enable", "--now", tsubasaUnit); err != nil {
+		return fail(fmt.Errorf("tsubasa 服务启动失败: %s", trimOut(out)))
+	}
+	if tsubasaStartWait > 0 {
+		time.Sleep(tsubasaStartWait)
+	}
+	if !tsubasaUnitActive() {
+		tail := tsubasaJournalTail(20)
+		if tail != "" {
+			return fail(fmt.Errorf("tsubasa 服务启动失败（起来后马上退出了），日志：%s", tail))
+		}
+		return fail(fmt.Errorf("tsubasa 服务启动失败（起来后马上退出了）"))
+	}
+	if err := tsubasaOpenPorts(st); err != nil {
+		return fail(err)
+	}
+	if err := saveTsubasaState(st); err != nil {
+		return fail(fmt.Errorf("保存 tsubasa 状态失败: %w", err))
+	}
+	recordOp("添加 tsubasa 节点", fmt.Sprintf("端口 %d-%d", port, port+tsubasaPortSpan-1), nil)
+	return st, nil
+}
+
+// ---- 删除（删干净） ----
+
+var tsubasaListenRe = regexp.MustCompile(`-listen\s+:(\d+)-(\d+)`)
+
+// tsubasaOrphanOpened 状态记录没了时，从单元文件反推端口段要关的放行
+// （UDP 段 + TCP）。只删普通 accept 规则（见 tsubasaCloseOpened），
+// 同端口的 IP/地区限制规则不动。
+func tsubasaOrphanOpened() []string {
+	blob, err := os.ReadFile(tsubasaUnitPath())
+	if err != nil {
+		return nil
+	}
+	m := tsubasaListenRe.FindSubmatch(blob)
+	if m == nil {
+		return nil
+	}
+	lo, _ := strconv.Atoi(string(m[1]))
+	hi, _ := strconv.Atoi(string(m[2]))
+	if lo <= 0 || hi < lo || hi-lo >= 64 {
+		return nil
+	}
+	var opened []string
+	for p := lo; p <= hi; p++ {
+		opened = append(opened, "udp:"+strconv.Itoa(p))
+	}
+	opened = append(opened, "tcp:"+strconv.Itoa(lo))
+	return opened
+}
+
+// tsubasaDelete 删除节点并删干净：停+disable 服务、删单元并
+// daemon-reload、关端口放行（UDP 段+TCP 并持久化）、删整个 tsubasa
+// 目录（程序二进制、配置/环境文件、状态记录都在里面）。
+// 任一步失败逐项记下但继续清其余项，最后回报清了哪些/哪些失败。
+func tsubasaDelete() (cleaned, failed []string, err error) {
+	tsubasaMu.Lock()
+	defer tsubasaMu.Unlock()
+	st, stateErr := loadTsubasaState()
+	if st == nil && !tsubasaOrphan() {
+		return nil, nil, fmt.Errorf("还没有 tsubasa 节点")
+	}
+	opened := []string(nil)
+	if st != nil {
+		opened = st.Opened
+	} else {
+		opened = tsubasaOrphanOpened()
+		if stateErr != nil {
+			cleaned = append(cleaned, "状态记录损坏，按残留清理")
+		}
+	}
+	// 1. 停 + disable 服务
+	if hasCmd("systemctl") {
+		out, derr := adminExec("systemctl", "disable", "--now", tsubasaUnit)
+		if derr != nil && !strings.Contains(out, "not loaded") && !strings.Contains(out, "No such file") {
+			failed = append(failed, "停止 tsubasa 服务失败: "+trimOut(out))
+		} else {
+			cleaned = append(cleaned, "服务已停止并禁用")
+		}
+	} else if pathExists(tsubasaUnitPath()) {
+		failed = append(failed, "本机没有 systemctl，服务没停（单元文件照删）")
+	}
+	// 2. 删单元 + daemon-reload
+	if rerr := os.Remove(tsubasaUnitPath()); rerr != nil && !os.IsNotExist(rerr) {
+		failed = append(failed, "删除服务单元失败: "+rerr.Error())
+	} else {
+		cleaned = append(cleaned, "服务单元已删除")
+	}
+	if hasCmd("systemctl") {
+		if out, derr := adminExec("systemctl", "daemon-reload"); derr != nil {
+			failed = append(failed, "systemctl daemon-reload 失败: "+trimOut(out))
+		}
+	}
+	// 3. 关端口放行（UDP 段 + TCP，持久化）
+	if len(opened) > 0 {
+		if cf := tsubasaCloseOpened(opened); len(cf) > 0 {
+			failed = append(failed, cf...)
+		} else {
+			cleaned = append(cleaned, "端口放行已关闭")
+		}
+	}
+	// 4. 删整个 tsubasa 目录：程序二进制、配置/环境文件、状态记录
+	if rerr := os.RemoveAll(tsubasaDir()); rerr != nil {
+		failed = append(failed, "删除 tsubasa 目录（程序/配置/状态）失败: "+rerr.Error())
+	} else if pathExists(tsubasaDir()) {
+		failed = append(failed, "tsubasa 目录还在，没删干净: "+tsubasaDir())
+	} else {
+		cleaned = append(cleaned, "程序、配置与状态已删除")
+	}
+	var opErr error
+	if len(failed) > 0 {
+		opErr = fmt.Errorf("部分没清干净：%s", strings.Join(failed, "；"))
+	}
+	recordOp("删除 tsubasa 节点", strings.Join(cleaned, "、"), opErr)
+	return cleaned, failed, nil
+}
+
+// ---- 重启 / 日志 ----
+
+func tsubasaRestart() error {
+	tsubasaMu.Lock()
+	defer tsubasaMu.Unlock()
+	st, err := loadTsubasaState()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return fmt.Errorf("还没有 tsubasa 节点")
+	}
+	if out, err := adminExec("systemctl", "restart", tsubasaUnit); err != nil {
+		return fmt.Errorf("重启 tsubasa 服务失败: %s", trimOut(out))
+	}
+	if tsubasaStartWait > 0 {
+		time.Sleep(tsubasaStartWait)
+	}
+	if !tsubasaUnitActive() {
+		if tail := tsubasaJournalTail(20); tail != "" {
+			return fmt.Errorf("tsubasa 服务重启后没起来，日志：%s", tail)
+		}
+		return fmt.Errorf("tsubasa 服务重启后没起来")
+	}
+	recordOp("重启 tsubasa 节点", fmt.Sprintf("端口 %d", st.Port), nil)
+	return nil
+}
+
+func tsubasaJournalTail(lines int) string {
+	if !hasCmd("journalctl") {
+		return ""
+	}
+	out, err := adminExec("journalctl", "-u", tsubasaUnit, "-n", strconv.Itoa(lines), "--no-pager")
+	if err != nil {
+		return ""
+	}
+	return trimOut(out)
+}
+
+// ---- API ----
+
+func handleTsubasaGet(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodGet) {
+		return
+	}
+	warpNoStore(w) // 链接含密码
+	st, err := loadTsubasaState()
+	if err != nil {
+		c.ok(map[string]any{"node": nil, "orphan": true, "error": err.Error() + "，点删除清理"})
+		return
+	}
+	if st == nil {
+		c.ok(map[string]any{"node": nil, "orphan": tsubasaOrphan()})
+		return
+	}
+	c.ok(map[string]any{"node": tsubasaView(st)})
+}
+
+type tsubasaAddReq struct {
+	Port int `json:"port"`
+}
+
+func handleTsubasaAdd(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	var req tsubasaAddReq
+	if r.ContentLength > 0 && !c.decode(&req) {
+		return
+	}
+	warpNoStore(w)
+	st, err := tsubasaAdd(req.Port)
+	if err != nil {
+		c.fail(http.StatusOK, "%s", err.Error())
+		return
+	}
+	c.ok(map[string]any{"node": tsubasaView(st)})
+}
+
+func handleTsubasaDelete(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	cleaned, failed, err := tsubasaDelete()
+	if err != nil {
+		c.fail(http.StatusOK, "%s", err.Error())
+		return
+	}
+	resp := map[string]any{"ok": len(failed) == 0, "cleaned": cleaned, "failed": failed}
+	if len(failed) > 0 {
+		resp["error"] = "已尽量清理，但部分失败：" + strings.Join(failed, "；")
+	}
+	c.ok(resp)
+}
+
+func handleTsubasaRestart(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	warpNoStore(w)
+	if err := tsubasaRestart(); err != nil {
+		c.fail(http.StatusOK, "%s", err.Error())
+		return
+	}
+	st, _ := loadTsubasaState()
+	if st != nil {
+		c.ok(map[string]any{"node": tsubasaView(st)})
+		return
+	}
+	c.ok(nil)
+}
+
+func handleTsubasaLog(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodGet) {
+		return
+	}
+	if !hasCmd("journalctl") {
+		c.fail(http.StatusOK, "本机没有 journalctl，看不了 tsubasa 日志")
+		return
+	}
+	out, err := adminExec("journalctl", "-u", tsubasaUnit, "-n", "160", "--no-pager")
+	if err != nil && strings.TrimSpace(out) == "" {
+		c.fail(http.StatusOK, "读取 tsubasa 日志失败: %s", trimOut(err.Error()))
+		return
+	}
+	c.ok(map[string]any{"log": trimOut(out)})
+}

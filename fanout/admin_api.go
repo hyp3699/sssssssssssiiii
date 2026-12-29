@@ -232,6 +232,12 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/warp/vpngate-sub/reset-token", handleVPNGateSubResetToken)
 	mux.HandleFunc("/api/warp/vpngate-sub/config", handleVPNGateSubConfig)
 	mux.HandleFunc("/api/warp/vpngate-sub/delete", handleVPNGateSubDelete)
+	// Tsubasa 单节点（外部服务程序 fanout-tsubasa，最多一个，不进订阅）
+	mux.HandleFunc("/api/tsubasa", handleTsubasaGet)
+	mux.HandleFunc("/api/tsubasa/add", handleTsubasaAdd)
+	mux.HandleFunc("/api/tsubasa/delete", handleTsubasaDelete)
+	mux.HandleFunc("/api/tsubasa/restart", handleTsubasaRestart)
+	mux.HandleFunc("/api/tsubasa/log", handleTsubasaLog)
 	// Reality 偷自己伪装站（测速/File Browser/Cloudreve 三选一）
 	mux.HandleFunc("/api/selfsteal", handleSelfSteal)
 	mux.HandleFunc("/api/selfsteal/enable", handleSelfStealEnable)
