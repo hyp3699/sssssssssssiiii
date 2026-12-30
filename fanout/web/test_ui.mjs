@@ -8252,6 +8252,22 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(tHTML.includes('data-tact="link">链接</button>') && tHTML.includes('data-tact="restart"')
     && tHTML.includes('data-tact="log"') && tHTML.includes('data-tact="delete"'),
     'Tsubasa 卡片有链接/重启/日志/删除按钮（复制按钮已改链接）');
+  // 卡片三行结构：标题行只有名称/状态/更新按钮，操作按钮在元信息之后的
+  // 独立按钮行（标题行塞满按钮曾把 tsubasa 挤成竖排单字母）
+  const tTop = tHTML.slice(tHTML.indexOf('<div class="top">'), tHTML.indexOf('</div>'));
+  assert(tTop.includes('<span class="name">tsubasa</span>') && tTop.includes('运行中')
+    && tTop.includes('data-tact="update"') && !tTop.includes('data-tact="link"')
+    && !tTop.includes('data-tact="delete"'),
+    'Tsubasa 标题行只有名称/状态/更新按钮，操作按钮不在标题行');
+  assert(tHTML.indexOf('UDP 20000-20007') < tHTML.indexOf('class="tsubasaacts"')
+    && tHTML.indexOf('class="tsubasaacts"') < tHTML.indexOf('data-tact="link"'),
+    'Tsubasa 元信息在操作按钮行之前（三行结构）');
+  const cssSrcT = fs.readFileSync('web/admin.css', 'utf8');
+  assert(cssSrcT.includes('.card.tsubasacard .top{gap:6px;flex-wrap:wrap')
+    && cssSrcT.includes('.card.tsubasacard .name{flex:none;white-space:nowrap;overflow-wrap:normal}')
+    && cssSrcT.includes('.card.tsubasacard .tsubasaacts{display:flex')
+    && cssSrcT.includes('flex-wrap:wrap;margin-top:9px}'),
+    'Tsubasa 标题不收缩不逐字换行、按钮行窄屏自动换行（CSS）');
   assert(adminSrcT.includes("linkCardHTML(n.link_ipv4, 'IPv4')")
     && adminSrcT.includes("linkCardHTML(n.link_ipv6, 'IPv6')")
     && adminSrcT.includes("openModal('linkbox')"),
@@ -8262,11 +8278,10 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     && tCards.includes('[2001:db8::1]:20000')
     && (tCards.match(/data-copy=/g) || []).length === 2,
     'Tsubasa 链接弹窗 IPv4/IPv6 两条、v6 方括号、各自复制按钮');
-  // 长链接只显示截断预览，完整链接只进 data-link（复制用），不全量渲染
-  assert(tHTML.includes('…（共 ' + tLink.length + ' 字符）')
-    && tHTML.includes('data-link="' + tLink.replace(/&/g, '&amp;') + '"')
-    && !tHTML.includes('<div class="sub">' + tLink + '</div>'),
-    'Tsubasa 链接截断预览 + 复制按钮，完整链接不全量渲染');
+  // 卡片不显示节点连接串/链接预览（huang 2026-12-30），链接只走弹窗
+  assert(!tHTML.includes('tsubasa://') && !tHTML.includes('data-link=')
+    && !tHTML.includes('字符）'),
+    'Tsubasa 卡片不显示连接串/链接预览，只留链接按钮弹窗');
   assert(el('#tsubasaAddWrap').hidden === true && el('#tcount').textContent === '1 个',
     '已有 Tsubasa 节点时藏起添加（单节点，先删再加）');
 

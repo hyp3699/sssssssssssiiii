@@ -5722,31 +5722,34 @@ function tsubasaFailed(msg, quiet){
 
 function tsubasaCardHTML(n){
   const ports = 'UDP ' + n.port + '-' + n.port_end + (n.tcp_listen ? ' · TCP ' + n.port : '');
-  const linkLine = n.link
-    ? '<div class="sub">' + esc(warpLinkPreview(n.link)) + '</div>'
-    : '<div class="sub">读不到公网 IP，链接生成不了</div>';
+  // 卡片不显示节点连接串/链接预览（huang 2026-12-30），链接只走「链接」弹窗；
+  // 读不到公网 IP 时保留一句提示，免得点链接弹窗才发现是空的。
+  const linkLine = n.link ? '' : '<div class="sub">读不到公网 IP，链接生成不了</div>';
   // 旧版程序（如 313.43）：提示有新版，点版本号按钮直接更新（节点不变）。
   // 老版子机不返 outdated/latest_version，不显示这行。
   const oldLine = n.outdated
     ? '<div class="sub">运行的是旧版 v' + esc(n.version || '') + '，最新 v' + esc(n.latest_version || '')
       + '（官方安全修复）：点版本号按钮更新，节点端口/密码/链接不变</div>'
     : '';
-  return '<div class="card lcard tsubasacard" data-link="' + esc(n.link || '') + '">'
+  // 卡片三行（对齐 vless/WARP 卡片）：标题+状态+更新按钮 / 元信息 / 操作按钮。
+  // 按钮不进标题行，窄屏标题不会被挤成竖排（huang 2026-12-30 截图）。
+  return '<div class="card lcard tsubasacard">'
     + '<div class="top"><span class="name">tsubasa</span>'
     + tag(n.active ? 'ok' : 'bad', n.active ? '运行中' : '已停止')
     // 版本号就是更新按钮（huang 2026-12-30）：点击查官方最新版，
     // 有更新直接更新（节点端口/密码/链接不变），已是最新只提示。
     + '<button type="button" class="tsubasaupd" data-tact="update" title="检查更新：有新版直接更新，节点端口/密码/链接不变">v'
     + esc(n.version || '') + ' 更新</button>'
-    + '<span class="tsubasaacts">'
+    + '</div>'
+    + '<div class="sub">' + esc(ports) + (n.created_at ? ' · ' + esc(n.created_at) : '') + '</div>'
+    + oldLine
+    + linkLine
+    + '<div class="tsubasaacts">'
     + '<button type="button" data-tact="link">链接</button>'
     + '<button type="button" data-tact="restart">重启</button>'
     + '<button type="button" data-tact="log">日志</button>'
     + '<button type="button" class="danger" data-tact="delete">删除</button>'
-    + '</span></div>'
-    + '<div class="sub">' + esc(ports) + (n.created_at ? ' · ' + esc(n.created_at) : '') + '</div>'
-    + oldLine
-    + linkLine
+    + '</div>'
     + '</div>';
 }
 
@@ -5762,9 +5765,9 @@ function renderTsubasa(d){
   if(n){ box.innerHTML = tsubasaCardHTML(n); return; }
   if(tsubasaState.orphan){
     box.innerHTML = '<div class="card lcard tsubasacard"><div class="top">'
-      + '<span class="name">tsubasa 残留</span>' + tag('bad', '无状态记录')
-      + '<span class="tsubasaacts"><button type="button" class="danger" data-tact="delete">删除清理</button></span></div>'
-      + '<div class="sub">服务单元或目录还在，先删干净再添加</div></div>';
+      + '<span class="name">tsubasa 残留</span>' + tag('bad', '无状态记录') + '</div>'
+      + '<div class="sub">服务单元或目录还在，先删干净再添加</div>'
+      + '<div class="tsubasaacts"><button type="button" class="danger" data-tact="delete">删除清理</button></div></div>';
     return;
   }
   box.innerHTML = '<div class="empty small">还没有 Tsubasa 节点</div>';
