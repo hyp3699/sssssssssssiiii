@@ -228,7 +228,7 @@ func buildLimiterDoc(confDir string, users map[string]map[string]any) map[string
 	// 直接拒绝境外/非允许省份（0 字节放行），未命中与 IPv6 仍由面板轮询
 	// + 在线复核兜底。没有离线库时不下发，等库拉下来重载后再带上。
 	if provinceLimitReady() && len(provByTag) > 0 {
-		if dbPath := provinceDBPath(); pathExists(dbPath) {
+		if dbPath := provinceDBEffectivePath(); pathExists(dbPath) {
 			limiter["inbound_province_db"] = dbPath
 			limiter["inbound_allowed_provinces"] = provByTag
 		}

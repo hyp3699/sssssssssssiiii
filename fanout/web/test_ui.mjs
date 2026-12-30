@@ -7793,6 +7793,11 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
   assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');
   assert(!fwHtml.includes('data-provopen') && (fwHtml.match(/id="fwmProvSec"/g) || []).length === 1, '不按节点列多行，只有一个连接地区限制区块');
+  // 判定修正一行：当前连接 IP + 具体 IP 输入框 + 地区 + 右边修正 IP 按钮
+  assert(fwHtml.includes('class="drow provovrow"><span class="provovlabel">当前连接IP:</span><input id="fwmProvOvIP" class="provovip"')
+    && fwHtml.includes('class="provovwhere">') && fwHtml.includes('id="fwmProvOvFix">修正IP</button>'),
+    '连接地区限制下方一行显示当前连接 IP/具体 IP/地区/修正 IP 按钮');
+  assert(fwHtml.indexOf('当前连接IP:') > fwHtml.indexOf('id="fwmProvOpen"'), '当前连接 IP 行在连接地区限制下方');
   assert(fwHtml.includes('通过防火墙（nftables）按端口统一限制') && fwHtml.includes('节点 / 网页等') && !fwHtml.includes('SSH') &&
     fwHtml.includes('fail-closed') && fwHtml.includes('Docker 发布端口') && fwHtml.includes('CDN 回源'),
     '#fwmanage 显示按端口 nftables 说明（fail-closed/CDN/DNAT 口径，无 SSH 举例）');

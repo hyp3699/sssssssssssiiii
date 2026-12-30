@@ -332,6 +332,7 @@ func registerSettingsRoutes(mux *http.ServeMux, auth *Auth, srv *webServer) {
 	mux.HandleFunc("/api/settings/passkeys", apiPasskeys(auth))
 	mux.HandleFunc("/api/settings/passkeys/", apiPasskeys(auth))
 	mux.HandleFunc("/api/settings/panel-region", apiPanelRegion(auth))
+	mux.HandleFunc("/api/settings/province-overrides", apiProvinceOverrides(auth))
 	// 「VPS / 设置」的 12 小时安全验证（本身不受解锁限制，否则没法解锁）
 	registerUnlockRoutes(mux, auth)
 	registerUpdateRoutes(mux)

@@ -1805,10 +1805,13 @@ function nodeProvBoxHTML(n, selected, db, settings){
     + (block ? '<div class="errline">' + esc(block) + '</div>' : '')
     + (n.province_limit_warn ? '<div class="errline">' + esc(n.province_limit_warn) + '</div>' : '')
     + '<div class="sec"><h3>仅允许这些省份连接' + (sel.size ? '（已选 ' + sel.size + ' 个）' : '（未选 = 关闭限制）') + '</h3>'
-    + '<div class="provgrid">' + chips + '</div></div>';
+    + '<div class="provgrid">' + chips + '</div></div>'
+    + '<div class="sec"><h3>判定修正</h3><div id="nProvOvWrap">' + provOverrideHTML('n') + '</div></div>';
 }
 
 function bindNodeProvChips(){
+  bindProvOverrides('n');
+  loadProvOverrides('n');
   document.querySelectorAll('#nodeprovbody [data-prov]').forEach(b => {
     b.onclick = () => {
       const p = b.dataset.prov;
@@ -1890,7 +1893,8 @@ function portProvBoxHTML(selected, db, settings, port, risk){
     + '<div class="provgrid">' + chips + '</div>'
     + (isNginx
       ? '<div class="hintline">只用离线库：境外、非所选省份、库里没有的新号段都会被拒绝（403）；回环/私网来源豁免。经隧道进来的来源是回环、豁免不判定。</div></div>'
-      : '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃，所以「仅 CDN IP」放行的端口和挂着开 CDN 节点的端口不允许开启，节点请改用节点页「连接限制」（按 CF-Connecting-IP 还原真实 IP）；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>');
+      : '<div class="hintline">按端口统一生效：通过防火墙（nftables）限制端口 ' + esc(port) + ' 的全部 TCP/UDP 连接（IPv4 与 IPv6），对挂在这个端口上的所有服务生效（节点 / 网页等）。只用离线库、查不到一律丢弃（fail-closed）：境外、非所选省份、库里没有的新号段都会被丢弃，新号段需先点「更新离线库」；回环/私网/链路本地来源豁免。注意口径：走 CDN 回源的端口来源是 CDN 边缘 IP（多为境外），叠加地区限制会把回源一起丢弃，所以「仅 CDN IP」放行的端口和挂着开 CDN 节点的端口不允许开启，节点请改用节点页「连接限制」（按 CF-Connecting-IP 还原真实 IP）；经隧道（cloudflared 等）进来的连接来源是本机回环、豁免不判定，限制对它不起作用；Docker 发布端口 / DNAT 转发的流量不经过本机 input，也不在此限制范围内。</div></div>')
+    + '<div class="sec"><h3>判定修正</h3><div id="nProvOvWrap">' + provOverrideHTML('n') + '</div></div>';
 }
 
 var nodeProvSaving = false;
@@ -5290,17 +5294,67 @@ function fwProvStatusText(provs, limitOr){
     + (limitOr ? '；或模式：IP 来源或地区满足一个就放行' : '');
 }
 
+var provOverrideState = null;
+function provOverrideHTML(pfx){
+  pfx = pfx || 'fwm';
+  const d = provOverrideState || {};
+  const where = d.current_country === 'FOREIGN' ? '境外' : (d.current_province || '未知地区');
+  const list = (d.overrides || []).map(o =>
+    '<div class="drow"><span class="grow">已修正 ' + esc(o.prefix) + ' → ' + esc(o.province) + '</span>'
+    + '<button class="danger" data-provovdel="' + esc(o.prefix) + '">删除</button></div>').join('');
+  return '<div class="drow provovrow"><span class="provovlabel">当前连接IP:</span>'
+    + '<input id="' + pfx + 'ProvOvIP" class="provovip" type="text" value="' + esc(d.current_ip || '')
+    + '" placeholder="具体 IP（可改）"><span class="provovwhere">' + esc(where) + '</span>'
+    + '<button id="' + pfx + 'ProvOvFix">修正IP</button></div>'
+    + '<div class="hintline">判错时点「修正IP」：服务器在线查输入框 IP 的归属地并保存（IPv6 /64、IPv4 /24 段）。开 VPN 时当前 IP 是 VPN 出口，直连判错改成直连 IP 再修正。</div>'
+    + (list ? '<div class="dlist">' + list + '</div>' : '');
+}
+async function loadProvOverrides(pfx){
+  pfx = pfx || 'fwm';
+  try{ provOverrideState = await api('/api/settings/province-overrides'); }
+  catch(e){ provOverrideState = {error: String((e && e.message) || e)}; }
+  const wrap = $('#' + pfx + 'ProvOvWrap');
+  if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+}
+function bindProvOverrides(pfx){
+  pfx = pfx || 'fwm';
+  const fix = $('#' + pfx + 'ProvOvFix');
+  if(fix) fix.onclick = async e => {
+    const ip = (($('#' + pfx + 'ProvOvIP') || {}).value || '').trim();
+    if(!ip) return toast('先填要修正的 IP', true);
+    const d = await withBusy(e && e.currentTarget, () => postJSON('/api/settings/province-overrides', {action: 'add', ip}));
+    if(d.error) return toast(d.error, true);
+    provOverrideState = d;
+    const wrap = $('#' + pfx + 'ProvOvWrap');
+    if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+    toast('已修正保存' + ((d.warnings || []).length ? '；警告：' + d.warnings.join('；') : ''), !!(d.warnings || []).length);
+  };
+  document.querySelectorAll('[data-provovdel]').forEach(b => {
+    b.onclick = async () => {
+      const d = await postJSON('/api/settings/province-overrides', {action: 'delete', prefix: b.dataset.provovdel});
+      if(d.error) return toast(d.error, true);
+      provOverrideState = d;
+      const wrap = $('#' + pfx + 'ProvOvWrap');
+      if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+      toast('修正已删除，恢复离线库判定');
+    };
+  });
+}
+
 function fwProvSectionHTML(port){
   const e = fwAllowedEntry(port) || {};
   return '<div class="sec" id="fwmProvSec"><h3>连接地区限制</h3>'
     + '<div class="drow"><span class="grow" id="fwmProvStatus">' + esc(fwProvStatusText(e.allowed_provinces || [], e.limit_or)) + '</span>'
     + '<button id="fwmProvOpen">连接地区限制</button></div>'
+    + '<div id="fwmProvOvWrap">' + provOverrideHTML() + '</div>'
     + (e.risk_hint ? '<div class="hintline bad">' + esc(e.risk_hint) + '</div>' : '')
     + '<div class="hintline">通过防火墙（nftables）按端口统一限制，对该端口上的所有服务生效（节点 / 网页等）；只用离线库、查不到一律丢弃（fail-closed），不在库内的新号段需更新离线库。CDN 回源端口（仅 CDN IP 放行或挂着开 CDN 的节点）在两个都满足时不允许开启（边缘 IP 会被丢弃），关掉「两个都满足」改或模式可以；节点请用节点页「连接限制」；隧道流量来源是回环、豁免不判定；Docker 发布端口 / DNAT 转发不在此限制范围内。</div>'
     + '</div>';
 }
 
 function bindFwProvOpen(port){
+  bindProvOverrides();
+  loadProvOverrides();
   const b = $('#fwmProvOpen');
   if(!b) return;
   b.onclick = () => {

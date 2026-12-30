@@ -717,6 +717,10 @@ func provinceDBCurrent() *provinceDBState {
 	} else {
 		loadErr = os.ErrNotExist
 	}
+	// 手动修正规则变化也要让缓存失效（修正文件 mtime/size 进 key）。
+	if fi, err := os.Stat(provinceOverridesPath()); err == nil {
+		key += fmt.Sprintf("|ov%d|%d", fi.Size(), fi.ModTime().UnixNano())
+	}
 	provinceDBCache.mu.RLock()
 	if cur := provinceDBCache.state; cur != nil && cur.key == key {
 		provinceDBCache.mu.RUnlock()
@@ -739,8 +743,9 @@ func provinceDBCurrent() *provinceDBState {
 			ns.updated = content.updated
 			ns.built = content.built4
 			ns.built6 = content.built6
-			ns.ranges = content.ranges4
-			ns.rangesV6 = content.ranges6
+			// 叠加手动修正：面板判定 / nginx geo / nft 集合 / stream
+			// 共用这张段表，修正一处处处一致；原始库文件不动。
+			ns.ranges, ns.rangesV6 = applyProvinceOverrides(content.ranges4, content.ranges6, loadProvinceOverrides())
 			for _, r := range content.ranges4 {
 				if r.prov == provinceForeignIdx {
 					ns.foreignCount++
@@ -1588,6 +1593,10 @@ func refreshProvinceDB(ctx context.Context) (provinceDBStatus, error) {
 	setProvinceLastSource(src4, v6SourceUpdate)
 	// 写成功立即作废内存缓存（同一 mtime 粒度下也能读到新库）。
 	invalidateProvinceDBCache()
+	// 手动修正叠加到新库：重建内核读的修正版库（无修正时删掉旧文件）。
+	if rerr := regenCorrectedProvinceDB(); rerr != nil {
+		log.Printf("更新离线库后重建修正版库失败: %v", rerr)
+	}
 	setProvinceLastErr("")
 	// 内核门控（连接时秒拒境外/非允许省份）读的就是这份离线库：
 	// 已有节点开着省份限制且内核支持时，立即重建 00-limiter.json
@@ -1824,6 +1833,22 @@ var (
 var provinceOnlineAllowHTTPIPAPI = os.Getenv("FANOUT_PROVINCE_ALLOW_HTTP_IPAPI") == "1"
 
 var provinceOnlineProviders = []provinceGeoProvider{
+	{
+		// ip.sb 数据来自 MaxMind，对电信 IPv6 段判定较准（ipwho.is
+		// 会把这类段判到运营商总部省份）；免 Key、HTTPS。
+		name: "ip.sb",
+		url:  func(ip string) string { return "https://api.ip.sb/geoip/" + url.PathEscape(ip) },
+		parse: func(blob []byte) onlineProvinceResult {
+			var d struct {
+				CountryCode string `json:"country_code"`
+				Region      string `json:"region"`
+			}
+			if json.Unmarshal(blob, &d) != nil || d.CountryCode == "" {
+				return onlineProvinceResult{}
+			}
+			return geoToProvinceResult(d.CountryCode, d.Region)
+		},
+	},
 	{
 		name: "ipwho.is",
 		url:  func(ip string) string { return "https://ipwho.is/" + url.PathEscape(ip) + "?lang=zh-CN" },
