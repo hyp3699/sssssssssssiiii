@@ -5725,16 +5725,19 @@ function tsubasaCardHTML(n){
   const linkLine = n.link
     ? '<div class="sub">' + esc(warpLinkPreview(n.link)) + '</div>'
     : '<div class="sub">读不到公网 IP，链接生成不了</div>';
-  // 旧版程序（如 313.43）：提示有新版，删除后重新添加即可升级（会换新密码和链接）。
+  // 旧版程序（如 313.43）：提示有新版，点版本号按钮直接更新（节点不变）。
   // 老版子机不返 outdated/latest_version，不显示这行。
   const oldLine = n.outdated
     ? '<div class="sub">运行的是旧版 v' + esc(n.version || '') + '，最新 v' + esc(n.latest_version || '')
-      + '（官方安全修复）：删除后重新添加即可升级，会换新密码和链接</div>'
+      + '（官方安全修复）：点版本号按钮更新，节点端口/密码/链接不变</div>'
     : '';
   return '<div class="card lcard tsubasacard" data-link="' + esc(n.link || '') + '">'
     + '<div class="top"><span class="name">tsubasa</span>'
     + tag(n.active ? 'ok' : 'bad', n.active ? '运行中' : '已停止')
-    + tag('', 'v' + (n.version || ''))
+    // 版本号就是更新按钮（huang 2026-12-30）：点击查官方最新版，
+    // 有更新直接更新（节点端口/密码/链接不变），已是最新只提示。
+    + '<button type="button" class="tsubasaupd" data-tact="update" title="检查更新：有新版直接更新，节点端口/密码/链接不变">v'
+    + esc(n.version || '') + ' 更新</button>'
     + '<span class="tsubasaacts">'
     + '<button type="button" data-tact="link">链接</button>'
     + '<button type="button" data-tact="restart">重启</button>'
@@ -5794,6 +5797,15 @@ document.addEventListener('click', async e => {
     if(srvStale(gen)) return;
     $('#logtext').value = d.log || d.error || '（空）';
     $('#logcopy').onclick = () => copy($('#logtext').value);
+    return;
+  }
+  if(act === 'update'){
+    const d = await withBusy(btn, () => postJSON('/api/tsubasa/update', {}));
+    if(srvStale(gen)) return;
+    if(d.node) renderTsubasa({node: d.node});
+    if(d.error) return toast(d.error, true);
+    if(d.updated) toast('Tsubasa 已更新到 v' + (d.latest || '') + '，节点端口/密码/链接不变');
+    else toast('已是最新版 v' + (d.latest || ''));
     return;
   }
   if(act === 'restart'){

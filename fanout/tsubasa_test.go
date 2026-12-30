@@ -15,6 +15,10 @@ import (
 	"testing"
 )
 
+// tsubasaTestLatest 是假官方最新版（setupTsubasa 重置为钉版本，
+// 更新测试改它模拟有新版）。
+var tsubasaTestLatest string
+
 // tsubasa 假 release 包：含 tsubasa-tun（+ 不该被装的 tsubasa-server）。
 func tsubasaFakeTarball(t *testing.T) []byte {
 	t.Helper()
@@ -49,24 +53,31 @@ func setupTsubasa(t *testing.T, mode string) (panelLayout, *fakeExec) {
 	fake.out["uname -m"] = "x86_64\n"
 	fake.out["systemctl is-active "+tsubasaUnit] = "active\n"
 	fake.out[filepath.Join(lp.TsubasaDir, "tsubasa-tun")+" -h"] = "Usage: -listen -tcp-listen -multi -fec -obfs -streams\n"
+	// 更新流程探测暂存新程序（.new）的 -h，默认同样支持 tcp-listen
+	fake.out[filepath.Join(lp.TsubasaDir, "tsubasa-tun.new")+" -h"] = "Usage: -listen -tcp-listen -multi -fec -obfs -streams\n"
 	fake.out["journalctl -u "+tsubasaUnit] = "fake journal line\n"
 
 	tarball := tsubasaFakeTarball(t)
 	sum := sha256.Sum256(tarball)
-	asset := "tsubasa-" + tsubasaVersion + "-linux-amd64.tar.gz"
-	sums := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
-	if mode == "badsum" {
-		sums = strings.Repeat("0", 64) + "  " + asset + "\n"
-	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if mode == "notfound" {
 			http.NotFound(w, r)
 			return
 		}
-		switch filepath.Base(r.URL.Path) {
-		case asset:
+		base := filepath.Base(r.URL.Path)
+		switch {
+		case r.URL.Path == "/latest":
+			// 官方 releases/latest 跳转形态
+			w.Header().Set("Location", "/releases/tag/v"+tsubasaTestLatest)
+			w.WriteHeader(http.StatusFound)
+		case strings.HasPrefix(base, "tsubasa-") && strings.HasSuffix(base, "-linux-amd64.tar.gz"):
 			_, _ = w.Write(tarball)
-		case "SHA256SUMS-" + tsubasaVersion:
+		case strings.HasPrefix(base, "SHA256SUMS-"):
+			asset := "tsubasa-" + strings.TrimPrefix(base, "SHA256SUMS-") + "-linux-amd64.tar.gz"
+			sums := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
+			if mode == "badsum" {
+				sums = strings.Repeat("0", 64) + "  " + asset + "\n"
+			}
 			_, _ = w.Write([]byte(sums))
 		default:
 			http.NotFound(w, r)
@@ -74,13 +85,15 @@ func setupTsubasa(t *testing.T, mode string) (panelLayout, *fakeExec) {
 	}))
 	t.Cleanup(srv.Close)
 
-	oldBase, oldWait, oldInUse, oldHas := tsubasaReleaseBase, tsubasaStartWait, tsubasaPortInUse, hasCmd
-	tsubasaReleaseBase = srv.URL
+	oldRoot, oldLatest, oldWait, oldInUse, oldHas := tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd
+	tsubasaReleaseRoot = srv.URL
+	tsubasaLatestURL = srv.URL + "/latest"
+	tsubasaTestLatest = tsubasaVersion
 	tsubasaStartWait = 0
 	tsubasaPortInUse = func(int, string) bool { return false }
 	hasCmd = func(string) bool { return true }
 	t.Cleanup(func() {
-		tsubasaReleaseBase, tsubasaStartWait, tsubasaPortInUse, hasCmd = oldBase, oldWait, oldInUse, oldHas
+		tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd = oldRoot, oldLatest, oldWait, oldInUse, oldHas
 	})
 	return lp, fake
 }
@@ -502,5 +515,219 @@ func TestTsubasaRestartAndLog(t *testing.T) {
 	_, out = callAPI(t, mux, http.MethodPost, "/api/tsubasa/restart", `{}`)
 	if out["error"] == nil {
 		t.Errorf("没节点重启应报错: %v", out)
+	}
+}
+
+// ---- 更新按钮：查官方最新、有更新直接换二进制、节点不变 ----
+
+func TestTsubasaVersionCompare(t *testing.T) {
+	if !versionLess("313.43", "313.71") {
+		t.Error("313.43 应比 313.71 旧")
+	}
+	if versionLess("313.71", "313.71") || versionLess("313.71", "313.43") {
+		t.Error("同版/更新版不该判为有更新")
+	}
+	if !versionLess("313.71", "314.1") || versionLess("314.1", "313.99") {
+		t.Error("跨大版本比较不对")
+	}
+}
+
+// tsubasaAddOldVersion 添加节点后把状态版本改回旧版，模拟存量节点。
+func tsubasaAddOldVersion(t *testing.T, version string) *tsubasaState {
+	t.Helper()
+	st, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("添加失败: %v", err)
+	}
+	st.Version = version
+	if err := saveTsubasaState(st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestTsubasaUpdateKeepsNode(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	old := tsubasaAddOldVersion(t, "313.43")
+	oldLink := tsubasaLink(old)
+	oldEnv, _ := os.ReadFile(tsubasaEnvPath())
+	// 旧程序打标记，更新后应被新程序替换、备份清掉
+	if err := os.WriteFile(tsubasaBinPath(), []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	tsubasaTestLatest = "313.71"
+	mark := fake.snapshot()
+	mux := newAdminMux()
+	_, out := callAPI(t, mux, http.MethodPost, "/api/tsubasa/update", `{}`)
+	if out["error"] != nil || out["updated"] != true || out["latest"] != "313.71" {
+		t.Fatalf("应更新到 313.71: %v", out)
+	}
+	node, _ := out["node"].(map[string]any)
+	if node == nil || node["version"] != "313.71" || node["port"] != float64(20000) {
+		t.Errorf("更新后卡片版本/端口不对: %v", node)
+	}
+	st, err := loadTsubasaState()
+	if err != nil || st == nil {
+		t.Fatalf("状态应还在: %v", err)
+	}
+	if st.Version != "313.71" || st.Port != old.Port || st.Password != old.Password ||
+		st.CreatedAt != old.CreatedAt || len(st.Opened) != len(old.Opened) {
+		t.Errorf("更新后节点应不变（只换版本）: %+v vs %+v", st, old)
+	}
+	if got := tsubasaLink(st); got != oldLink {
+		t.Errorf("更新后链接应不变:\n got %s\nwant %s", got, oldLink)
+	}
+	if env, _ := os.ReadFile(tsubasaEnvPath()); string(env) != string(oldEnv) {
+		t.Error("更新后环境文件（密码）应不变")
+	}
+	if bin, _ := os.ReadFile(tsubasaBinPath()); string(bin) == "old-binary" {
+		t.Error("程序应已换成新版")
+	}
+	if pathExists(tsubasaBinPath()+".bak") || pathExists(tsubasaBinPath()+".new") {
+		t.Error("更新后不该留 .bak/.new")
+	}
+	if !fake.hasSince(mark, "systemctl restart "+tsubasaUnit) {
+		t.Errorf("更新应重启服务: %v", fake.calls[mark:])
+	}
+	// 端口放行不该动（TCP 支持没变）
+	if fake.hasSince(mark, "nft add rule") || fake.hasSince(mark, "nft delete rule") {
+		t.Errorf("更新不该动端口放行: %v", fake.calls[mark:])
+	}
+}
+
+func TestTsubasaUpdateAlreadyLatest(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	tsubasaAddOldVersion(t, "313.71")
+	tsubasaTestLatest = "313.71"
+	mark := fake.snapshot()
+	st, updated, latest, err := tsubasaUpdate()
+	if err != nil || updated || latest != "313.71" || st.Version != "313.71" {
+		t.Fatalf("已是最新应不做事: st=%+v updated=%v latest=%s err=%v", st, updated, latest, err)
+	}
+	if fake.hasSince(mark, "systemctl restart") {
+		t.Errorf("已是最新不该重启服务: %v", fake.calls[mark:])
+	}
+}
+
+func TestTsubasaUpdateDownloadFailKeepsService(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	tsubasaAddOldVersion(t, "313.43")
+	if err := os.WriteFile(tsubasaBinPath(), []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	tsubasaTestLatest = "313.99"
+	// 下载源换成 404（最新版检查仍走原假站）
+	dead := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(dead.Close)
+	tsubasaReleaseRoot = dead.URL
+	mark := fake.snapshot()
+	_, updated, _, err := tsubasaUpdate()
+	if err == nil || updated || !strings.Contains(err.Error(), "下载") {
+		t.Fatalf("下载失败应报错且未更新: updated=%v err=%v", updated, err)
+	}
+	if bin, _ := os.ReadFile(tsubasaBinPath()); string(bin) != "old-binary" {
+		t.Error("下载失败旧程序应原样不动")
+	}
+	st, _ := loadTsubasaState()
+	if st == nil || st.Version != "313.43" {
+		t.Errorf("下载失败状态版本应还是旧版: %+v", st)
+	}
+	if fake.hasSince(mark, "systemctl restart") {
+		t.Errorf("下载失败不该重启现有服务: %v", fake.calls[mark:])
+	}
+}
+
+func TestTsubasaUpdateChecksumFailKeepsService(t *testing.T) {
+	_, fake := setupTsubasa(t, "badsum")
+	// badsum 模式添加会失败：先手工造存量节点（状态+旧程序+单元）
+	st := &tsubasaState{Port: 20000, Password: "abcXYZ123abcXYZ123abcXYZ123abcXY", Version: "313.43", TCPListen: true}
+	if err := os.MkdirAll(tsubasaDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tsubasaBinPath(), []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTsubasaState(st); err != nil {
+		t.Fatal(err)
+	}
+	tsubasaTestLatest = "313.71"
+	mark := fake.snapshot()
+	_, updated, _, err := tsubasaUpdate()
+	if err == nil || updated || !strings.Contains(err.Error(), "校验失败") {
+		t.Fatalf("校验失败应报错且未更新: updated=%v err=%v", updated, err)
+	}
+	if bin, _ := os.ReadFile(tsubasaBinPath()); string(bin) != "old-binary" {
+		t.Error("校验失败旧程序应原样不动")
+	}
+	if fake.hasSince(mark, "systemctl restart") {
+		t.Errorf("校验失败不该重启现有服务: %v", fake.calls[mark:])
+	}
+}
+
+func TestTsubasaUpdateStartFailRollback(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	old := tsubasaAddOldVersion(t, "313.43")
+	if err := os.WriteFile(tsubasaBinPath(), []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	tsubasaTestLatest = "313.71"
+	fake.out["systemctl is-active "+tsubasaUnit] = "failed\n" // 新版起不来
+	_, updated, _, err := tsubasaUpdate()
+	if err == nil || updated || !strings.Contains(err.Error(), "回滚旧版 v313.43") {
+		t.Fatalf("新版起不来应回滚并报错: updated=%v err=%v", updated, err)
+	}
+	if bin, _ := os.ReadFile(tsubasaBinPath()); string(bin) != "old-binary" {
+		t.Error("回滚后应是旧程序")
+	}
+	st, _ := loadTsubasaState()
+	if st == nil || st.Version != "313.43" || st.Password != old.Password || st.Port != old.Port {
+		t.Errorf("回滚后节点应不变: %+v", st)
+	}
+	if pathExists(tsubasaBinPath() + ".bak") {
+		t.Error("回滚后不该留 .bak")
+	}
+}
+
+func TestTsubasaUpdateTCPFlagDropped(t *testing.T) {
+	lp, fake := setupTsubasa(t, "ok")
+	tsubasaAddOldVersion(t, "313.43") // 旧版支持 -tcp-listen，opened 含 tcp
+	// 新版二进制 -h 里没有 tcp-listen（旧 TCP 通道已移除）
+	fake.out[filepath.Join(lp.TsubasaDir, "tsubasa-tun.new")+" -h"] = "Usage: -listen -multi -fec -obfs -streams\n"
+	tsubasaTestLatest = "313.71"
+	st, updated, _, err := tsubasaUpdate()
+	if err != nil || !updated {
+		t.Fatalf("应更新成功: updated=%v err=%v", updated, err)
+	}
+	if st.TCPListen {
+		t.Error("新版不支持 tcp-listen 时状态应同步为 false")
+	}
+	unit, _ := os.ReadFile(tsubasaUnitPath())
+	if strings.Contains(string(unit), "-tcp-listen") {
+		t.Errorf("单元应去掉 -tcp-listen:\n%s", unit)
+	}
+	for _, o := range st.Opened {
+		if o == "tcp:20000" {
+			t.Errorf("opened 应去掉 tcp 条目: %v", st.Opened)
+		}
+	}
+	if len(st.Opened) != 8 {
+		t.Errorf("opened 应剩 UDP 段 8 条: %v", st.Opened)
+	}
+}
+
+func TestTsubasaUpdateNoNodeAndCheckFail(t *testing.T) {
+	setupTsubasa(t, "ok")
+	if _, _, _, err := tsubasaUpdate(); err == nil || !strings.Contains(err.Error(), "还没有") {
+		t.Errorf("没节点更新应报错: %v", err)
+	}
+	tsubasaAddOldVersion(t, "313.43")
+	tsubasaLatestURL = "http://127.0.0.1:1/latest" // 检查连不上
+	_, updated, _, err := tsubasaUpdate()
+	if err == nil || updated || !strings.Contains(err.Error(), "检查 tsubasa 最新版失败") {
+		t.Errorf("检查失败应如实报错且不动服务: updated=%v err=%v", updated, err)
+	}
+	st, _ := loadTsubasaState()
+	if st == nil || st.Version != "313.43" {
+		t.Errorf("检查失败状态应不变: %+v", st)
 	}
 }

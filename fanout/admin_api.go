@@ -237,6 +237,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/tsubasa/add", handleTsubasaAdd)
 	mux.HandleFunc("/api/tsubasa/delete", handleTsubasaDelete)
 	mux.HandleFunc("/api/tsubasa/restart", handleTsubasaRestart)
+	mux.HandleFunc("/api/tsubasa/update", handleTsubasaUpdate)
 	mux.HandleFunc("/api/tsubasa/log", handleTsubasaLog)
 	// Reality 偷自己伪装站（测速/File Browser/Cloudreve 三选一）
 	mux.HandleFunc("/api/selfsteal", handleSelfSteal)

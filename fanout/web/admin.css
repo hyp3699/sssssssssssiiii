@@ -478,6 +478,7 @@ button.wide{width:100%;justify-content:center;padding:9px}
 #tsubasaPort{width:96px}
 .card.tsubasacard{padding:10px 12px}
 .card.tsubasacard .top{gap:6px;flex-wrap:nowrap;align-items:center;min-width:0}
+.card.tsubasacard .tsubasaupd{flex:none;white-space:nowrap;min-height:30px;padding:3px 10px;border-radius:7px;font-size:12px;line-height:1.2}
 .card.tsubasacard .tsubasaacts{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none}
 .card.tsubasacard .tsubasaacts button{min-height:30px;padding:3px 10px;border-radius:7px;font-size:12px;line-height:1.2;justify-content:center}
 .card.tsubasacard .tsubasaacts button.icon{width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;

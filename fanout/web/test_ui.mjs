@@ -8244,6 +8244,11 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(tHTML.includes('运行中') && tHTML.includes('UDP 20000-20007') && tHTML.includes('TCP 20000')
     && tHTML.includes('v313.71'), 'Tsubasa 卡片显示运行状态/端口段/版本');
   assert(!tHTML.includes('运行的是旧版'), 'Tsubasa 新版不显示旧版升级提示');
+  assert(tHTML.includes('data-tact="update"') && tHTML.includes('v313.71 更新</button>'),
+    'Tsubasa 卡片版本号是更新按钮（v313.71 更新）');
+  assert(adminSrcT.includes("postJSON('/api/tsubasa/update', {})")
+    && adminSrcT.includes('节点端口/密码/链接不变') && adminSrcT.includes('已是最新版'),
+    'Tsubasa 更新按钮点击直接更新并提示节点不变/已是最新');
   assert(tHTML.includes('data-tact="link">链接</button>') && tHTML.includes('data-tact="restart"')
     && tHTML.includes('data-tact="log"') && tHTML.includes('data-tact="delete"'),
     'Tsubasa 卡片有链接/重启/日志/删除按钮（复制按钮已改链接）');
@@ -8265,13 +8270,14 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#tsubasaAddWrap').hidden === true && el('#tcount').textContent === '1 个',
     '已有 Tsubasa 节点时藏起添加（单节点，先删再加）');
 
-  // 旧版节点（313.43）：卡片提示新版与升级路径（删除重加，会换新密码和链接）
+  // 旧版节点（313.43）：卡片提示新版，点版本号按钮直接更新（节点不变）
   ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', latest_version: '313.71', outdated: true,
     active: true, tcp_listen: false, link: tLink, link_ipv4: tLink, link_ipv6: '', created_at: ''}});
   const tOldHTML = el('#tsubasanode').innerHTML;
   assert(tOldHTML.includes('v313.43') && tOldHTML.includes('运行的是旧版 v313.43')
-    && tOldHTML.includes('最新 v313.71') && tOldHTML.includes('删除后重新添加即可升级'),
-    'Tsubasa 旧版卡片提示有新版与升级路径');
+    && tOldHTML.includes('最新 v313.71') && tOldHTML.includes('点版本号按钮更新')
+    && tOldHTML.includes('data-tact="update"') && tOldHTML.includes('v313.43 更新</button>'),
+    'Tsubasa 旧版卡片提示有新版、点版本号按钮更新');
 
   ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.71', latest_version: '313.71', outdated: false, active: false,
     tcp_listen: false, link: '', created_at: ''}});

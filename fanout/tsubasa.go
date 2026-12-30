@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -30,14 +31,23 @@ import (
 // 子机 agent 执行（servers.go serverProxy），每台 VPS 各自一个节点，
 // 前端按 srvData.tsubasa / srvStale 防串台（照 WARP 栏形态）。
 const (
-	tsubasaVersion     = "313.71" // 钉版本（2026-12-29 发布：修 ≤313.43 知道密码即可停服的漏洞；兼容 310/312/313 客户端）
+	tsubasaVersion     = "313.71" // 新装钉版本（2026-12-29 发布；313.70 修了 ≤313.43 有密码者可停服务端的安全问题，兼容 310/312/313 客户端）
 	tsubasaUnit        = "fanout-tsubasa"
 	tsubasaDefaultPort = 20000
 	tsubasaPortSpan    = 8 // UDP 段 port..port+7（-listen :port-port+7）
 )
 
-// tsubasaReleaseBase 是官方 release 下载基址（单测注入 httptest 假包）。
-var tsubasaReleaseBase = "https://github.com/AFK-in-RL/tsubasa/releases/download/v" + tsubasaVersion
+// tsubasaReleaseRoot 是官方 release 下载根（单测注入 httptest 假包），
+// 某版本基址 = root + "/v" + 版本。
+var tsubasaReleaseRoot = "https://github.com/AFK-in-RL/tsubasa/releases/download"
+
+// tsubasaLatestURL 查官方最新版：releases/latest 跳转到 /tag/vX.Y，
+// 不走 api.github.com（未认证限流 60 次/小时/IP，共享出口易撞）。
+var tsubasaLatestURL = "https://github.com/AFK-in-RL/tsubasa/releases/latest"
+
+func tsubasaReleaseBase(version string) string {
+	return tsubasaReleaseRoot + "/v" + version
+}
 
 // tsubasaPortInUse 给端口占用探测留注入点（单测不真绑端口）。
 var tsubasaPortInUse = portInUse
@@ -178,7 +188,7 @@ func tsubasaView(st *tsubasaState) map[string]any {
 		"port_end":       st.Port + tsubasaPortSpan - 1,
 		"version":        st.Version,
 		"latest_version": tsubasaVersion,
-		"outdated":       st.Version != "" && st.Version != tsubasaVersion,
+		"outdated":       st.Version != "" && versionLess(st.Version, tsubasaVersion),
 		"active":         tsubasaUnitActive(),
 		"tcp_listen":     st.TCPListen,
 		"link":           link,
@@ -223,51 +233,63 @@ func tsubasaSHAFromSums(blob []byte, asset string) (string, error) {
 	return "", fmt.Errorf("校验文件里没有 %s", asset)
 }
 
-// tsubasaInstallBinary 下载官方包、核对 SHA256SUMS、只解出 tsubasa-tun
-// 装到 tsubasaDir。下载失败与校验失败分开报错，校验不过绝不解压安装。
-func tsubasaInstallBinary() error {
+// tsubasaDownloadBinary 下载某版本官方包、核对 SHA256SUMS、只解出
+// tsubasa-tun 到暂存路径（binPath + ".new"）并返回。下载失败与校验
+// 失败分开报错，校验不过绝不解压；暂存不碰正在运行的程序，更新
+// 流程靠这一点保证下载/校验失败时现有服务原样不动。
+func tsubasaDownloadBinary(version string) (string, error) {
 	arch, err := tsubasaArch()
 	if err != nil {
-		return err
+		return "", err
 	}
-	asset := fmt.Sprintf("tsubasa-%s-linux-%s.tar.gz", tsubasaVersion, arch)
+	base := tsubasaReleaseBase(version)
+	asset := fmt.Sprintf("tsubasa-%s-linux-%s.tar.gz", version, arch)
 	tmp, err := os.MkdirTemp("", "tsubasa-dl-")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.RemoveAll(tmp)
 	tarball := filepath.Join(tmp, asset)
-	if err := downloadFile(tsubasaReleaseBase+"/"+asset, tarball); err != nil {
-		return fmt.Errorf("下载 tsubasa 程序失败（%s）: %w", asset, err)
+	if err := downloadFile(base+"/"+asset, tarball); err != nil {
+		return "", fmt.Errorf("下载 tsubasa 程序失败（%s）: %w", asset, err)
 	}
-	sumsPath := filepath.Join(tmp, "SHA256SUMS-"+tsubasaVersion)
-	if err := downloadFile(tsubasaReleaseBase+"/SHA256SUMS-"+tsubasaVersion, sumsPath); err != nil {
-		return fmt.Errorf("下载 tsubasa 校验文件失败: %w", err)
+	sumsPath := filepath.Join(tmp, "SHA256SUMS-"+version)
+	if err := downloadFile(base+"/SHA256SUMS-"+version, sumsPath); err != nil {
+		return "", fmt.Errorf("下载 tsubasa 校验文件失败: %w", err)
 	}
 	sums, err := os.ReadFile(sumsPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	want, err := tsubasaSHAFromSums(sums, asset)
 	if err != nil {
-		return fmt.Errorf("tsubasa 校验失败: %w，拒绝安装", err)
+		return "", fmt.Errorf("tsubasa 校验失败: %w，拒绝安装", err)
 	}
 	got, err := sha256File(tarball)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !strings.EqualFold(want, got) {
-		return fmt.Errorf("tsubasa 校验失败: %s 的 SHA256 与官方 SHA256SUMS 对不上，包可能损坏，拒绝安装", asset)
+		return "", fmt.Errorf("tsubasa 校验失败: %s 的 SHA256 与官方 SHA256SUMS 对不上，包可能损坏，拒绝安装", asset)
 	}
 	if err := os.MkdirAll(tsubasaDir(), 0700); err != nil {
-		return err
+		return "", err
 	}
 	staged := tsubasaBinPath() + ".new"
 	if err := extractBinary(tarball, "tsubasa-tun", staged); err != nil {
-		return fmt.Errorf("解压 tsubasa 程序失败: %w", err)
+		return "", fmt.Errorf("解压 tsubasa 程序失败: %w", err)
 	}
 	if err := os.Chmod(staged, 0755); err != nil {
 		_ = os.Remove(staged)
+		return "", err
+	}
+	return staged, nil
+}
+
+// tsubasaInstallBinary 新装：下载钉版本并换到正式路径。
+func tsubasaInstallBinary() error {
+	staged, err := tsubasaDownloadBinary(tsubasaVersion)
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(staged, tsubasaBinPath()); err != nil {
@@ -279,8 +301,10 @@ func tsubasaInstallBinary() error {
 
 // tsubasaProbeTCPListen 跑 binary -h 探测是否支持 -tcp-listen（新版 flag）：
 // 含才在单元里加并放行 TCP，不含就只开 UDP 段，不依赖它。
-func tsubasaProbeTCPListen() bool {
-	out, _ := adminExec(tsubasaBinPath(), "-h")
+func tsubasaProbeTCPListen() bool { return tsubasaProbeTCPListenPath(tsubasaBinPath()) }
+
+func tsubasaProbeTCPListenPath(path string) bool {
+	out, _ := adminExec(path, "-h")
 	return strings.Contains(out, "tcp-listen")
 }
 
@@ -641,6 +665,172 @@ func tsubasaJournalTail(lines int) string {
 	return trimOut(out)
 }
 
+// ---- 更新（卡片版本号按钮，huang 2026-12-30 口径）----
+// 点击查官方最新版：有更新直接更新，已是最新提示不做事。更新后节点
+// 不变——端口、密码、链接、配置全部保留，只换程序二进制；下载/校验
+// 失败不动现有服务，换完起不来回滚旧程序并恢复服务。
+
+var tsubasaVersionRe = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
+
+// tsubasaLatestVersion 查官方最新版本号（不带 v）。走 releases/latest
+// 的跳转 Location 解析 tag，不跟随跳转、不走 API（限流）。
+func tsubasaLatestVersion() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tsubasaLatestURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "fanout-updater")
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("检查 tsubasa 最新版失败: %w", err)
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	i := strings.LastIndex(loc, "/tag/v")
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || i < 0 {
+		return "", fmt.Errorf("检查 tsubasa 最新版失败: 官方跳转异常（HTTP %d）", resp.StatusCode)
+	}
+	version := strings.TrimSpace(loc[i+len("/tag/v"):])
+	if !tsubasaVersionRe.MatchString(version) {
+		return "", fmt.Errorf("检查 tsubasa 最新版失败: 版本号异常（%q）", version)
+	}
+	return version, nil
+}
+
+// tsubasaUpdate 检查并更新到官方最新版。返回 (状态, 是否真的更新了,
+// 官方最新版, 错误)。已是最新时 updated=false 且不下载不动服务；
+// updated=true 但 err 非空表示程序已换上、但端口放行/状态落盘有
+// 尾巴要处理，界面照样刷新卡片并把错误说清。
+func tsubasaUpdate() (*tsubasaState, bool, string, error) {
+	tsubasaMu.Lock()
+	defer tsubasaMu.Unlock()
+	st, err := loadTsubasaState()
+	if err != nil {
+		return nil, false, "", err
+	}
+	if st == nil {
+		return nil, false, "", fmt.Errorf("还没有 tsubasa 节点")
+	}
+	latest, err := tsubasaLatestVersion()
+	if err != nil {
+		return st, false, "", err
+	}
+	if !versionLess(st.Version, latest) {
+		return st, false, latest, nil // 已是最新（或比官方还新），不做事
+	}
+	// 先下载+校验到暂存：这一步失败现有服务原样不动。
+	staged, err := tsubasaDownloadBinary(latest)
+	if err != nil {
+		recordOp("更新 tsubasa 节点", "v"+st.Version+" → v"+latest, err)
+		return st, false, latest, err
+	}
+	defer os.Remove(staged)
+	newTCP := tsubasaProbeTCPListenPath(staged)
+	oldUnit, _ := os.ReadFile(tsubasaUnitPath())
+	backup := tsubasaBinPath() + ".bak"
+	_ = os.Remove(backup)
+	rollback := func(cause error) (*tsubasaState, bool, string, error) {
+		// 换回旧程序 + 旧单元，重启恢复；状态记录全程没动过。
+		_ = os.Remove(tsubasaBinPath())
+		_ = os.Rename(backup, tsubasaBinPath())
+		if len(oldUnit) > 0 {
+			_ = writeFileAtomic(tsubasaUnitPath(), oldUnit, 0644)
+		} else {
+			_ = os.Remove(tsubasaUnitPath()) // 原本没单元：把新写的也撤掉
+		}
+		if hasCmd("systemctl") {
+			_, _ = adminExec("systemctl", "daemon-reload")
+		}
+		if hasCmd("systemctl") {
+			_, _ = adminExec("systemctl", "restart", tsubasaUnit)
+		}
+		err := fmt.Errorf("更新到 v%s 失败，已回滚旧版 v%s（节点端口/密码/链接不变）: %w", latest, st.Version, cause)
+		recordOp("更新 tsubasa 节点", "v"+st.Version+" → v"+latest, err)
+		return st, false, latest, err
+	}
+	if err := os.Rename(tsubasaBinPath(), backup); err != nil {
+		return st, false, latest, fmt.Errorf("备份旧 tsubasa 程序失败，服务未动: %w", err)
+	}
+	if err := os.Rename(staged, tsubasaBinPath()); err != nil {
+		return rollback(fmt.Errorf("替换程序失败: %w", err))
+	}
+	next := *st
+	next.Opened = append([]string{}, st.Opened...) // 不与旧状态共用切片
+	next.Version = latest
+	next.TCPListen = newTCP
+	if newTCP != st.TCPListen {
+		// 新版 -tcp-listen 支持变了（旧 TCP 通道已移除）：单元同步改，
+		// 不然旧单元带新版不认的 flag 服务起不来。
+		if err := writeFileAtomic(tsubasaUnitPath(), []byte(tsubasaUnitContent(&next)), 0644); err != nil {
+			return rollback(fmt.Errorf("写服务单元失败: %w", err))
+		}
+		if hasCmd("systemctl") {
+			if out, err := adminExec("systemctl", "daemon-reload"); err != nil {
+				return rollback(fmt.Errorf("systemctl daemon-reload 失败: %s", trimOut(out)))
+			}
+		}
+	}
+	if out, err := adminExec("systemctl", "restart", tsubasaUnit); err != nil {
+		return rollback(fmt.Errorf("重启服务失败: %s", trimOut(out)))
+	}
+	if tsubasaStartWait > 0 {
+		time.Sleep(tsubasaStartWait)
+	}
+	if !tsubasaUnitActive() {
+		tail := tsubasaJournalTail(20)
+		if tail != "" {
+			return rollback(fmt.Errorf("新版服务没起来，日志：%s", tail))
+		}
+		return rollback(fmt.Errorf("新版服务没起来"))
+	}
+	// 服务已在新版上：同步 TCP 放行与 opened 记录，失败只报尾巴不回滚。
+	var tailErrs []string
+	if newTCP && !st.TCPListen {
+		chain := nftChain("inet filter script_input")
+		wasOpen := nftPortOpen(chain, st.Port, "tcp")
+		if err := allowPort(st.Port, "tcp"); err != nil {
+			tailErrs = append(tailErrs, fmt.Sprintf("放行 TCP 端口 %d 失败: %v", st.Port, err))
+		} else if !wasOpen {
+			next.Opened = append(next.Opened, "tcp:"+strconv.Itoa(st.Port))
+		}
+	}
+	if !newTCP && st.TCPListen {
+		tcpEntry := "tcp:" + strconv.Itoa(st.Port)
+		var kept []string
+		had := false
+		for _, o := range st.Opened {
+			if o == tcpEntry {
+				had = true
+				continue
+			}
+			kept = append(kept, o)
+		}
+		next.Opened = kept
+		if had {
+			if cf := tsubasaCloseOpened([]string{tcpEntry}); len(cf) > 0 {
+				tailErrs = append(tailErrs, cf...)
+			}
+		}
+	}
+	if err := saveTsubasaState(&next); err != nil {
+		tailErrs = append(tailErrs, "保存状态失败（卡片版本可能还是旧的）: "+err.Error())
+	}
+	_ = os.Remove(backup)
+	var opErr error
+	if len(tailErrs) > 0 {
+		opErr = fmt.Errorf("已更新到 v%s（节点端口/密码/链接不变），但：%s", latest, strings.Join(tailErrs, "；"))
+	}
+	recordOp("更新 tsubasa 节点", "v"+st.Version+" → v"+latest, opErr)
+	return &next, true, latest, opErr
+}
+
 // ---- API ----
 
 func handleTsubasaGet(w http.ResponseWriter, r *http.Request) {
@@ -716,6 +906,27 @@ func handleTsubasaRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.ok(nil)
+}
+
+func handleTsubasaUpdate(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	warpNoStore(w) // 响应带节点链接（含密码）
+	st, updated, latest, err := tsubasaUpdate()
+	if err != nil && !updated {
+		c.fail(http.StatusOK, "%s", err.Error())
+		return
+	}
+	resp := map[string]any{"updated": updated, "latest": latest}
+	if st != nil {
+		resp["node"] = tsubasaView(st)
+	}
+	if err != nil {
+		resp["error"] = err.Error() // 已更新但有尾巴：卡片照刷，错误照报
+	}
+	c.ok(resp)
 }
 
 func handleTsubasaLog(w http.ResponseWriter, r *http.Request) {
