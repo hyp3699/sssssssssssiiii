@@ -1465,8 +1465,21 @@ func nftAddrKey(s string) string {
 // AWS CloudFront / Gcore）用 nft 集合引用（@cf_ipv4 等 6 个集合）。
 // Gcore 公开段是上千个 /32，逐个展开成规则会把 nft 规则数打爆（每条规则
 // 逐包线性匹配），必须走集合；集合内容由 syncCDNIPs / 后台刷新同步。
+//
+// 或模式（特定 IP + 地区、两个都满足关）例外：防火墙 TCP 不再按来源
+// 预筛，整端口放行到 nginx 层统一判「特定 IP 或 地区」（http gate +
+// 443 stream 判定，豁免路径也在 nginx 层放行）。此前靠 script_input
+// 地区集合 accept 让省内直连过防火墙，集合被 flush/内容过期时 accept
+// 永不命中、省内非名单 IP 在到达 nginx 前被默认 drop，且对账只查集合
+// 存在不查元素、修不回来（2026-12-30 huang 实测：四川 IP + 四川地区
+// + 或模式直连打不开）。443 须 stream 判定已装上才放开（Reality/无
+// SNI 分支有人判），没装上保持旧预筛口径。
 func nginxCustomFirewallSpecs(port int, ips []string) []string {
 	base := "tcp dport " + strconv.Itoa(port)
+	if portProvinceModeOf(port) == "nginx" && orActiveProto(port, "tcp") &&
+		(port != streamJudgePort || streamJudgeReady()) {
+		return []string{base}
+	}
 	var out []string
 	seen := map[string]bool{}
 	for _, raw := range ips {
@@ -1563,7 +1576,8 @@ func nginxCustomFirewallSpecKey(spec string) string {
 	return strings.Join(strings.Fields(spec), " ")
 }
 
-// nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好「特定 IP ∪ 三家 CDN 集合」。
+// nginxCustomFirewallInSync 防火墙 TCP 放行是不是正好期望形态（单设特定 IP：
+// 「特定 IP ∪ 三家 CDN 集合」；或模式：整端口放行到 nginx 层统一判定）。
 func nginxCustomFirewallInSync(port int, ips []string) bool {
 	want := map[string]bool{}
 	for _, s := range nginxCustomFirewallSpecs(port, ips) {
@@ -1588,8 +1602,9 @@ func nginxCustomFirewallInSync(port int, ips []string) bool {
 	return true
 }
 
-// applyNginxCustomFirewall 把端口 TCP 放行规则重写成「特定 IP ∪ 三家 CDN
-// 集合」（先删旧规则再写，失败回滚到操作前）。
+// applyNginxCustomFirewall 把端口 TCP 放行规则重写成期望形态（单设：
+// 「特定 IP ∪ 三家 CDN 集合」；或模式：整端口放行到 nginx 层统一判定，
+// 先删旧规则再写，失败回滚到操作前）。
 func applyNginxCustomFirewall(port int, ips []string) error {
 	if !haveCmd("nft") {
 		return fmt.Errorf("没有 nft 命令，无法放行端口")
@@ -1626,7 +1641,9 @@ func applyNginxCustomFirewall(port int, ips []string) error {
 }
 
 // ensureNginxCustomFirewall 把 nginx 特定 IP 端口的防火墙 TCP 放行对成
-// 「特定 IP ∪ 三家 CDN 集合」（放行被外部删掉时补回、CDN 段刷新后跟上）。
+// 期望形态（单设「特定 IP ∪ 三家 CDN 集合」/ 或模式整端口放行到 nginx
+// 层；放行被外部删掉时补回、CDN 段刷新后跟上、存量或配置升级后分钟
+// 对账自动迁到新形态，不用用户删了重设）。
 // 对账在保存锁外跑：动手前再读一次状态，用户刚改/清了该端口特定 IP
 // 就不拿旧列表覆盖（否则清除后防火墙被写回旧白名单、状态已空没人再对）。
 func ensureNginxCustomFirewall(port int, ips []string) error {

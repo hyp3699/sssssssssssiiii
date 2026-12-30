@@ -418,7 +418,12 @@ func ensureProvSetsNft(port int, force bool) error {
 	if len(norm) == 0 {
 		return nil
 	}
-	if !force && nftSetExists(provSetName(false, port)) && nftSetExists(provSetName(true, port)) {
+	// 集合存在但元素为空（被外部 flush/异常重载）不能跳过：accept 规则
+	// 还在但永不命中，省内直连会被防火墙默认 drop 且对账修不回来。
+	// 豁免段恒并入集合，正常集合元素永不为空。
+	if !force && nftSetExists(provSetName(false, port)) && nftSetExists(provSetName(true, port)) &&
+		len(cdnSetElements(provSetName(false, port))) > 0 &&
+		len(cdnSetElements(provSetName(true, port))) > 0 {
 		return nil
 	}
 	db := provinceDBCurrent()
@@ -502,7 +507,15 @@ func reapplyPortCombineLocked(port int) error {
 	}
 	if portProvinceModeOf(port) == "nginx" {
 		// syncNginxProvince 内部已同步地区集合 accept
-		return syncNginxProvince()
+		if err := syncNginxProvince(); err != nil {
+			return err
+		}
+		// 或/与切换后防火墙形态要跟上（或模式整端口放行到 nginx 层、
+		// 切回与/单设收紧回特定 IP ∪ CDN 段），不等分钟对账。
+		if ips := portCustomIPsOf(port); len(ips) > 0 {
+			return ensureNginxCustomFirewall(port, ips)
+		}
+		return nil
 	}
 	if !haveCmd("nft") {
 		return fmt.Errorf("没有 nft 命令，无法重算端口 %d 限制规则", port)

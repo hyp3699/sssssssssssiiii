@@ -762,6 +762,13 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 			if err := syncNginxProvince(); err != nil {
 				return nil, err
 			}
+			// 地区关掉后只剩特定 IP：防火墙从或模式整端口放行收紧回
+			// 「特定 IP ∪ 三家 CDN 段」，不等分钟对账。
+			if ips := portCustomIPsOf(port); len(ips) > 0 {
+				if err := ensureNginxCustomFirewall(port, ips); err != nil {
+					return nil, err
+				}
+			}
 		}
 		return nil, nil
 	}
@@ -807,6 +814,13 @@ func setPortProvinces(port int, provinces []string) ([]string, error) {
 		}
 		if err := syncNginxProvince(); err != nil {
 			return nil, err
+		}
+		// 双设或模式：防火墙 TCP 整端口放行到 nginx 层统一判「特定 IP
+		// 或 地区」，保存即生效不等分钟对账（单设地区无特定 IP 不动）。
+		if ips := portCustomIPsOf(port); len(ips) > 0 {
+			if err := ensureNginxCustomFirewall(port, ips); err != nil {
+				return nil, err
+			}
 		}
 		if w, oerr := autoPersistForcedCombineOr(port); oerr != nil {
 			warnings = append(warnings, "同时启用了特定 IP 与地区限制，应改为「满足其一放行」，但开关状态保存失败："+oerr.Error())
@@ -992,6 +1006,8 @@ func portProvinceKernelInSync() bool {
 		}
 		if !portProvRulesMatchProtos(nftPortProvRuleLines(port), connLogEnabledPorts()[port], len(orSpecs), protoCount) ||
 			!nftSetExists(provSetName(false, port)) || !nftSetExists(provSetName(true, port)) ||
+			len(cdnSetElements(provSetName(false, port))) == 0 ||
+			len(cdnSetElements(provSetName(true, port))) == 0 ||
 			len(orRegionAcceptScriptLines(port, orRegionAcceptSpecs(port))) > 0 {
 			return false
 		}

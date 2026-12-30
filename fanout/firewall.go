@@ -1121,6 +1121,9 @@ func setPortIPRestriction(port int, proto, ipMode string, customIPs, cdn []strin
 			return "", nil, err
 		}
 		msg := "该端口是 nginx 网页服务，特定 IP 按还原的真实 IP 判定，套 CDN（Cloudflare / AWS CloudFront / Gcore）也能认；防火墙只放特定 IP 与三家 CDN 回源段"
+		if portProvinceModeOf(port) == "nginx" && orActiveProto(port, "tcp") {
+			msg = "该端口是 nginx 网页服务，同时启用了特定 IP 与地区限制（满足其一放行）：防火墙放行到 nginx 层统一判定，特定 IP 或允许地区满足一个即可，套 CDN 按还原的真实 IP 判"
+		}
 		if len(warnings) > 0 {
 			msg += "；" + strings.Join(warnings, "；")
 		}
