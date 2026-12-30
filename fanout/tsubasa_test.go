@@ -94,7 +94,8 @@ func TestTsubasaAddFlow(t *testing.T) {
 		t.Fatalf("添加应返回节点: %v", out)
 	}
 	if node["port"] != float64(20000) || node["port_end"] != float64(20007) ||
-		node["version"] != tsubasaVersion || node["active"] != true || node["tcp_listen"] != true {
+		node["version"] != tsubasaVersion || node["latest_version"] != tsubasaVersion ||
+		node["outdated"] != false || node["active"] != true || node["tcp_listen"] != true {
 		t.Errorf("节点卡数据不对: %v", node)
 	}
 	link, _ := node["link"].(string)
@@ -167,6 +168,23 @@ func TestTsubasaAddFlow(t *testing.T) {
 		t.Errorf("GET 应返回节点: %v", got)
 	}
 	_ = lp
+}
+
+func TestTsubasaViewOutdatedHint(t *testing.T) {
+	setupPanel(t)
+	st := &tsubasaState{Port: 20000, Password: "abcXYZ123", Version: "313.43"}
+	v := tsubasaView(st)
+	if v["outdated"] != true || v["latest_version"] != tsubasaVersion {
+		t.Errorf("旧版节点应标 outdated 并带最新版本: %v", v)
+	}
+	st.Version = tsubasaVersion
+	if v := tsubasaView(st); v["outdated"] != false {
+		t.Errorf("当前版本不该标 outdated: %v", v)
+	}
+	st.Version = ""
+	if v := tsubasaView(st); v["outdated"] != false {
+		t.Errorf("缺版本号不该标 outdated: %v", v)
+	}
 }
 
 func TestTsubasaLinkExact(t *testing.T) {

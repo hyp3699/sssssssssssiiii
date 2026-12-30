@@ -30,7 +30,7 @@ import (
 // 子机 agent 执行（servers.go serverProxy），每台 VPS 各自一个节点，
 // 前端按 srvData.tsubasa / srvStale 防串台（照 WARP 栏形态）。
 const (
-	tsubasaVersion     = "313.43" // 钉版本（2026-12-28 发布，兼容 310/312/313 客户端）
+	tsubasaVersion     = "313.71" // 钉版本（2026-12-29 发布：修 ≤313.43 知道密码即可停服的漏洞；兼容 310/312/313 客户端）
 	tsubasaUnit        = "fanout-tsubasa"
 	tsubasaDefaultPort = 20000
 	tsubasaPortSpan    = 8 // UDP 段 port..port+7（-listen :port-port+7）
@@ -174,15 +174,17 @@ func tsubasaView(st *tsubasaState) map[string]any {
 		link = v6
 	}
 	return map[string]any{
-		"port":       st.Port,
-		"port_end":   st.Port + tsubasaPortSpan - 1,
-		"version":    st.Version,
-		"active":     tsubasaUnitActive(),
-		"tcp_listen": st.TCPListen,
-		"link":       link,
-		"link_ipv4":  v4,
-		"link_ipv6":  v6,
-		"created_at": st.CreatedAt,
+		"port":           st.Port,
+		"port_end":       st.Port + tsubasaPortSpan - 1,
+		"version":        st.Version,
+		"latest_version": tsubasaVersion,
+		"outdated":       st.Version != "" && st.Version != tsubasaVersion,
+		"active":         tsubasaUnitActive(),
+		"tcp_listen":     st.TCPListen,
+		"link":           link,
+		"link_ipv4":      v4,
+		"link_ipv6":      v6,
+		"created_at":     st.CreatedAt,
 	}
 }
 

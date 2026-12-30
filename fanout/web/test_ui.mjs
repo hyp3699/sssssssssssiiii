@@ -8238,11 +8238,12 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   const tLink6 = 'tsubasa://abcdefghijklmnopqrstuvwxyz234567@[2001:db8::1]:20000?obfs=tls&fec=1&cc=0&streams=1&hop=10m#tsubasa';
   assert(!tLink.includes('transport=auto') && !adminSrcT.includes('x-transport'),
     'Tsubasa 链接不带旧 transport=auto 参数');
-  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', active: true,
+  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.71', latest_version: '313.71', outdated: false, active: true,
     tcp_listen: true, link: tLink, link_ipv4: tLink, link_ipv6: tLink6, created_at: '2026-12-29 20:00:00'}});
   const tHTML = el('#tsubasanode').innerHTML;
   assert(tHTML.includes('运行中') && tHTML.includes('UDP 20000-20007') && tHTML.includes('TCP 20000')
-    && tHTML.includes('v313.43'), 'Tsubasa 卡片显示运行状态/端口段/版本');
+    && tHTML.includes('v313.71'), 'Tsubasa 卡片显示运行状态/端口段/版本');
+  assert(!tHTML.includes('运行的是旧版'), 'Tsubasa 新版不显示旧版升级提示');
   assert(tHTML.includes('data-tact="link">链接</button>') && tHTML.includes('data-tact="restart"')
     && tHTML.includes('data-tact="log"') && tHTML.includes('data-tact="delete"'),
     'Tsubasa 卡片有链接/重启/日志/删除按钮（复制按钮已改链接）');
@@ -8264,7 +8265,15 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(el('#tsubasaAddWrap').hidden === true && el('#tcount').textContent === '1 个',
     '已有 Tsubasa 节点时藏起添加（单节点，先删再加）');
 
-  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', active: false,
+  // 旧版节点（313.43）：卡片提示新版与升级路径（删除重加，会换新密码和链接）
+  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.43', latest_version: '313.71', outdated: true,
+    active: true, tcp_listen: false, link: tLink, link_ipv4: tLink, link_ipv6: '', created_at: ''}});
+  const tOldHTML = el('#tsubasanode').innerHTML;
+  assert(tOldHTML.includes('v313.43') && tOldHTML.includes('运行的是旧版 v313.43')
+    && tOldHTML.includes('最新 v313.71') && tOldHTML.includes('删除后重新添加即可升级'),
+    'Tsubasa 旧版卡片提示有新版与升级路径');
+
+  ctx.renderTsubasa({node: {port: 20000, port_end: 20007, version: '313.71', latest_version: '313.71', outdated: false, active: false,
     tcp_listen: false, link: '', created_at: ''}});
   assert(el('#tsubasanode').innerHTML.includes('已停止')
     && el('#tsubasanode').innerHTML.includes('读不到公网 IP'),

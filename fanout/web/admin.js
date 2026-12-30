@@ -5725,6 +5725,12 @@ function tsubasaCardHTML(n){
   const linkLine = n.link
     ? '<div class="sub">' + esc(warpLinkPreview(n.link)) + '</div>'
     : '<div class="sub">读不到公网 IP，链接生成不了</div>';
+  // 旧版程序（如 313.43）：提示有新版，删除后重新添加即可升级（会换新密码和链接）。
+  // 老版子机不返 outdated/latest_version，不显示这行。
+  const oldLine = n.outdated
+    ? '<div class="sub">运行的是旧版 v' + esc(n.version || '') + '，最新 v' + esc(n.latest_version || '')
+      + '（官方安全修复）：删除后重新添加即可升级，会换新密码和链接</div>'
+    : '';
   return '<div class="card lcard tsubasacard" data-link="' + esc(n.link || '') + '">'
     + '<div class="top"><span class="name">tsubasa</span>'
     + tag(n.active ? 'ok' : 'bad', n.active ? '运行中' : '已停止')
@@ -5736,6 +5742,7 @@ function tsubasaCardHTML(n){
     + '<button type="button" class="danger" data-tact="delete">删除</button>'
     + '</span></div>'
     + '<div class="sub">' + esc(ports) + (n.created_at ? ' · ' + esc(n.created_at) : '') + '</div>'
+    + oldLine
     + linkLine
     + '</div>';
 }
