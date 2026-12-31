@@ -7798,6 +7798,12 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     && fwHtml.includes('class="provovwhere">') && fwHtml.includes('id="fwmProvOvFix">修正IP</button>'),
     '连接地区限制下方一行显示当前连接 IP/具体 IP/地区/修正 IP 按钮');
   assert(fwHtml.indexOf('当前连接IP:') > fwHtml.indexOf('id="fwmProvOpen"'), '当前连接 IP 行在连接地区限制下方');
+  assert(!fwHtml.includes('判错时点'), '判定修正提示段已删除');
+  // 加载失败不再静默装空：该行显示失败原因
+  ctx.provOverrideState = { error: '需要安全验证' };
+  const provErrHtml = ctx.provOverrideHTML('fwm');
+  assert(provErrHtml.includes('加载失败：需要安全验证'), '当前连接 IP 加载失败显示原因');
+  ctx.provOverrideState = null;
   assert(fwHtml.includes('通过防火墙（nftables）按端口统一限制') && fwHtml.includes('节点 / 网页等') && !fwHtml.includes('SSH') &&
     fwHtml.includes('fail-closed') && fwHtml.includes('Docker 发布端口') && fwHtml.includes('CDN 回源'),
     '#fwmanage 显示按端口 nftables 说明（fail-closed/CDN/DNAT 口径，无 SSH 举例）');

@@ -5298,7 +5298,8 @@ var provOverrideState = null;
 function provOverrideHTML(pfx){
   pfx = pfx || 'fwm';
   const d = provOverrideState || {};
-  const where = d.current_country === 'FOREIGN' ? '境外' : (d.current_province || '未知地区');
+  const where = d.error ? '加载失败：' + d.error
+    : (d.current_country === 'FOREIGN' ? '境外' : (d.current_province || '未知地区'));
   const list = (d.overrides || []).map(o =>
     '<div class="drow"><span class="grow">已修正 ' + esc(o.prefix) + ' → ' + esc(o.province) + '</span>'
     + '<button class="danger" data-provovdel="' + esc(o.prefix) + '">删除</button></div>').join('');
@@ -5306,7 +5307,6 @@ function provOverrideHTML(pfx){
     + '<input id="' + pfx + 'ProvOvIP" class="provovip" type="text" value="' + esc(d.current_ip || '')
     + '" placeholder="具体 IP（可改）"><span class="provovwhere">' + esc(where) + '</span>'
     + '<button id="' + pfx + 'ProvOvFix">修正IP</button></div>'
-    + '<div class="hintline">判错时点「修正IP」：服务器在线查输入框 IP 的归属地并保存（IPv6 /64、IPv4 /24 段）。开 VPN 时当前 IP 是 VPN 出口，直连判错改成直连 IP 再修正。</div>'
     + (list ? '<div class="dlist">' + list + '</div>' : '');
 }
 async function loadProvOverrides(pfx){

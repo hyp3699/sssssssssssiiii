@@ -78,6 +78,7 @@ func newUnlockEnv(t *testing.T) *unlockEnv {
 	mux.HandleFunc("/api/agent/info", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"ok": "info"})
 	})
+	mux.HandleFunc("/api/settings/province-overrides", apiProvinceOverrides(a))
 	mux.HandleFunc("/api/settings/passkeys", apiPasskeys(a))
 	mux.HandleFunc("/api/settings/passkeys/", apiPasskeys(a))
 	registerUnlockRoutes(mux, a)
@@ -142,6 +143,18 @@ func TestUnlockGateBlocksSensitivePaths(t *testing.T) {
 	// 首页、节点、出口隧道、子机心跳这些非敏感接口不受影响
 	for _, p := range []string{"/api/exits", "/api/nodes", "/api/agent/info"} {
 		e.wantOpen(t, p)
+	}
+	// 地区判定修正：未解锁 GET 直接拿到当前连接 IP（弹窗一行要显示），POST 保存仍要验证。
+	code, out := e.do(t, http.MethodGet, "/api/settings/province-overrides", "")
+	if code != http.StatusOK || out["current_ip"] != "203.0.113.21" {
+		t.Fatalf("未解锁 GET province-overrides 应返回当前 IP，实际 %d %v", code, out)
+	}
+	if _, ok := out["current_province"]; !ok {
+		t.Fatalf("GET province-overrides 应带 current_province 字段: %v", out)
+	}
+	code, out = e.do(t, http.MethodPost, "/api/settings/province-overrides", `{"action":"delete","prefix":"203.0.113.0/24"}`)
+	if code != http.StatusForbidden || out["need_unlock"] != true {
+		t.Fatalf("未解锁 POST province-overrides 应 403 + need_unlock，实际 %d %v", code, out)
 	}
 }
 
@@ -297,15 +310,22 @@ func TestUnlockWithPasskey(t *testing.T) {
 func TestNeedsUnlockPaths(t *testing.T) {
 	for _, p := range []string{"/api/servers", "/api/servers/add", "/api/term/ws", "/api/term/files/a",
 		"/api/ssh", "/api/ssh/ws", "/api/fwmgr", "/api/fwmgr/keys", "/api/settings", "/api/settings/passkeys/x"} {
-		if !needsUnlock(p) {
+		if !needsUnlock(http.MethodGet, p) || !needsUnlock(http.MethodPost, p) {
 			t.Fatalf("%s 应该需要解锁", p)
 		}
 	}
 	for _, p := range []string{"/api/exits", "/api/nodes", "/api/nodes/cdn", "/api/exits/x", "/api/agent/info",
 		"/api/settingsx", "/api/serversx", "/sub-json/x", "/api/users"} {
-		if needsUnlock(p) {
+		if needsUnlock(http.MethodGet, p) || needsUnlock(http.MethodPost, p) {
 			t.Fatalf("%s 不该需要解锁", p)
 		}
+	}
+	// 地区判定修正：GET 只读查看不设防（当前连接 IP 一行要直接显示），POST 保存保留验证。
+	if needsUnlock(http.MethodGet, "/api/settings/province-overrides") {
+		t.Fatal("GET province-overrides 不该需要解锁")
+	}
+	if !needsUnlock(http.MethodPost, "/api/settings/province-overrides") {
+		t.Fatal("POST province-overrides 应该需要解锁")
 	}
 }
 

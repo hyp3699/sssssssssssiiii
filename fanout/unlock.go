@@ -30,8 +30,14 @@ var unlockPathPrefixes = []string{
 	"/api/settings", // 系统设置：口令、两步验证、通行密钥、登录会话
 }
 
-// needsUnlock 这个路径要不要解锁。
-func needsUnlock(p string) bool {
+// needsUnlock 这个请求要不要解锁。
+func needsUnlock(method, p string) bool {
+	// 地区判定修正的只读查看（当前连接 IP + 判定省份 + 修正列表）不设防：
+	// 端口/节点弹窗不用解锁就能打开，这一行数据跟着显示（仍需登录）。
+	// 点「修正IP」保存是 POST，改访问判定，保留安全验证。
+	if method == http.MethodGet && p == "/api/settings/province-overrides" {
+		return false
+	}
 	for _, pre := range unlockPathPrefixes {
 		if p == pre || strings.HasPrefix(p, pre+"/") {
 			return true
@@ -93,7 +99,7 @@ func (a *Auth) clearAllUnlocks() {
 // unlockGate 拦需要解锁的接口：没解锁直接 403 + need_unlock，前端据此弹验证窗。
 func unlockGate(a *Auth, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a == nil || !needsUnlock(r.URL.Path) {
+		if a == nil || !needsUnlock(r.Method, r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
