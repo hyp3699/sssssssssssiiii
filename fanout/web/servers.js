@@ -57,7 +57,7 @@ function srvChips(i){
   }).join('');
 }
 
-function srvStats(i){
+function srvStats(i, s){
   const cell = (k, v) => '<div class="st"><span>' + k + '</span><b>' + v + '</b></div>';
   let cpu = '-', mem = '-', disk = '-', net = '-', tot = '-', up = '-';
   if(i){
@@ -71,21 +71,24 @@ function srvStats(i){
   }
   return '<div class="srvstats">' + cell('CPU', cpu) + cell('内存', mem) + cell('磁盘', disk) + '</div>'
     + '<div class="srvstats">' + cell('网络', net) + cell('流量', tot) + cell('运行', up) + '</div>'
-    + srvAvg24(i);
+    + srvAvg24(i, s);
 }
 
-// 24h 平均一行（v1.10.18，每天更新一次）：老版本 agent 没 avg24 字段时
-// 显示「--（等待 agent 更新）」，不显示假的 0%；样本不足 24h 标「不足24h」。
-function srvAvg24(i){
-  let v = '--';
+// 24h 平均一行（v1.10.19）：卡片只显示「CPU x% 详情 · 内存 x% 详情」，
+// 总量/日期/不足24h 只放详情弹窗。老 agent 没 avg24 显示等待更新，
+// 点详情同样提示等待更新，不显示假数据。
+function srvAvg24(i, s){
+  const id = esc((s && s.id) || 'local');
+  const btn = kind => ' <button class="srvdetail" data-usagedetail="' + kind + '" data-srv="' + id + '">详情</button>';
+  let v;
   if(i && i.avg24){
     const a = i.avg24;
-    v = 'CPU ' + (a.cpu_known ? esc(a.cpu) + '%' : '--') + ' · 内存 ' + esc(a.mem) + '%'
-      + (a.mem_total ? '（' + srvBytes(a.mem_used_avg) + '/' + srvBytes(a.mem_total) + '）' : '')
-      + (a.partial ? ' · 不足24h' : '')
-      + (a.updated ? ' · ' + esc(String(a.updated).slice(5)) + ' 更新' : '');
+    v = 'CPU ' + (a.cpu_known ? esc(a.cpu) + '%' : '--') + btn('cpu')
+      + ' · 内存 ' + esc(a.mem) + '%' + btn('mem');
   }else if(i){
-    v = '--（等待 agent 更新）';
+    v = '--（等待 agent 更新）' + btn('cpu');
+  }else{
+    v = '--';
   }
   const g = i && i.cpu_guard;
   const over = !!(g && g.over);
@@ -96,6 +99,47 @@ function srvAvg24(i){
   }
   return '<div class="srvavg' + (over ? ' bad' : '') + '"><span>24h平均</span><b>' + v
     + (over ? ' <span class="badge bad">超提醒线</span>' : '') + '</b></div>' + top;
+}
+
+// 程序级 24h 平均详情弹窗：点开才按需拉，不进心跳。
+var srvUsageID = '', srvUsageKind = 'cpu', srvUsageSeq = 0;
+async function openUsageDetail(id, kind){
+  srvUsageID = id; srvUsageKind = kind === 'mem' ? 'mem' : 'cpu';
+  const seq = ++srvUsageSeq;
+  const title = $('#srvUsageTitle'), body = $('#srvUsageBody'), retry = $('#srvUsageRetry');
+  if(title) title.textContent = srvName(id) + ' · ' + (srvUsageKind === 'mem' ? '内存' : 'CPU') + ' 24h平均详情';
+  if(body) body.innerHTML = '<div class="dim">加载中…</div>';
+  if(retry) retry.hidden = true;
+  openModal('srvusage');
+  let d;
+  try{ d = await postJSON('/api/servers/usage-detail', {id, kind: srvUsageKind}, 'local'); }
+  catch(e){ d = {error: '请求失败'}; }
+  if(seq !== srvUsageSeq) return; // 已切到别的弹窗/重试
+  if(!body) return;
+  if(!d || d.error){
+    body.innerHTML = '<div class="bad">' + esc((d && d.error) || '请求失败') + '</div>';
+    if(retry) retry.hidden = false;
+    return;
+  }
+  const list = (srvUsageKind === 'mem' ? d.mem : d.cpu) || [];
+  let html = '';
+  if(d.partial) html += '<div class="dim">不足24h，按已有 ' + esc(d.hours || 0) + ' 小时平均</div>';
+  else if(d.updated) html += '<div class="dim">' + esc(d.updated) + ' 更新</div>';
+  if(srvUsageKind === 'mem' && d.mem_total) html += '<div class="dim">整机内存平均 ' + esc(d.mem_avg || 0) + '%（'
+    + esc(srvBytes(d.mem_used_avg)) + '/' + esc(srvBytes(d.mem_total)) + '）</div>';
+  if(srvUsageKind === 'cpu' && d.cpu_avg) html += '<div class="dim">整机 CPU 平均 ' + esc(d.cpu_avg) + '%</div>';
+  if(!list.length){
+    html += '<div class="dim">暂无程序数据，等采样攒够再看</div>';
+  }else if(srvUsageKind === 'mem'){
+    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b>'
+      + esc(srvBytes(p.rss)) + ' · ' + esc(p.mem_pct) + '%</b></div>').join('');
+    html += '<div class="dim">各程序常驻内存平均；合计与整机已用对不上属正常（缓存不算在程序头上、共享页多进程重复计）</div>';
+  }else{
+    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b>'
+      + esc(p.cpu) + '%</b></div>').join('');
+    html += '<div class="dim">各程序占整机 CPU 平均；合计小于整机平均属正常（steal/内核不在程序头上，间隔内启动又退出的短命进程也漏计）</div>';
+  }
+  body.innerHTML = html;
 }
 
 function srvRowHTML(s){
@@ -114,7 +158,7 @@ function srvRowHTML(s){
     + '<strong>' + esc(s.name) + '</strong>'
     + (!local && s.online && s.via ? '<span class="badge acc">' + esc(SRV_PATH[s.via] || s.via) + '</span>' : '')
     + '<span class="spacer"></span><span class="' + st.cls + '">' + esc(st.text) + '</span></div>'
-    + '<div class="srvchips">' + srvChips(s.info) + '</div>' + srvStats(s.info)
+    + '<div class="srvchips">' + srvChips(s.info) + '</div>' + srvStats(s.info, s)
     + acts + '</div>';
 }
 
@@ -438,7 +482,8 @@ if(typeof document !== 'undefined') document.addEventListener('click', e => {
   const t = e.target && e.target.closest ? e.target : null;
   if(!t) return;
   let b;
-  if((b = t.closest('[data-srvedit]'))) openSrvEdit(b.dataset.srvedit);
+  if((b = t.closest('[data-usagedetail]'))) openUsageDetail(b.dataset.srv, b.dataset.usagedetail);
+  else if((b = t.closest('[data-srvedit]'))) openSrvEdit(b.dataset.srvedit);
   else if((b = t.closest('[data-srvren]'))) srvRename(b.dataset.srvren);
   else if((b = t.closest('[data-srvtest]'))) srvTest(b.dataset.srvtest);
   else if((b = t.closest('[data-srvdel]'))) srvDelete(b.dataset.srvdel);
@@ -528,6 +573,8 @@ function initServers(){
   if(open) open.onclick = () => openSrvAdd('');
   const add = $('#srvAdd');
   if(add) add.onclick = srvAdd;
+  const usageRetry = $('#srvUsageRetry');
+  if(usageRetry) usageRetry.onclick = () => openUsageDetail(srvUsageID, srvUsageKind);
   const save = $('#seSave');
   if(save) save.onclick = srvEditSave;
   const rp = $('#seRepair');

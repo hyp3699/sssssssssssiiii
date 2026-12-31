@@ -109,7 +109,7 @@ func TestUsageAvgUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	for _, want := range []string{"24h平均", "等待 agent 更新", "不足24h", "avg24", "更新"} {
+	for _, want := range []string{"24h平均", "等待 agent 更新", "avg24", "data-usagedetail", "openUsageDetail", "/api/servers/usage-detail"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("servers.js 缺 %q", want)
 		}
@@ -118,7 +118,13 @@ func TestUsageAvgUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(css), ".srvavg") {
-		t.Fatal("admin.css 缺 .srvavg")
+	if !strings.Contains(string(css), ".srvavg") || !strings.Contains(string(css), ".srvdetail") {
+		t.Fatal("admin.css 缺 .srvavg/.srvdetail")
+	}
+	web, _ := os.ReadFile("web.go")
+	for _, want := range []string{`id="srvusage"`, `id="srvUsageBody"`, `id="srvUsageRetry"`} {
+		if !strings.Contains(string(web), want) {
+			t.Fatalf("web.go 详情弹窗缺 %q", want)
+		}
 	}
 }

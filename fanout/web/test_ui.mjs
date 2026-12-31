@@ -4166,6 +4166,32 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   assert(card.includes('24h平均') && card.includes('等待 agent 更新'), 'VPS 卡片 24h平均行（老 agent 显示等待更新）');
   const overCard = ctx.srvRowHTML({id: 'ab12', name: '东京', online: true, info: {...info, avg24: {cpu: 85, cpu_known: true, mem: 60, updated: '2026-12-31'}, cpu_guard: {over: true, top: [{name: 'sing-box', cpu: 60}]}}});
   assert(overCard.includes('超提醒线') && overCard.includes('占用最高') && overCard.includes('sing-box 60%'), 'VPS 卡片超提醒线标红带 top 进程');
+  // v1.10.19：卡片行严格「CPU x% 详情 · 内存 x% 详情」，总量/日期/不足24h 不上卡片
+  const avgCard = ctx.srvRowHTML({id: 'ab12', name: '东京', online: true, info: {...info,
+    avg24: {cpu: 3.3, cpu_known: true, mem: 34.4, mem_used_avg: 683 * 1048576, mem_total: 2048 * 1048576, partial: true, hours: 5, updated: '2026-12-31'}}});
+  assert(avgCard.includes('CPU 3.3% <button class="srvdetail" data-usagedetail="cpu" data-srv="ab12">详情</button> · 内存 34.4% <button class="srvdetail" data-usagedetail="mem" data-srv="ab12">详情</button>'), '24h平均卡片行格式');
+  assert(!avgCard.includes('不足24h') && !avgCard.includes('683M') && !avgCard.includes('12-31 更新'), '卡片不显示不足24h/总量/日期');
+  // 详情弹窗：按需拉取、程序名转义、不足24h 只在弹窗注明
+  ctx.srvList = [{id: 'local', name: '本机', online: true}, {id: 'ab12', name: '东京', online: true}];
+  const fetchBeforeDetail = ctx.fetch;
+  let detailReq = null;
+  ctx.fetch = async (url, opts) => { detailReq = {url, opts}; return {ok: true, status: 200, json: async () => ({
+    partial: true, hours: 5, updated: '2026-12-31',
+    cpu_avg: 3.3, mem_avg: 34.4, mem_used_avg: 683 * 1048576, mem_total: 2048 * 1048576,
+    cpu: [{name: '<img src=x>', cpu: 2.5}, {name: '其他', cpu: 0.8}],
+    mem: [{name: 'sing-box', rss: 683 * 1048576, mem_pct: 34.4}]})}; };
+  await ctx.openUsageDetail('ab12', 'cpu');
+  assert(detailReq.url === 'api/servers/usage-detail' && JSON.parse(detailReq.opts.body).id === 'ab12', '详情按需走主面板端点');
+  assert(el('#srvUsageTitle').textContent === '东京 · CPU 24h平均详情', '详情弹窗标题带机器名与类型');
+  const usageBody = el('#srvUsageBody').innerHTML;
+  assert(usageBody.includes('不足24h，按已有 5 小时平均') && usageBody.includes('&lt;img') && !usageBody.includes('<img'), '弹窗注明时段且程序名转义');
+  assert(usageBody.includes('2.5%') && usageBody.includes('其他') && usageBody.includes('steal'), 'CPU 详情榜与口径说明');
+  await ctx.openUsageDetail('ab12', 'mem');
+  assert(el('#srvUsageBody').innerHTML.includes('683M · 34.4%') && el('#srvUsageBody').innerHTML.includes('整机内存平均 34.4%（683M/2.0G）'), '内存详情榜 RSS+占比+整机总量');
+  ctx.fetch = async () => ({ok: true, status: 200, json: async () => ({error: '子机版本过旧，等待 agent 更新'})});
+  await ctx.openUsageDetail('ab12', 'cpu');
+  assert(el('#srvUsageBody').innerHTML.includes('等待 agent 更新') && el('#srvUsageRetry').hidden === false, '详情失败弹窗报错可重试');
+  ctx.fetch = fetchBeforeDetail;
   assert(adminCss.includes('.srvsel{flex:0 1 300px;min-width:0}') && adminCss.includes('max-width:300px'), 'VPS 切换器加宽到 300px，可收缩');
   for (const b of ['data-term="ab12"', 'data-srvedit="ab12"', 'data-srvtest="ab12"', 'data-srvdel="ab12"']) assert(card.includes(b), '卡片按钮：' + b);
   const localCard = ctx.srvRowHTML({id: 'local', name: '本机', online: true, info});

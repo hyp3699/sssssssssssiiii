@@ -1134,6 +1134,41 @@ func registerServerRoutes(mux *http.ServeMux, store *serverStore) {
 		}
 		c.ok(map[string]any{"id": e.ID, "name": e.Name})
 	}))
+	// 24h 程序详情按需拉取（不进心跳）：本机读本地聚合，子机经 mTLS 拉。
+	mux.HandleFunc("/api/servers/usage-detail", post(func(c *apiCtx) {
+		var b struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		}
+		if !c.decode(&b) {
+			return
+		}
+		if b.Kind != "cpu" && b.Kind != "mem" {
+			c.fail(http.StatusOK, "参数不对")
+			return
+		}
+		if b.ID == "local" {
+			c.ok(currentUsageDetail())
+			return
+		}
+		e, ok := store.get(b.ID)
+		if !ok {
+			c.fail(http.StatusOK, "VPS 不存在")
+			return
+		}
+		var detail usageDetail
+		ctx, cancel := context.WithTimeout(c.r.Context(), 15*time.Second)
+		err := store.agentJSON(ctx, e, http.MethodGet, "/api/agent/usage-detail", nil, &detail)
+		cancel()
+		if err != nil {
+			if err == errAgentOld || strings.Contains(err.Error(), "子机不支持此操作") {
+				err = fmt.Errorf("子机版本过旧，没有程序详情，等待 agent 更新")
+			}
+			c.fail(http.StatusOK, "%s", err.Error())
+			return
+		}
+		c.ok(detail)
+	}))
 	mux.HandleFunc("/api/servers/rename", post(func(c *apiCtx) {
 		var b struct{ ID, Name string }
 		if !c.decode(&b) {

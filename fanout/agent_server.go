@@ -237,6 +237,10 @@ func (a *agentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		handleAgentCPUGuard(w, r)
 		return
 	}
+	if ok && p == "/api/agent/usage-detail" {
+		handleAgentUsageDetail(w, r)
+		return
+	}
 	if ok && p == "/api/agent/unpair" {
 		a.handleUnpair(w, r)
 		return

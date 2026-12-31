@@ -157,7 +157,11 @@ func validateCPUGuard(s cpuGuardSettings) error {
 type procTicks struct {
 	name  string
 	ticks uint64
+	start uint64 // starttime，识别 PID 复用
+	rss   uint64
 }
+
+var procPageSize = uint64(os.Getpagesize())
 
 var (
 	procPrevMu   sync.Mutex
@@ -168,24 +172,38 @@ var (
 // parseProcStat 解析 /proc/<pid>/stat 的 comm 与 utime+stime（字段 14/15）。
 // comm 在括号里、可能含空格和括号，从最后一个 ')' 后数。
 func parseProcStat(b []byte) (string, uint64, bool) {
+	name, ticks, _, _, ok := parseProcStatFull(b)
+	return name, ticks, ok
+}
+
+// parseProcStatFull 另解析 starttime（字段22→f[19]）与 rss 页数（字段24→f[21]）。
+func parseProcStatFull(b []byte) (name string, ticks, start, rss uint64, ok bool) {
 	s := string(b)
 	open := strings.IndexByte(s, '(')
 	close := strings.LastIndexByte(s, ')')
 	if open < 0 || close <= open {
-		return "", 0, false
+		return "", 0, 0, 0, false
 	}
-	name := s[open+1 : close]
+	name = s[open+1 : close]
 	f := strings.Fields(s[close+1:])
 	// f[0]=state(字段3)，utime=字段14 → f[11]，stime=字段15 → f[12]
 	if len(f) < 13 {
-		return "", 0, false
+		return "", 0, 0, 0, false
 	}
 	ut, err1 := strconv.ParseUint(f[11], 10, 64)
 	st, err2 := strconv.ParseUint(f[12], 10, 64)
 	if err1 != nil || err2 != nil {
-		return "", 0, false
+		return "", 0, 0, 0, false
 	}
-	return name, ut + st, true
+	if len(f) > 19 {
+		start, _ = strconv.ParseUint(f[19], 10, 64)
+	}
+	if len(f) > 21 {
+		if pages, err := strconv.ParseInt(f[21], 10, 64); err == nil && pages > 0 {
+			rss = uint64(pages) * procPageSize
+		}
+	}
+	return name, ut + st, start, rss, true
 }
 
 func cleanProcName(name string) string {
@@ -201,12 +219,15 @@ func cleanProcName(name string) string {
 	return name
 }
 
-// sampleTopProcs 读全部进程 ticks，与上次采样差值算占整机百分比，取 top 5。
-// USER_HZ 在 Linux 上恒为 100。首次采样无差值，返回 nil。
-func sampleTopProcs(now time.Time) []topProc {
+// sampleProcesses 读全部进程，与上次采样差值按程序名聚合：CPU 占整机
+// 百分比 + 当前 RSS 合计；同时给出提醒线用的 top5。USER_HZ 恒为 100。
+// 首次采样无差值，CPU 记 -1（RSS 照常）。新进程/PID 复用（starttime 或
+// 名字变了、ticks 倒退）按新进程处理：其全部 CPU 时间计入本间隔并封顶
+// 整机上限，不算出负数或天文数字。
+func sampleProcesses(now time.Time) (map[string]procUsageSample, []topProc) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	cur := map[int]procTicks{}
 	for _, e := range entries {
@@ -218,41 +239,153 @@ func sampleTopProcs(now time.Time) []topProc {
 		if err != nil {
 			continue
 		}
-		if name, ticks, ok := parseProcStat(b); ok {
-			cur[pid] = procTicks{name: cleanProcName(name), ticks: ticks}
+		if name, ticks, start, rss, ok := parseProcStatFull(b); ok {
+			cur[pid] = procTicks{name: cleanProcName(name), ticks: ticks, start: start, rss: rss}
 		}
 	}
 	procPrevMu.Lock()
 	prev, prevT := procPrev, procPrevTime
 	procPrev, procPrevTime = cur, now
 	procPrevMu.Unlock()
-	if prev == nil {
-		return nil
-	}
-	elapsed := now.Sub(prevT).Seconds()
-	if elapsed <= 0 {
-		return nil
-	}
 	cores := cpuGuardCores()
 	if cores < 1 {
 		cores = 1
 	}
-	var list []topProc
+	agg := map[string]procUsageSample{}
+	elapsed := now.Sub(prevT).Seconds()
+	known := prev != nil && elapsed > 0
 	for pid, c := range cur {
-		p, ok := prev[pid]
-		if !ok || c.ticks <= p.ticks {
-			continue
+		a := agg[c.name]
+		a.Name = c.name
+		a.RSS += c.rss
+		if !known {
+			a.CPU = -1
+		} else {
+			var delta uint64
+			if p, ok := prev[pid]; ok && identitySame(p, c) {
+				if c.ticks >= p.ticks {
+					delta = c.ticks - p.ticks
+				}
+			} else {
+				delta = c.ticks // 新进程或 PID 复用
+			}
+			if max := uint64(elapsed * 100 * float64(cores)); delta > max {
+				delta = max
+			}
+			a.CPU += float64(delta) / (elapsed * 100 * float64(cores)) * 100
 		}
-		pct := float64(c.ticks-p.ticks) / (elapsed * 100 * float64(cores)) * 100
-		if pct >= 0.1 {
-			list = append(list, topProc{Name: c.name, CPU: round1(pct)})
+		agg[c.name] = a
+	}
+	for name, a := range agg {
+		if a.CPU > 100 {
+			a.CPU = 100 // 多个同名新进程聚合封顶整机
+			agg[name] = a
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].CPU > list[j].CPU })
+	if !known {
+		return agg, nil
+	}
+	var list []topProc
+	for _, a := range agg {
+		if a.CPU >= 0.1 {
+			list = append(list, topProc{Name: a.Name, CPU: round1(a.CPU)})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].CPU != list[j].CPU {
+			return list[i].CPU > list[j].CPU
+		}
+		return list[i].Name < list[j].Name
+	})
 	if len(list) > 5 {
 		list = list[:5]
 	}
-	return list
+	return agg, list
+}
+
+// identitySame 同一进程判定以 starttime 为准：exec/prctl 改名不重置
+// （否则一生 CPU 时间全计入本间隔打出假尖峰）；starttime 缺失才退回
+// 名字+ticks 单调判定。
+func identitySame(p, c procTicks) bool {
+	if p.start != 0 && c.start != 0 {
+		return p.start == c.start
+	}
+	return p.name == c.name && c.ticks >= p.ticks
+}
+
+func sampleTopProcs(now time.Time) []topProc {
+	_, top := sampleProcesses(now)
+	return top
+}
+
+// truncateProcSample 每样本只存 CPU/RSS 各 top20 的并集，其余合计进
+// other，防 usage 文件随进程数膨胀。
+func truncateProcSample(agg map[string]procUsageSample) ([]procUsageSample, float64, uint64) {
+	if len(agg) == 0 {
+		return nil, -1, 0
+	}
+	all := make([]procUsageSample, 0, len(agg))
+	for _, a := range agg {
+		all = append(all, a)
+	}
+	keep := map[string]bool{}
+	byCPU := append([]procUsageSample(nil), all...)
+	sort.Slice(byCPU, func(i, j int) bool {
+		if byCPU[i].CPU != byCPU[j].CPU {
+			return byCPU[i].CPU > byCPU[j].CPU
+		}
+		return byCPU[i].Name < byCPU[j].Name
+	})
+	for i, a := range byCPU {
+		if i >= 20 {
+			break
+		}
+		keep[a.Name] = true
+	}
+	byRSS := append([]procUsageSample(nil), all...)
+	sort.Slice(byRSS, func(i, j int) bool {
+		if byRSS[i].RSS != byRSS[j].RSS {
+			return byRSS[i].RSS > byRSS[j].RSS
+		}
+		return byRSS[i].Name < byRSS[j].Name
+	})
+	for i, a := range byRSS {
+		if i >= 20 {
+			break
+		}
+		keep[a.Name] = true
+	}
+	var kept []procUsageSample
+	otherCPU, otherRSS := -1.0, uint64(0)
+	for _, a := range all {
+		if keep[a.Name] {
+			if a.CPU >= 0 {
+				a.CPU = round2(a.CPU)
+			}
+			kept = append(kept, a)
+			continue
+		}
+		otherRSS += a.RSS
+		if a.CPU >= 0 {
+			if otherCPU < 0 {
+				otherCPU = 0
+			}
+			otherCPU += a.CPU
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Name < kept[j].Name })
+	known := false
+	for _, a := range all {
+		if a.CPU >= 0 {
+			known = true
+		}
+	}
+	if otherCPU >= 0 {
+		otherCPU = round2(otherCPU)
+	} else if known {
+		otherCPU = 0
+	}
+	return kept, otherCPU, otherRSS
 }
 
 // ---- 配额（systemd drop-in） ----
@@ -516,9 +649,9 @@ func setCPUGuard(s cpuGuardSettings) error {
 	return nil
 }
 
-// cpuGuardTick 采样时调用：更新 top 进程；24h 平均超线时记录触发 top。
-func cpuGuardTick(now time.Time) {
-	top := sampleTopProcs(now)
+// cpuGuardTickTop 采样时调用（top 与程序级样本同一次 /proc 采样）：
+// 更新 top 进程；24h 平均超线时记录触发 top。
+func cpuGuardTickTop(now time.Time, top []topProc) {
 	avg := currentUsageAvg()
 	cpuGuardMu.Lock()
 	defer cpuGuardMu.Unlock()

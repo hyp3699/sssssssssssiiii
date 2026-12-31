@@ -912,6 +912,24 @@ const indexTemplate = `<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal" id="srvusage">
+  <div class="sheet">
+    <div class="head">
+      <h2 id="srvUsageTitle">24h平均详情</h2>
+      <span class="spacer"></span>
+      <button class="icon" data-close="srvusage" title="关闭">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="body"><div id="srvUsageBody"></div></div>
+    <div class="foot">
+      <span class="spacer"></span>
+      <button id="srvUsageRetry" hidden>重试</button>
+      <button data-close="srvusage">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="srvadd">
   <div class="sheet">
     <div class="head">

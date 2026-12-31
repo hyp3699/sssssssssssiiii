@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,11 +50,47 @@ type usageSample struct {
 	Mem      float64 `json:"mem"`
 	MemUsed  uint64  `json:"mem_used"`
 	MemTotal uint64  `json:"mem_total"`
+	// v1.10.19 程序级样本：每样本只存 CPU/RSS 各 top20 的并集，
+	// 其余程序合计进 Other*，防 usage 文件膨胀。旧版样本没有这些字段，
+	// 详情按已有新样本统计并注明时段，整机样本不清零。
+	Procs    []procUsageSample `json:"procs,omitempty"`
+	OtherCPU float64           `json:"other_cpu,omitempty"` // -1 = 本样本无 CPU 差值
+	OtherRSS uint64            `json:"other_rss,omitempty"`
+}
+
+// procUsageSample 单个程序在一个采样间隔内的平均：CPU 占整机百分比
+// （-1 = 无差值），RSS 为采样时刻常驻内存字节。
+type procUsageSample struct {
+	Name string  `json:"n"`
+	CPU  float64 `json:"c"`
+	RSS  uint64  `json:"r,omitempty"`
+}
+
+// procAvg 程序 24h 平均一行（详情弹窗）。
+type procAvg struct {
+	Name   string  `json:"name"`
+	CPU    float64 `json:"cpu"`
+	RSS    uint64  `json:"rss,omitempty"`
+	MemPct float64 `json:"mem_pct,omitempty"`
+}
+
+// usageDetail 程序级 24h 平均，与卡片冻结值同一窗口/同一天滚动。
+type usageDetail struct {
+	Updated    string    `json:"updated"`
+	Partial    bool      `json:"partial,omitempty"`
+	Hours      float64   `json:"hours,omitempty"`
+	MemTotal   uint64    `json:"mem_total,omitempty"`
+	MemUsedAvg uint64    `json:"mem_used_avg,omitempty"`
+	CPUAvg     float64   `json:"cpu_avg,omitempty"` // 整机平均，供弹窗对照
+	MemAvg     float64   `json:"mem_avg,omitempty"`
+	CPU        []procAvg `json:"cpu"`
+	Mem        []procAvg `json:"mem"`
 }
 
 type usageStore struct {
-	Samples []usageSample `json:"samples"`
-	Frozen  *usageAvg     `json:"frozen,omitempty"`
+	Samples      []usageSample `json:"samples"`
+	Frozen       *usageAvg     `json:"frozen,omitempty"`
+	FrozenDetail *usageDetail  `json:"frozen_detail,omitempty"`
 }
 
 var (
@@ -167,7 +206,7 @@ func usageSaveLocked() {
 	if err != nil {
 		return
 	}
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid()) // relay 双进程各写各的 tmp，防交错写坏
 	if os.WriteFile(tmp, b, 0600) != nil {
 		return
 	}
@@ -229,6 +268,150 @@ func computeUsageAvg(samples []usageSample, now time.Time) *usageAvg {
 }
 
 func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
+func round2(v float64) float64 { return float64(int(v*100+0.5)) / 100 }
+
+// computeUsageDetail 用 (now-24h, now] 的程序样本算各程序平均。
+// CPU 按采样间隔时长加权（间隔内占整机 % 的时间平均）；内存是各样本
+// RSS 均值，程序某样本不在榜内按 0 计（其占用已进「其他」合计）。
+func computeUsageDetail(samples []usageSample, now time.Time, avg *usageAvg) *usageDetail {
+	cut := now.Add(-24 * time.Hour).Unix()
+	type acc struct {
+		cpuWeighted float64
+		rssSum      uint64
+	}
+	byName := map[string]*acc{}
+	var other acc
+	var cpuWeight float64
+	var memSamples int
+	var earliest int64
+	var memTotal uint64
+	var prevT int64
+	for _, s := range samples {
+		dt := s.T - prevT
+		if prevT == 0 || dt < 0 {
+			dt = 0
+		}
+		if dt > 600 {
+			dt = 600 // 停顿/挂起/时钟跳变后封顶约 2 个采样间隔，防单样本权重碾压全天
+		}
+		prevT = s.T
+		if s.T <= cut || s.T > now.Unix() || len(s.Procs) == 0 {
+			continue
+		}
+		if earliest == 0 || s.T < earliest {
+			earliest = s.T
+		}
+		if s.MemTotal > 0 {
+			memTotal = s.MemTotal
+		}
+		memSamples++
+		known := s.OtherCPU >= 0
+		for _, pr := range s.Procs {
+			if pr.Name == "" {
+				pr.Name = "未知"
+			}
+			if pr.Name == "其他" { // 真名叫「其他」的并入合计行，不出重复行
+				other.rssSum += pr.RSS
+				if pr.CPU >= 0 {
+					known = true
+					if dt > 0 {
+						other.cpuWeighted += pr.CPU * float64(dt)
+					}
+				}
+				continue
+			}
+			a := byName[pr.Name]
+			if a == nil {
+				a = &acc{}
+				byName[pr.Name] = a
+			}
+			a.rssSum += pr.RSS
+			if pr.CPU >= 0 {
+				known = true
+				if dt > 0 {
+					a.cpuWeighted += pr.CPU * float64(dt)
+				}
+			}
+		}
+		other.rssSum += s.OtherRSS
+		if s.OtherCPU >= 0 && dt > 0 {
+			other.cpuWeighted += s.OtherCPU * float64(dt)
+		}
+		if known && dt > 0 {
+			cpuWeight += float64(dt)
+		}
+	}
+	d := &usageDetail{Updated: now.Format("2006-01-02"), MemTotal: memTotal, CPU: []procAvg{}, Mem: []procAvg{}}
+	if memSamples == 0 {
+		d.Partial = true
+		return d
+	}
+	coverage := float64(now.Unix()-earliest) / 3600
+	if coverage > 24 {
+		coverage = 24
+	}
+	d.Hours = round1(coverage)
+	// Partial 只看程序样本覆盖（升级当天整机完整、程序不足时如实标），
+	// 不继承整机 Partial，免得出现「不足24h，按已有 24 小时」。
+	d.Partial = coverage < 23+50.0/60 || memSamples < 144
+	if avg != nil {
+		d.CPUAvg, d.MemAvg, d.MemUsedAvg = avg.CPU, avg.Mem, avg.MemUsedAvg
+		if d.MemTotal == 0 {
+			d.MemTotal = avg.MemTotal
+		}
+	}
+	mk := func(name string, a *acc) procAvg {
+		pa := procAvg{Name: name, RSS: a.rssSum / uint64(memSamples)}
+		if cpuWeight > 0 {
+			pa.CPU = round2(a.cpuWeighted / cpuWeight)
+		}
+		if memTotal > 0 {
+			pa.MemPct = round2(float64(pa.RSS) / float64(memTotal) * 100)
+		}
+		return pa
+	}
+	var all []procAvg
+	for name, a := range byName {
+		all = append(all, mk(name, a))
+	}
+	byCPU := append([]procAvg(nil), all...)
+	sort.Slice(byCPU, func(i, j int) bool {
+		if byCPU[i].CPU != byCPU[j].CPU {
+			return byCPU[i].CPU > byCPU[j].CPU
+		}
+		return byCPU[i].Name < byCPU[j].Name
+	})
+	byMem := append([]procAvg(nil), all...)
+	sort.Slice(byMem, func(i, j int) bool {
+		if byMem[i].RSS != byMem[j].RSS {
+			return byMem[i].RSS > byMem[j].RSS
+		}
+		return byMem[i].Name < byMem[j].Name
+	})
+	// 「其他」参与降序排序（可能比第一名还大），不永远垫底。
+	otherAvg := mk("其他", &other)
+	byCPU = append(byCPU, otherAvg)
+	sort.Slice(byCPU, func(i, j int) bool { return byCPU[i].CPU > byCPU[j].CPU })
+	byMem = append(byMem, otherAvg)
+	sort.Slice(byMem, func(i, j int) bool { return byMem[i].RSS > byMem[j].RSS })
+	for _, pa := range byCPU {
+		if len(d.CPU) >= 21 {
+			break
+		}
+		if pa.CPU > 0 {
+			d.CPU = append(d.CPU, pa)
+		}
+	}
+	for _, pa := range byMem {
+		if len(d.Mem) >= 21 {
+			break
+		}
+		if pa.RSS > 0 { // 内核线程 RSS=0 不进内存榜
+			d.Mem = append(d.Mem, pa)
+		}
+	}
+	return d
+}
 
 // usageRefreshLocked 每日滚动：日期变了或当前是 Partial 时重算；
 // 完整 24h 的冻结值当天不变。样本修剪到最近 26 小时。
@@ -245,7 +428,12 @@ func usageRefreshLocked(now time.Time) {
 	if usageData.Frozen == nil || usageData.Frozen.Partial || usageData.Frozen.Updated != today {
 		if avg := computeUsageAvg(usageData.Samples, now); avg != nil {
 			usageData.Frozen = avg
+			usageData.FrozenDetail = computeUsageDetail(usageData.Samples, now, avg)
 		}
+	} else if usageData.FrozenDetail == nil || usageData.FrozenDetail.Partial {
+		// v1.10.18 升级当天：整机冻结值完整、程序样本还在攒，详情随样本
+		// 更新（标 Partial），次日日期滚动后与卡片同窗口冻结。
+		usageData.FrozenDetail = computeUsageDetail(usageData.Samples, now, usageData.Frozen)
 	}
 }
 
@@ -253,9 +441,11 @@ func usageRefreshLocked(now time.Time) {
 func usageSampleNow(now time.Time) {
 	counters, cok := readCPUCounters()
 	used, total := memUsage()
+	procs, top := sampleProcesses(now) // 与提醒线 top5 共用一次 /proc 采样
 	usageMu.Lock()
 	usageLoadLocked()
-	s := usageSample{T: now.Unix(), CPU: -1, Mem: pct(used, total), MemUsed: used, MemTotal: total}
+	s := usageSample{T: now.Unix(), CPU: -1, Mem: pct(used, total), MemUsed: used, MemTotal: total, OtherCPU: -1}
+	s.Procs, s.OtherCPU, s.OtherRSS = truncateProcSample(procs)
 	if cok && usagePrevValid {
 		if v, ok := cpuBusyPct(usagePrevCPU, counters); ok {
 			s.CPU = round1(v)
@@ -268,7 +458,7 @@ func usageSampleNow(now time.Time) {
 	usageRefreshLocked(now)
 	usageSaveLocked()
 	usageMu.Unlock()
-	cpuGuardTick(now) // top 进程 + 超线记录（同一套采样）
+	cpuGuardTickTop(now, top) // top 进程 + 超线记录（同一套采样）
 	reconcileCPUGuard()
 }
 
@@ -283,6 +473,31 @@ func currentUsageAvg() *usageAvg {
 	}
 	cp := *usageData.Frozen
 	return &cp
+}
+
+// currentUsageDetail 详情弹窗按需读冻结的程序平均（不进心跳）。
+func currentUsageDetail() *usageDetail {
+	usageMu.Lock()
+	defer usageMu.Unlock()
+	usageLoadLocked()
+	usageRefreshLocked(time.Now())
+	if usageData.FrozenDetail == nil {
+		return &usageDetail{Updated: time.Now().Format("2006-01-02"), Partial: true, CPU: []procAvg{}, Mem: []procAvg{}}
+	}
+	cp := *usageData.FrozenDetail
+	cp.CPU = append([]procAvg(nil), cp.CPU...)
+	cp.Mem = append([]procAvg(nil), cp.Mem...)
+	return &cp
+}
+
+// handleAgentUsageDetail 子机程序级 24h 平均（mTLS 已验，按需拉取）。
+// 老 agent 没有这个端点，主面板映射为「等待 agent 更新」。
+func handleAgentUsageDetail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "只支持 GET"})
+		return
+	}
+	writeJSON(w, http.StatusOK, currentUsageDetail())
 }
 
 // startUsageSampler 后台采样：立即采首个样本（CPU 需等下一轮差值），
