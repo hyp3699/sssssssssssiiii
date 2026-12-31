@@ -7793,12 +7793,33 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   assert(fwHtml.includes('id="fwmProvStatus"') && fwHtml.includes('仅允许 广东、北京 的中国 IP 连接'), '#fwmanage 回显端口地区限制状态');
   assert(fwHtml.includes('id="fwmProvOpen"') && (fwHtml.match(/id="fwmProvOpen"/g) || []).length === 1, '只有一个统一入口按钮（不按节点拆行）');
   assert(!fwHtml.includes('data-provopen') && (fwHtml.match(/id="fwmProvSec"/g) || []).length === 1, '不按节点列多行，只有一个连接地区限制区块');
-  // 判定修正一行：当前连接 IP + 具体 IP 输入框 + 地区 + 右边修正 IP 按钮
-  assert(fwHtml.includes('class="drow provovrow"><span class="provovlabel">当前连接IP:</span><input id="fwmProvOvIP" class="provovip"')
-    && fwHtml.includes('class="provovwhere">') && fwHtml.includes('id="fwmProvOvFix">修正IP</button>'),
-    '连接地区限制下方一行显示当前连接 IP/具体 IP/地区/修正 IP 按钮');
+  // 判定修正两行（v1.10.17）：第一行当前连接 IP 输入框占满，
+  // 第二行地区 + 修正IP + 日志；已修正记录只在日志弹窗里，不内嵌。
+  assert(fwHtml.includes('class="drow provovbox"><div class="provovline"><span class="provovlabel">当前连接IP:</span><input id="fwmProvOvIP" class="provovip"')
+    && fwHtml.includes('<div class="provovline"><span class="provovwhere">')
+    && fwHtml.includes('id="fwmProvOvFix">修正IP</button><button id="fwmProvOvLog">日志</button>'),
+    '连接地区限制下方两行：当前连接 IP 输入框 / 地区+修正IP+日志');
   assert(fwHtml.indexOf('当前连接IP:') > fwHtml.indexOf('id="fwmProvOpen"'), '当前连接 IP 行在连接地区限制下方');
   assert(!fwHtml.includes('判错时点'), '判定修正提示段已删除');
+  ctx.provOverrideState = { current_ip: '240e:476:ab4e:d37::1', current_province: '四川',
+    overrides: [{ prefix: '240e:476:ab4e:d37::/64', province: '四川' }] };
+  const provHtml2 = ctx.provOverrideHTML('fwm');
+  assert(!provHtml2.includes('已修正') && !provHtml2.includes('data-provovdel'),
+    '已修正记录不内嵌显示（收进日志弹窗）');
+  assert(provHtml2.indexOf('id="fwmProvOvIP"') < provHtml2.indexOf('class="provovwhere">四川')
+    && provHtml2.indexOf('class="provovwhere">四川') < provHtml2.indexOf('id="fwmProvOvFix"')
+    && provHtml2.indexOf('id="fwmProvOvFix"') < provHtml2.indexOf('id="fwmProvOvLog"'),
+    '第二行顺序：地区、修正IP、日志');
+  const provLogHtml = ctx.provOverrideLogHTML();
+  assert(provLogHtml.includes('已修正 240e:476:ab4e:d37::/64 → 四川')
+    && provLogHtml.includes('data-provovdel="240e:476:ab4e:d37::/64">删除</button>'),
+    '日志弹窗列出已修正记录并带删除按钮');
+  ctx.openProvOverrideLog('fwm');
+  assert(el('#provovlogbody').innerHTML.includes('已修正 240e:476:ab4e:d37::/64')
+    && el('#provovlogbox').classList.contains('open'), '点日志打开已修正记录弹窗');
+  ctx.provOverrideState = { current_ip: '', current_province: '', overrides: [] };
+  assert(ctx.provOverrideLogHTML().includes('暂无已修正记录'), '没有修正记录时日志弹窗显示暂无');
+  ctx.provOverrideState = null;
   // 加载失败不再静默装空：该行显示失败原因
   ctx.provOverrideState = { error: '需要安全验证' };
   const provErrHtml = ctx.provOverrideHTML('fwm');

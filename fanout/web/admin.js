@@ -5295,26 +5295,69 @@ function fwProvStatusText(provs, limitOr){
 }
 
 var provOverrideState = null;
+// v1.10.17：第一行当前连接 IP 输入框占满，第二行地区 + 修正IP + 日志；
+// 已修正记录收进「日志」弹窗（#provovlogbox），不再内嵌一行条。
 function provOverrideHTML(pfx){
   pfx = pfx || 'fwm';
   const d = provOverrideState || {};
   const where = d.error ? '加载失败：' + d.error
     : (d.current_country === 'FOREIGN' ? '境外' : (d.current_province || '未知地区'));
+  return '<div class="drow provovbox">'
+    + '<div class="provovline"><span class="provovlabel">当前连接IP:</span>'
+    + '<input id="' + pfx + 'ProvOvIP" class="provovip" type="text" value="' + esc(d.current_ip || '')
+    + '" placeholder="具体 IP（可改）"></div>'
+    + '<div class="provovline"><span class="provovwhere">' + esc(where) + '</span>'
+    + '<button id="' + pfx + 'ProvOvFix">修正IP</button>'
+    + '<button id="' + pfx + 'ProvOvLog">日志</button></div></div>';
+}
+function provOverrideLogHTML(){
+  const d = provOverrideState || {};
+  if(d.error) return '<div class="hintline">加载失败：' + esc(d.error) + '</div>';
   const list = (d.overrides || []).map(o =>
     '<div class="drow"><span class="grow">已修正 ' + esc(o.prefix) + ' → ' + esc(o.province) + '</span>'
     + '<button class="danger" data-provovdel="' + esc(o.prefix) + '">删除</button></div>').join('');
-  return '<div class="drow provovrow"><span class="provovlabel">当前连接IP:</span>'
-    + '<input id="' + pfx + 'ProvOvIP" class="provovip" type="text" value="' + esc(d.current_ip || '')
-    + '" placeholder="具体 IP（可改）"><span class="provovwhere">' + esc(where) + '</span>'
-    + '<button id="' + pfx + 'ProvOvFix">修正IP</button></div>'
-    + (list ? '<div class="dlist">' + list + '</div>' : '');
+  return list || '<div class="hintline">暂无已修正记录</div>';
+}
+// 状态变化后重画当前连接 IP 区块；日志弹窗开着时一并重画弹窗内容。
+var provOvLogPfx = 'fwm';
+function renderProvOverrides(pfx){
+  pfx = pfx || 'fwm';
+  const wrap = $('#' + pfx + 'ProvOvWrap');
+  if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+  const logBody = $('#provovlogbody');
+  if(logBody && $('#provovlogbox') && $('#provovlogbox').classList.contains('open')){
+    logBody.innerHTML = provOverrideLogHTML();
+    bindProvOvDeletes(provOvLogPfx);
+  }
+}
+function openProvOverrideLog(pfx){
+  pfx = pfx || 'fwm';
+  provOvLogPfx = pfx;
+  const logBody = $('#provovlogbody');
+  if(!logBody) return;
+  logBody.innerHTML = provOverrideLogHTML();
+  bindProvOvDeletes(pfx);
+  openModal('provovlogbox');
+}
+function bindProvOvDeletes(pfx){
+  pfx = pfx || 'fwm';
+  const logBody = $('#provovlogbody');
+  if(!logBody) return;
+  logBody.querySelectorAll('[data-provovdel]').forEach(b => {
+    b.onclick = async () => {
+      const d = await postJSON('/api/settings/province-overrides', {action: 'delete', prefix: b.dataset.provovdel});
+      if(d.error) return toast(d.error, true);
+      provOverrideState = d;
+      renderProvOverrides(pfx);
+      toast('修正已删除，恢复离线库判定');
+    };
+  });
 }
 async function loadProvOverrides(pfx){
   pfx = pfx || 'fwm';
   try{ provOverrideState = await api('/api/settings/province-overrides'); }
   catch(e){ provOverrideState = {error: String((e && e.message) || e)}; }
-  const wrap = $('#' + pfx + 'ProvOvWrap');
-  if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+  renderProvOverrides(pfx);
 }
 function bindProvOverrides(pfx){
   pfx = pfx || 'fwm';
@@ -5325,20 +5368,11 @@ function bindProvOverrides(pfx){
     const d = await withBusy(e && e.currentTarget, () => postJSON('/api/settings/province-overrides', {action: 'add', ip}));
     if(d.error) return toast(d.error, true);
     provOverrideState = d;
-    const wrap = $('#' + pfx + 'ProvOvWrap');
-    if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
+    renderProvOverrides(pfx);
     toast('已修正保存' + ((d.warnings || []).length ? '；警告：' + d.warnings.join('；') : ''), !!(d.warnings || []).length);
   };
-  document.querySelectorAll('[data-provovdel]').forEach(b => {
-    b.onclick = async () => {
-      const d = await postJSON('/api/settings/province-overrides', {action: 'delete', prefix: b.dataset.provovdel});
-      if(d.error) return toast(d.error, true);
-      provOverrideState = d;
-      const wrap = $('#' + pfx + 'ProvOvWrap');
-      if(wrap){ wrap.innerHTML = provOverrideHTML(pfx); bindProvOverrides(pfx); }
-      toast('修正已删除，恢复离线库判定');
-    };
-  });
+  const log = $('#' + pfx + 'ProvOvLog');
+  if(log) log.onclick = () => openProvOverrideLog(pfx);
 }
 
 function fwProvSectionHTML(port){

@@ -18,7 +18,7 @@ func TestIndexHTMLAssembled(t *testing.T) {
 		`data-tab="nodes"`, `data-tab="subs"`, `data-tab="infra"`, `data-tab="system"`,
 		`id="nodes"`, `id="subs"`, `id="ngxsites"`, `id="certs"`, `id="sysinfo"`, `id="oplog"`,
 		`id="nodecreate"`, `id="nodesheet"`, `id="subadd"`, `id="ngxsite"`, `id="certnew"`,
-		`id="cfcrednew"`, `id="logbox"`, `id="users"`, `id="rules"`, `id="list"`,
+		`id="cfcrednew"`, `id="logbox"`, `id="provovlogbox"`, `id="users"`, `id="rules"`, `id="list"`,
 		`{{`, // 只要出现一次就说明替换没干净，由上面的检查负责报错；这里避免编译器抱怨
 	} {
 		if want == "{{" {
