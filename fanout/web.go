@@ -964,6 +964,15 @@ const indexTemplate = `<!DOCTYPE html>
       <label class="field"><span>名称</span><input id="seName" type="text" maxlength="32" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span>地址</span><input id="seHost" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <label class="field"><span>端口</span><input id="sePort" type="text" inputmode="numeric" autocomplete="off"></label>
+      <div id="seCPUGuard">
+        <label class="chk"><input type="checkbox" id="seAlertOn"> 24h 平均 CPU 提醒</label>
+        <label class="field"><span>提醒线 %</span><input id="seAlertPct" type="text" inputmode="numeric" autocomplete="off"></label>
+        <label class="chk"><input type="checkbox" id="seQuotaOn"> CPU 配额（封顶面板+sing-box）</label>
+        <label class="field"><span>配额 %（占整机）</span><input id="seQuotaPct" type="text" inputmode="numeric" autocomplete="off"></label>
+        <div class="hintline" id="seQuotaState"></div>
+        <div class="hintline">配额是面板与 sing-box 每个服务各自封顶到该百分比（不是两者合计），其他进程不受影响；极端满速时节点速度会被封顶。下限 25%，防把面板卡死。提醒只在卡片标红，不关机、不重启、不杀进程。</div>
+        <div class="hintline bad" id="seCPUError"></div>
+      </div>
     </div>
     <div class="foot">
       <button id="seRepair">更新连接串</button>

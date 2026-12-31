@@ -40,6 +40,11 @@ type agentInfo struct {
 	PanelDown bool `json:"panel_down,omitempty"`
 	// IPv6 本机全局 IPv6（v1.7.15 起；没有或老版本不输出）
 	IPv6 string `json:"ipv6,omitempty"`
+	// Avg24 最近完整 24h CPU/内存平均（v1.10.18，每天滚动一次）；
+	// 老版本 agent 没有这个字段，前端显示「--（等待 agent 更新）」。
+	Avg24 *usageAvg `json:"avg24,omitempty"`
+	// CPUGuard 提醒线/配额状态（v1.10.18）；老 agent 没有这个字段。
+	CPUGuard *cpuGuardState `json:"cpu_guard,omitempty"`
 }
 
 // svcBrief 卡片上的一个服务：名称 + 运行与否。
@@ -131,6 +136,8 @@ func collectAgentInfo() agentInfo {
 	})
 	in.SingboxRunning = singboxRunningBrief()
 	in.IPv6 = hostGlobalIPv6()
+	in.Avg24 = currentUsageAvg()
+	in.CPUGuard = currentCPUGuardState()
 	panelUp := panelAliveHere()
 	in.PanelDown = !panelUp
 	in.Services = []svcBrief{

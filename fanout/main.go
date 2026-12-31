@@ -178,6 +178,7 @@ func main() {
 	// restoreState 这些耗时网络操作后面（否则面板更新重启后测速监听
 	// 要等网络超时才回来，伪装站一直 502）。独立 goroutine 立刻执行。
 	go ensureSelfStealRuntime()
+	startUsageSampler() // 24h CPU/内存平均 + CPU 保护采样（每 5 分钟读 /proc）
 
 	// 节点列表、上次的隧道、健康检查全部在后台跑。
 	// Manager 的 Nodes/Tunnels 都带锁，restoreState 里读节点列表也走锁，

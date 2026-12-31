@@ -4162,11 +4162,14 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   const fwOld = ctx.srvRowHTML({id: 'ab12', name: '东京', online: true, info: chips('ufw', true)});
   assert(fwOld.includes('<span class="badge ok">防火墙 运行</span>'), 'VPS 卡片：老版本子机没有 blocking 字段仍按运行显示');
   const adminCss = fs.readFileSync(new URL('./admin.css', import.meta.url), 'utf8');
-  assert(/\.srvrow\{[^}]*height:\d+px/.test(adminCss) && /\.srvrow\{[^}]*grid-template-rows/.test(adminCss), 'VPS 卡片固定高度');
+  assert(/\.srvrow\{[^}]*display:flex[^}]*flex-direction:column[^}]*min-height:180px/.test(adminCss), 'VPS 卡片弹性高度（24h平均行不裁按钮）');
+  assert(card.includes('24h平均') && card.includes('等待 agent 更新'), 'VPS 卡片 24h平均行（老 agent 显示等待更新）');
+  const overCard = ctx.srvRowHTML({id: 'ab12', name: '东京', online: true, info: {...info, avg24: {cpu: 85, cpu_known: true, mem: 60, updated: '2026-12-31'}, cpu_guard: {over: true, top: [{name: 'sing-box', cpu: 60}]}}});
+  assert(overCard.includes('超提醒线') && overCard.includes('占用最高') && overCard.includes('sing-box 60%'), 'VPS 卡片超提醒线标红带 top 进程');
   assert(adminCss.includes('.srvsel{flex:0 1 300px;min-width:0}') && adminCss.includes('max-width:300px'), 'VPS 切换器加宽到 300px，可收缩');
   for (const b of ['data-term="ab12"', 'data-srvedit="ab12"', 'data-srvtest="ab12"', 'data-srvdel="ab12"']) assert(card.includes(b), '卡片按钮：' + b);
   const localCard = ctx.srvRowHTML({id: 'local', name: '本机', online: true, info});
-  assert(localCard.includes('data-term="local"') && localCard.includes('data-termlocal') && !localCard.includes('data-srvedit') && localCard.includes('sing-box 运行'), '本机卡片：终端 + 开关 + 状态');
+  assert(localCard.includes('data-term="local"') && localCard.includes('data-termlocal') && localCard.includes('data-srvedit="local"') && localCard.includes('sing-box 运行'), '本机卡片：终端 + 修改 + 开关 + 状态');
   const down = ctx.srvRowHTML({id: 'ab12', name: '东京', online: false, panel_down: true, error: '面板未运行', info});
   assert(down.includes('class="warn">面板未运行') && down.includes('dot warn') && !down.includes('data-term="ab12"'), '面板未运行：黄色状态、不给终端');
   // 添加：双击只发一次

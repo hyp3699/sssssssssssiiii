@@ -15,5 +15,7 @@ func TestMain(m *testing.M) {
 	cdnAuxRangesRefreshOnReconcile = false
 	// CDN 段落盘后的 nginx 自动刷新协程同理，单测里不起。
 	cdnRangeRefreshAfterSave = false
+	// 24h 平均/CPU 保护采样协程单测里不起（会写进各测试临时目录、跨测试污染）。
+	usageSamplerOff = true
 	os.Exit(m.Run())
 }

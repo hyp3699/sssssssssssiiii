@@ -34,7 +34,7 @@ function srvState(s){
   return {cls: 'bad', text: s.error || '离线'};
 }
 
-// 卡片固定四行：名称+状态 / 服务 / CPU 内存 磁盘 / 网络 流量 运行。不显示地址、主机名、版本。
+// 卡片固定五行：名称+状态 / 服务 / CPU 内存 磁盘 / 网络 流量 运行 / 24h 平均。不显示地址、主机名、版本。
 var SRV_PATH = {direct: '直连', rev: '反向'};
 var SRV_SVC = ['sing-box', 'nginx', 'fanout', '防火墙'];
 var SRV_FW = ['ufw', 'firewalld', 'nftables', 'iptables', '防火墙'];
@@ -70,7 +70,32 @@ function srvStats(i){
     if(i.uptime !== undefined) up = esc(fmtUptime(i.uptime));
   }
   return '<div class="srvstats">' + cell('CPU', cpu) + cell('内存', mem) + cell('磁盘', disk) + '</div>'
-    + '<div class="srvstats">' + cell('网络', net) + cell('流量', tot) + cell('运行', up) + '</div>';
+    + '<div class="srvstats">' + cell('网络', net) + cell('流量', tot) + cell('运行', up) + '</div>'
+    + srvAvg24(i);
+}
+
+// 24h 平均一行（v1.10.18，每天更新一次）：老版本 agent 没 avg24 字段时
+// 显示「--（等待 agent 更新）」，不显示假的 0%；样本不足 24h 标「不足24h」。
+function srvAvg24(i){
+  let v = '--';
+  if(i && i.avg24){
+    const a = i.avg24;
+    v = 'CPU ' + (a.cpu_known ? esc(a.cpu) + '%' : '--') + ' · 内存 ' + esc(a.mem) + '%'
+      + (a.mem_total ? '（' + srvBytes(a.mem_used_avg) + '/' + srvBytes(a.mem_total) + '）' : '')
+      + (a.partial ? ' · 不足24h' : '')
+      + (a.updated ? ' · ' + esc(String(a.updated).slice(5)) + ' 更新' : '');
+  }else if(i){
+    v = '--（等待 agent 更新）';
+  }
+  const g = i && i.cpu_guard;
+  const over = !!(g && g.over);
+  let top = '';
+  if(over && Array.isArray(g.top) && g.top.length){
+    top = '<div class="srvavg bad"><span>占用最高</span><b>'
+      + g.top.map(p => esc(p.name) + ' ' + esc(p.cpu) + '%').join(' · ') + '</b></div>';
+  }
+  return '<div class="srvavg' + (over ? ' bad' : '') + '"><span>24h平均</span><b>' + v
+    + (over ? ' <span class="badge bad">超提醒线</span>' : '') + '</b></div>' + top;
 }
 
 function srvRowHTML(s){
@@ -79,7 +104,7 @@ function srvRowHTML(s){
   const st = srvState(s);
   const termBtn = s.online && termOn ? '<button data-term="' + esc(s.id) + '">终端</button>' : '';
   const acts = local
-    ? '<div class="acts">' + termBtn + '<button data-termlocal="' + (termOn ? '0' : '1') + '">' + (termOn ? '关闭终端' : '开启终端') + '</button></div>'
+    ? '<div class="acts">' + termBtn + '<button data-srvedit="local">修改</button><button data-termlocal="' + (termOn ? '0' : '1') + '">' + (termOn ? '关闭终端' : '开启终端') + '</button></div>'
     : '<div class="acts">' + termBtn
     + '<button data-srvedit="' + esc(s.id) + '">修改</button>'
     + '<button data-srvtest="' + esc(s.id) + '">测试</button>'
@@ -329,6 +354,20 @@ function openSrvEdit(id){
   $('#seName').value = s.name || '';
   $('#seHost').value = s.host || '';
   $('#sePort').value = s.port ? String(s.port) : '';
+  const local = id === 'local';
+  $('#seName').disabled = local; $('#seHost').disabled = local; $('#sePort').disabled = local;
+  if($('#seRepair')) $('#seRepair').hidden = local;
+  if($('#seRev')) $('#seRev').hidden = local;
+  const g = (s.info && s.info.cpu_guard) || null;
+  $('#seAlertOn').checked = g ? !!g.alert_on : true;
+  $('#seAlertPct').value = g && g.alert_pct ? String(g.alert_pct) : '70';
+  $('#seQuotaOn').checked = g ? !!g.quota_on : false;
+  $('#seQuotaPct').value = g && g.quota_pct ? String(g.quota_pct) : '75';
+  $('#seCPUError').textContent = '';
+  $('#seQuotaState').textContent = !g
+    ? '这台还没上报 CPU 保护状态（老版本 agent 先升级）；保存会下发设置，失败会报错。'
+    : ('当前实际配额：' + (g.quota_actual ? '占整机 ' + g.quota_actual + '%' + (g.cores ? '（' + g.cores + ' 核）' : '') : '不限')
+      + (g.quota_error ? '；⚠ ' + g.quota_error : ''));
   openModal('srvedit');
 }
 
@@ -338,14 +377,32 @@ async function srvEditSave(){
   const name = ($('#seName').value || '').trim(), host = ($('#seHost').value || '').trim();
   const port = Number($('#sePort').value) || 0;
   const cur = srvList.find(x => x.id === srvEditID) || {};
-  if(!name) return toast('名称要填', true);
-  if(!(cur.rev && !host && !port) && (!host || !port)) return toast('名称、地址、端口都要填', true);
+  const local = srvEditID === 'local';
+  if(!local && !name) return toast('名称要填', true);
+  if(!local && !(cur.rev && !host && !port) && (!host || !port)) return toast('名称、地址、端口都要填', true);
+  const cpu_guard = {
+    alert_on: $('#seAlertOn').checked,
+    alert_pct: Number($('#seAlertPct').value) || 0,
+    quota_on: $('#seQuotaOn').checked,
+    quota_pct: Number($('#seQuotaPct').value) || 0,
+  };
+  if(cpu_guard.alert_pct < 1 || cpu_guard.alert_pct > 100) return toast('提醒线要在 1-100% 之间', true);
+  if(cpu_guard.quota_pct < 25 || cpu_guard.quota_pct > 100) return toast('CPU 配额要在 25-100% 之间（下限 25% 防把面板卡死）', true);
   btn.disabled = true;
   let d;
-  try{ d = await postJSON('/api/servers/edit', {id: srvEditID, name, host, port}, 'local'); }
+  // 设置没变就不下发：老 agent/离线子机也能改名改地址
+  const g0 = (cur.info && cur.info.cpu_guard) || {alert_on: true, alert_pct: 70, quota_on: false, quota_pct: 75};
+  const guardChanged = cpu_guard.alert_on !== !!g0.alert_on || cpu_guard.alert_pct !== g0.alert_pct
+    || cpu_guard.quota_on !== !!g0.quota_on || cpu_guard.quota_pct !== g0.quota_pct;
+  const payload = {id: srvEditID, name, host, port};
+  if(guardChanged) payload.cpu_guard = cpu_guard;
+  try{ d = await postJSON('/api/servers/edit', payload, 'local'); }
   catch(e){ d = {error: '请求失败'}; }
   btn.disabled = false;
-  if(d.error) return toast(d.error, true);
+  if(d.error){ // 配额应用失败留在弹窗报错，不假装保存成功
+    $('#seCPUError').textContent = d.error;
+    return toast(d.error, true);
+  }
   closeModal('srvedit');
   toast('已保存');
   loadServers();

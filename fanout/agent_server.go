@@ -233,6 +233,10 @@ func (a *agentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleDirect(w, r)
 		return
 	}
+	if ok && p == "/api/agent/cpu-guard" {
+		handleAgentCPUGuard(w, r)
+		return
+	}
 	if ok && p == "/api/agent/unpair" {
 		a.handleUnpair(w, r)
 		return
@@ -711,6 +715,7 @@ func agentStandalone(workDir string, o agentRunOpts) (http.Handler, func(), erro
 	}
 	configureSingBox(o.sbBin, o.sbConf, o.sbService)
 	configurePanel(workDir)
+	startUsageSampler() // 24h CPU/内存平均 + CPU 保护采样（每 5 分钟读 /proc）
 	// 连接日志旧格式迁移提前到 HTTP 服务启动前（同 main）。
 	connLogSplitLegacy()
 	// 独立模式不走 initPanelCore，Web 设置没加载时 getWebSettings().Port

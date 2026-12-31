@@ -261,7 +261,7 @@ details.cfonce[open] summary{margin-bottom:10px}
 /* 多 VPS */
 .srvsel{flex:0 1 300px;min-width:0}
 .srvsel .dsel-btn,.srvsel select{width:100%;max-width:300px}
-.srvrow{margin-bottom:8px;display:grid;grid-template-rows:20px 22px 30px 30px 26px;row-gap:7px;height:180px;box-sizing:border-box;overflow:hidden}
+.srvrow{margin-bottom:8px;display:flex;flex-direction:column;gap:7px;min-height:180px;box-sizing:border-box;overflow:hidden}
 .srvrow.cur{border-color:var(--accent)}
 .srvtop{display:flex;align-items:center;gap:8px;min-width:0}
 .srvtop strong,.srvtop .spacer+span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -348,6 +348,11 @@ html.termopen,body.termopen{overflow:hidden;overscroll-behavior:none}
 .srvstats .st span{color:var(--dim)}
 .srvstats .st span,.srvstats .st b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .srvstats .st b{font-weight:500}
+.srvavg{display:flex;gap:6px;font-size:11px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srvavg span{color:var(--dim);flex:none}
+.srvavg b{font-weight:500;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.srvavg.bad{color:var(--bad)}
+.srvavg.bad span{color:var(--bad)}
 .srvrow .acts{margin-top:0;flex-wrap:nowrap;align-items:center;overflow:hidden}
 .cmdrow{display:flex;align-items:center;gap:6px;margin-top:6px}
 .cmdrow code{flex:1;min-width:0;font-size:11px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere;word-break:break-all}

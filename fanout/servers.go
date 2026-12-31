@@ -697,6 +697,38 @@ func (s *serverStore) pairInto(ctx context.Context, id, conn, name string) (pair
 }
 
 // edit 改名称 / 地址 / 端口（证书指纹不变；换证书用 repair）。
+// validateEdit 只校验不落盘：改 VPS 时先校验名称/地址，再下发 CPU 保护，
+// 避免配额已生效才发现重名整单报错。
+func (s *serverStore) validateEdit(id, name, host string, port int) error {
+	name = cleanServerName(name)
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if name == "" {
+		return errors.New("名称不能为空")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cur, ok := s.findLocked(id)
+	if !ok {
+		return errors.New("VPS 不存在")
+	}
+	revOnly := cur.Rev && host == "" && port == 0
+	if !revOnly && !validServerHost(host) {
+		return errors.New("地址无效")
+	}
+	if !revOnly && (port < 1 || port > 65535) {
+		return errors.New("端口无效")
+	}
+	if s.nameTakenLocked(name, id) {
+		return fmt.Errorf("名称 %s 已被占用", name)
+	}
+	for _, x := range s.list {
+		if !revOnly && x.ID != id && strings.EqualFold(x.Host, host) && x.Port == port {
+			return fmt.Errorf("%s 已经是这个地址", x.Name)
+		}
+	}
+	return nil
+}
+
 func (s *serverStore) edit(id, name, host string, port int) (serverEntry, error) {
 	name = cleanServerName(name)
 	host = strings.Trim(strings.TrimSpace(host), "[]")
@@ -1047,13 +1079,52 @@ func registerServerRoutes(mux *http.ServeMux, store *serverStore) {
 	}))
 	mux.HandleFunc("/api/servers/edit", post(func(c *apiCtx) {
 		var b struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Host string `json:"host"`
-			Port int    `json:"port"`
+			ID       string            `json:"id"`
+			Name     string            `json:"name"`
+			Host     string            `json:"host"`
+			Port     int               `json:"port"`
+			CPUGuard *cpuGuardSettings `json:"cpu_guard,omitempty"`
 		}
 		if !c.decode(&b) {
 			return
+		}
+		// 本机：只改 CPU 保护设置（名称/地址不可改）
+		if b.ID == "local" {
+			if b.CPUGuard != nil {
+				if err := setCPUGuard(*b.CPUGuard); err != nil {
+					recordOp("修改 VPS CPU 保护", localServerName, err)
+					c.fail(http.StatusOK, "%s", err.Error())
+					return
+				}
+			}
+			recordOp("修改 VPS CPU 保护", localServerName, nil)
+			c.ok(map[string]any{"id": "local", "name": localServerName})
+			return
+		}
+		// CPU 保护先下发子机：应用失败就整单失败、留在弹窗报错，
+		// 不先改名再假装保存成功。老 agent 无端点 → 提示升级。
+		if err := store.validateEdit(b.ID, b.Name, b.Host, b.Port); err != nil {
+			c.fail(http.StatusOK, "%s", err.Error())
+			return
+		}
+		if b.CPUGuard != nil {
+			e, ok := store.get(b.ID)
+			if !ok {
+				c.fail(http.StatusOK, "VPS 不存在")
+				return
+			}
+			ctx, cancel := context.WithTimeout(c.r.Context(), 180*time.Second)
+			err := store.agentJSON(ctx, e, http.MethodPost, "/api/agent/cpu-guard", b.CPUGuard, nil)
+			cancel()
+			if err != nil {
+				if err == errAgentOld || strings.Contains(err.Error(), "子机不支持此操作") {
+					// 老 agent 对 /api/agent/cpu-guard 回 403（panelOnlyPath 拦）
+					err = fmt.Errorf("子机版本过旧，没有 CPU 保护设置，先升级子机再改")
+				}
+				recordOp("修改 VPS CPU 保护", e.Name, err)
+				c.fail(http.StatusOK, "%s", err.Error())
+				return
+			}
 		}
 		e, err := store.edit(b.ID, b.Name, b.Host, b.Port)
 		recordOp("修改 VPS", e.Name, err)
