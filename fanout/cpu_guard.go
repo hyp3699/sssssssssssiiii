@@ -19,7 +19,7 @@ import (
 // 温和版 CPU 保护（v1.10.18）：只做提醒 + 可选配额。
 // 明确不做：自动关机、自动重启整机、杀占用最高进程。
 //
-//   - 提醒线：24h 平均 CPU 每日滚动更新时若超线（默认 70%，可改可关），
+//   - 提醒线：滚动 24h 平均 CPU（每 5 分钟更新）若超线（默认 70%，可改可关），
 //     卡片该行标红，并记录触发时占用最高的进程（top 5，采样时顺带读
 //     /proc 各进程 utime+stime 差值）。只在面板内呈现，不发外部通知。
 //   - CPU 配额（可选、默认关）：systemd drop-in CPUQuota= 作用于面板
@@ -690,8 +690,9 @@ func cpuGuardTickTop(now time.Time, top []topProc) {
 		cpuGuardTop = top
 	}
 	if avg != nil && cpuGuardCfg.AlertOn && avg.CPU >= float64(cpuGuardCfg.AlertPct) {
-		if cpuGuardAlertDay != avg.Updated {
-			cpuGuardAlertDay = avg.Updated
+		// 触发 top 每天只记第一次（滚动值 Updated 带时刻，按日期判）。
+		if day := now.Format("2006-01-02"); cpuGuardAlertDay != day {
+			cpuGuardAlertDay = day
 			cpuGuardAlertTop = cpuGuardTop
 			_ = cpuGuardSaveLocked()
 		}

@@ -20,26 +20,27 @@ import (
 //
 // 口径：
 //   - 每 5 分钟采样一次，只读 /proc/stat 与 /proc/meminfo，不 fork 命令，
-//     不进心跳路径（心跳只读已算好的冻结值）。
+//     不进心跳路径（心跳只对已有样本求均值）。
 //   - CPU：两次采样 /proc/stat 全核合计的差值。busy = total - (idle+iowait)，
 //     steal 计入 busy（共享核被宿主限速时 steal 上涨，那正是要看见的信号，
 //     与 idle 分开算）；guest/guest_nice 已含在 user/nice 里，不重复计。
 //   - 内存：(MemTotal-MemAvailable)/MemTotal，与卡片实时内存同口径。
-//   - 显示值每天滚动一次：本地日期变化后，用过去完整 24h 样本重算并冻结，
-//     当天不再跳动。样本不足 24h 时显示已有时段平均并标 Partial
-//     （前端标「不足24h」），且随新样本更新，直到攒满 24h 才冻结——
-//     不把几分钟数据冒充 24h 平均冻结一整天。
-//   - 样本与冻结值持久化到 FanoutDir/usage-24h.json（0600，原子写），
+//   - 显示值是滚动窗口（v1.10.22 起，huang 定）：每次采样落盘后即用
+//     最近 24h 样本重算，卡片/详情/提醒线同窗口，每 5 分钟更新一次，
+//     不再每天冻结。样本不足 24h 时显示已有时段平均并标 Partial
+//     （弹窗标「不足24h」，卡片不显示不足字样）。重算只是对 ≤312 个
+//     样本求均值，微秒级，不增加采样与落盘开销。
+//   - 样本与滚动值缓存持久化到 FanoutDir/usage-24h.json（0600，原子写），
 //     重启不丢；样本只留最近 26 小时，自动清理过期。
 
-// usageAvg 冻结的 24h 平均，随 agentInfo 上报。
+// usageAvg 滚动 24h 平均，随 agentInfo 上报。
 type usageAvg struct {
 	CPU        float64 `json:"cpu"`                    // 平均忙碌百分比（含 steal）
 	CPUKnown   bool    `json:"cpu_known,omitempty"`    // false=尚无 CPU 差值样本，前端显示 -- 不显示假 0%
 	Mem        float64 `json:"mem"`                    // 平均内存占用百分比
 	MemUsedAvg uint64  `json:"mem_used_avg,omitempty"` // 平均已用字节
 	MemTotal   uint64  `json:"mem_total,omitempty"`
-	Updated    string  `json:"updated"`           // 计算日期，本地时间 2006-01-02
+	Updated    string  `json:"updated"`           // 计算时刻，本地时间 2006-01-02 15:04（老 agent 只有日期）
 	Partial    bool    `json:"partial,omitempty"` // 样本不足 24h
 	Hours      float64 `json:"hours,omitempty"`   // 实际覆盖小时数（≤24）
 }
@@ -75,7 +76,7 @@ type procAvg struct {
 	MemPct float64 `json:"mem_pct,omitempty"`
 }
 
-// usageDetail 程序级 24h 平均，与卡片冻结值同一窗口/同一天滚动。
+// usageDetail 程序级滚动 24h 平均，与卡片同一窗口。
 type usageDetail struct {
 	Updated    string    `json:"updated"`
 	Partial    bool      `json:"partial,omitempty"`
@@ -89,9 +90,11 @@ type usageDetail struct {
 }
 
 type usageStore struct {
-	Samples      []usageSample `json:"samples"`
-	Frozen       *usageAvg     `json:"frozen,omitempty"`
-	FrozenDetail *usageDetail  `json:"frozen_detail,omitempty"`
+	Samples []usageSample `json:"samples"`
+	// Frozen/FrozenDetail 是滚动值的落盘缓存（字段名沿用旧版兼容已存文件，
+	// v1.10.22 起不再冻结，每次刷新按样本重算覆盖）。
+	Frozen       *usageAvg    `json:"frozen,omitempty"`
+	FrozenDetail *usageDetail `json:"frozen_detail,omitempty"`
 }
 
 var (
@@ -176,7 +179,7 @@ func cpuBusyPct(prev, cur cpuCounters) (float64, bool) {
 }
 
 // usageLoadLocked 加载持久化样本；文件被另一进程（relay 模式面板/agent
-// 双进程同目录）更新时按 mtime/size 重读，避免上报陈旧冻结值。
+// 双进程同目录）更新时按 mtime/size 重读，避免用陈旧样本算滚动值。
 func usageLoadLocked() {
 	fi, err := os.Stat(usageFilePath())
 	if err != nil {
@@ -256,7 +259,7 @@ func computeUsageAvg(samples []usageSample, now time.Time) *usageAvg {
 		Mem:        round1(memSum / float64(n)),
 		MemUsedAvg: usedSum / uint64(n),
 		MemTotal:   memTotal,
-		Updated:    now.Format("2006-01-02"),
+		Updated:    now.Format("2006-01-02 15:04"),
 		// 采样间隔 5 分钟，覆盖 ≥23h50m 即视为完整 24h（容采样抖动）。
 		Partial: coverage < 23+50.0/60 || n < 144, // 样本数下限：停机后首尾两样本不算完整 24h
 		Hours:   round1(coverage),
@@ -342,7 +345,7 @@ func computeUsageDetail(samples []usageSample, now time.Time, avg *usageAvg) *us
 			cpuWeight += float64(dt)
 		}
 	}
-	d := &usageDetail{Updated: now.Format("2006-01-02"), MemTotal: memTotal, CPU: []procAvg{}, Mem: []procAvg{}}
+	d := &usageDetail{Updated: now.Format("2006-01-02 15:04"), MemTotal: memTotal, CPU: []procAvg{}, Mem: []procAvg{}}
 	if memSamples == 0 {
 		d.Partial = true
 		return d
@@ -414,9 +417,11 @@ func computeUsageDetail(samples []usageSample, now time.Time, avg *usageAvg) *us
 	return d
 }
 
-// usageRefreshLocked 每日滚动：日期变了或当前是 Partial 时重算；
-// 完整 24h 的冻结值当天不变。样本修剪到最近 26 小时。
-func usageRefreshLocked(now time.Time) {
+// usageRefreshLocked 滚动重算：修剪样本到最近 26 小时，用最近 24h 样本
+// 重算平均（detail=true 时连程序榜一起算；心跳只读平均不算程序榜，
+// 程序榜在采样落盘与弹窗打开时算）。窗口内无样本时清掉缓存值，
+// 不拿过期旧值冒充当前 24h 平均。
+func usageRefreshLocked(now time.Time, detail bool) {
 	cut := now.Add(-26 * time.Hour).Unix()
 	kept := usageData.Samples[:0]
 	for _, s := range usageData.Samples {
@@ -425,16 +430,15 @@ func usageRefreshLocked(now time.Time) {
 		}
 	}
 	usageData.Samples = kept
-	today := now.Format("2006-01-02")
-	if usageData.Frozen == nil || usageData.Frozen.Partial || usageData.Frozen.Updated != today {
-		if avg := computeUsageAvg(usageData.Samples, now); avg != nil {
-			usageData.Frozen = avg
-			usageData.FrozenDetail = computeUsageDetail(usageData.Samples, now, avg)
-		}
-	} else if usageData.FrozenDetail == nil || usageData.FrozenDetail.Partial {
-		// v1.10.18 升级当天：整机冻结值完整、程序样本还在攒，详情随样本
-		// 更新（标 Partial），次日日期滚动后与卡片同窗口冻结。
-		usageData.FrozenDetail = computeUsageDetail(usageData.Samples, now, usageData.Frozen)
+	avg := computeUsageAvg(usageData.Samples, now)
+	if avg == nil {
+		usageData.Frozen = nil
+		usageData.FrozenDetail = nil
+		return
+	}
+	usageData.Frozen = avg
+	if detail {
+		usageData.FrozenDetail = computeUsageDetail(usageData.Samples, now, avg)
 	}
 }
 
@@ -456,19 +460,19 @@ func usageSampleNow(now time.Time) {
 		usagePrevCPU, usagePrevValid = counters, true
 	}
 	usageData.Samples = append(usageData.Samples, s)
-	usageRefreshLocked(now)
+	usageRefreshLocked(now, true)
 	usageSaveLocked()
 	usageMu.Unlock()
 	cpuGuardTickTop(now, top) // top 进程 + 超线记录（同一套采样）
 	reconcileCPUGuard()
 }
 
-// currentUsageAvg 心跳读冻结值（只读内存/已持久化数据，不采样、不 fork）。
+// currentUsageAvg 心跳读滚动值（按样本重算均值，不采样、不 fork）。
 func currentUsageAvg() *usageAvg {
 	usageMu.Lock()
 	defer usageMu.Unlock()
 	usageLoadLocked()
-	usageRefreshLocked(time.Now())
+	usageRefreshLocked(time.Now(), false)
 	if usageData.Frozen == nil {
 		return nil
 	}
@@ -476,14 +480,14 @@ func currentUsageAvg() *usageAvg {
 	return &cp
 }
 
-// currentUsageDetail 详情弹窗按需读冻结的程序平均（不进心跳）。
+// currentUsageDetail 详情弹窗按需算滚动程序平均（不进心跳）。
 func currentUsageDetail() *usageDetail {
 	usageMu.Lock()
 	defer usageMu.Unlock()
 	usageLoadLocked()
-	usageRefreshLocked(time.Now())
+	usageRefreshLocked(time.Now(), true)
 	if usageData.FrozenDetail == nil {
-		return &usageDetail{Updated: time.Now().Format("2006-01-02"), Partial: true, CPU: []procAvg{}, Mem: []procAvg{}}
+		return &usageDetail{Updated: time.Now().Format("2006-01-02 15:04"), Partial: true, CPU: []procAvg{}, Mem: []procAvg{}}
 	}
 	cp := *usageData.FrozenDetail
 	cp.CPU = append([]procAvg(nil), cp.CPU...)

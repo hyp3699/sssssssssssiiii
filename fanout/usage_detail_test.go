@@ -72,7 +72,7 @@ func TestUsageDetailOldFormatCompat(t *testing.T) {
 	defer func() { usageFileOverride, usageLoaded, usageData = oldOverride, oldLoaded, oldData }()
 	usageFileOverride = filepath.Join(dir, "usage-24h.json")
 	now := time.Now()
-	// v1.10.18 旧格式：无 procs 字段，冻结值是今天完整值
+	// v1.10.18 旧格式：无 procs 字段，缓存值是旧版完整值
 	old := fmt.Sprintf(`{"samples":[{"t":%d,"cpu":10,"mem":40,"mem_used":1,"mem_total":2}],"frozen":{"cpu":10,"cpu_known":true,"mem":40,"updated":%q}}`,
 		now.Add(-5*time.Minute).Unix(), now.Format("2006-01-02"))
 	if err := os.WriteFile(usageFileOverride, []byte(old), 0600); err != nil {
@@ -89,8 +89,7 @@ func TestUsageDetailOldFormatCompat(t *testing.T) {
 	// 新样本写入后持久化恢复程序数据
 	usageData.Samples = append(usageData.Samples, usageSample{T: now.Unix(), CPU: 10, Mem: 40, MemTotal: 2 << 30,
 		Procs: []procUsageSample{{Name: "sing-box", CPU: 5, RSS: 100 << 20}}, OtherCPU: 1, OtherRSS: 10 << 20})
-	usageData.Frozen.Partial = true // 触发重算
-	usageRefreshLocked(now)
+	usageRefreshLocked(now, true)
 	usageSaveLocked()
 	usageLoaded, usageData = false, usageStore{}
 	usageLoadLocked()
@@ -194,7 +193,7 @@ func TestUsageDetailGapWeightCappedAndUpgradeRefresh(t *testing.T) {
 	if len(d.CPU) != 1 || d.CPU[0].CPU != 16.67 {
 		t.Fatalf("大间隔权重未封顶: %+v", d.CPU)
 	}
-	// 升级当天：整机冻结完整、详情 Partial 时随新样本更新，不冻结在首次补算
+	// 滚动窗口：整机与详情都按样本重算，不沿用旧缓存值
 	oldLoaded, oldData := usageLoaded, usageData
 	defer func() { usageLoaded, usageData = oldLoaded, oldData }()
 	usageLoaded = true
@@ -203,12 +202,13 @@ func TestUsageDetailGapWeightCappedAndUpgradeRefresh(t *testing.T) {
 		FrozenDetail: &usageDetail{Updated: now.Format("2006-01-02"), Partial: true, Hours: 0.1},
 		Samples:      samples,
 	}
-	usageRefreshLocked(now)
+	usageRefreshLocked(now, true)
 	if usageData.FrozenDetail.Hours <= 0.1 {
-		t.Fatalf("升级当天详情未随样本更新: %+v", usageData.FrozenDetail)
+		t.Fatalf("详情未随样本更新: %+v", usageData.FrozenDetail)
 	}
-	if usageData.Frozen.CPU != 10 {
-		t.Fatalf("整机冻结值被改动: %+v", usageData.Frozen)
+	// 样本 CPU 50/50/0 滚动均值 33.3，不沿用旧缓存 10。
+	if usageData.Frozen.CPU != 33.3 {
+		t.Fatalf("整机未按滚动窗口重算: %+v", usageData.Frozen)
 	}
 }
 

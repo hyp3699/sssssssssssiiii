@@ -51,7 +51,7 @@ func TestCPUGuardValidateAndAlert(t *testing.T) {
 	if err := validateCPUGuard(cpuGuardSettings{AlertPct: 0, QuotaPct: 75}); err == nil {
 		t.Fatal("提醒线 0 应拒绝")
 	}
-	// 超线判定：塞冻结平均 + 设置
+	// 超线判定：塞滚动样本（均值 85）+ 设置
 	oldCfg, oldLoaded := cpuGuardCfg, cpuGuardLoaded
 	oldUsage, oldUsageLoaded := usageData, usageLoaded
 	defer func() {
@@ -60,7 +60,9 @@ func TestCPUGuardValidateAndAlert(t *testing.T) {
 	}()
 	cpuGuardLoaded, usageLoaded = true, true
 	now := time.Now()
-	usageData = usageStore{Frozen: &usageAvg{CPU: 85, Mem: 50, Updated: now.Format("2006-01-02")}}
+	usageData = usageStore{Samples: []usageSample{
+		{T: now.Add(-5 * time.Minute).Unix(), CPU: 85, Mem: 50},
+		{T: now.Unix(), CPU: 85, Mem: 50}}}
 	cpuGuardCfg = cpuGuardSettings{AlertOn: true, AlertPct: 70, QuotaPct: 75}
 	cpuGuardAlertTop = []topProc{{Name: "sing-box", CPU: 60}}
 	if st := currentCPUGuardState(); !st.Over || len(st.Top) != 1 {
