@@ -301,7 +301,7 @@ EOF
   return $rc
 }
 
-# 带补丁构建的 Release：SINGBOX_TAG 可直接指定完整 tag（如 v1.14.12-xhttp-limiter）；
+# 带补丁构建的 Release：SINGBOX_TAG 可直接指定完整 tag（如 v1.14.13-xhttp-limiter）；
 # SINGBOX_VERSION=1.14.7 会拼成 v1.14.7-xhttp-limiter。
 # 自动选择同时认旧 -xhttp-limiter 与同版本重打 -xhttp-limiter-rN（如 -r2）。
 SB_TAG="${SINGBOX_TAG:-}"
@@ -309,7 +309,7 @@ if [[ -n "${SINGBOX_VERSION:-}" ]]; then SB_TAG="v${SINGBOX_VERSION#v}-xhttp-lim
 if [[ -z "$SB_TAG" ]]; then
   SB_TAG=$(curl -fsSL "https://api.github.com/repos/hyp3699/sssssssssssiiii/releases?per_page=100" 2>/dev/null \
     | grep -oE '"tag_name": *"v[0-9][^"]*-xhttp-limiter(-r[0-9]+)?"' | head -1 | sed 's/.*"\(v[^"]*\)"/\1/')
-  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.12-xhttp-limiter
+  [[ -z "$SB_TAG" ]] && SB_TAG=v1.14.13-xhttp-limiter
 fi
 SB_ASSET="sing-box-linux-${GOARCH}.tar.gz"
 SB_URL="https://github.com/hyp3699/sssssssssssiiii/releases/download/${SB_TAG}/${SB_ASSET}"

@@ -52,6 +52,10 @@ import (
 // 2026-12-30 跟进官方 v1.14.12（QUIC BBR 吞吐、API WebSocket 来源校验等
 // 修复），新建 tag/Release v1.14.12-xhttp-limiter：checksums.txt 与
 // GitHub API 资产 digest 一致。
+// 2027-01-01 跟进官方 v1.14.13（全 bugfix；trusted-xff/bandwidth-limiter
+// 补丁三处小适配，功能代码零改动），新建 tag/Release
+// v1.14.13-xhttp-limiter：checksums.txt 与 GitHub API 资产 digest 一致，
+// amd64/arm64 包已下载实算 SHA256 一致。
 var singboxPinnedHashes = map[string]string{
 	"v1.14.8-xhttp-limiter/linux-amd64":     "6a6780622aeff298c2e66ef14d74eb2332b499197cfae43386d474f50723060c",
 	"v1.14.8-xhttp-limiter/linux-arm64":     "48ebc9f9b1c4e79d0723b695012a3bef6b9b9fe7c2b8163f37ada3ad1327728a",
@@ -63,6 +67,8 @@ var singboxPinnedHashes = map[string]string{
 	"v1.14.11-xhttp-limiter-r2/linux-arm64": "f59f8a4fb097771c7114bce5b6c415cc7bb13c8fa20ad73f64cc0e6c1a39e19f",
 	"v1.14.12-xhttp-limiter/linux-amd64":    "6ccca082a7665a5a2a113d6ec12ffb65b832f92c62c2493034dd300de9d6297f",
 	"v1.14.12-xhttp-limiter/linux-arm64":    "85a2b5982ee570af4d1112429e0c2290a892a5d0e685c67721956a9627c7f8c2",
+	"v1.14.13-xhttp-limiter/linux-amd64":    "35a4721b33b1b250067feed27c4b449229ea0fa2fa50a099243fd96b3b9231f7",
+	"v1.14.13-xhttp-limiter/linux-arm64":    "d139e0a33af56dbb36a43d7f29b25a8ebb5f113c06207b9316c9bfbda026e4fd",
 }
 
 // verifySingboxTarball 校验下载的 tarball（S5），来源顺序：
