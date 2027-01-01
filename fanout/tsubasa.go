@@ -65,6 +65,9 @@ type tsubasaState struct {
 	TCPListen bool     `json:"tcp_listen"`       // 二进制支持 -tcp-listen 才开 TCP 放行
 	Opened    []string `json:"opened,omitempty"` // 本次添加实际放行的 "udp:20000" 列表，删除时只关这些
 	CreatedAt string   `json:"created_at"`
+	// ChronyInstalled 为真表示 chrony 是添加节点时面板装的，
+	// 删除节点时一起卸载；机器原本就有的不装也不卸（huang 2027-01-01）。
+	ChronyInstalled bool `json:"chrony_installed,omitempty"`
 }
 
 func tsubasaDir() string {
@@ -433,8 +436,132 @@ func tsubasaCloseOpened(opened []string) []string {
 	return failed
 }
 
+// ---- chrony 校系统时间 ----
+//
+// tsubasa 吃系统时钟：新服务器时间不对握手直接不通（huang 2027-01-01
+// 实测）。sing-box 配置里的苹果 NTP 只校 sing-box 进程内部时间，救不了
+// 独立进程的 tsubasa。添加节点时在服务启动前装 chrony 校系统时间：
+// 机器原本就有 chrony 不重复安装（只确保启用 + makestep），删除节点时
+// 也不卸原本的；面板装的记进状态，删除节点时一起卸载。校时失败只警告
+// 不阻断节点添加（节点本体结果分开报），警告带回界面提示手动校时。
+
+// chronyStepWait 是 chronyc makestep 连不上刚启动的 chronyd 时的重试间隔
+// （单测置 0）。
+var chronyStepWait = time.Second
+
+type chronyPkgMgr struct {
+	Name    string   // apt / dnf / yum / apk
+	Service string   // systemd 单元名：Debian 系 chrony，RHEL 系 chronyd
+	Install []string // 安装命令（apt 的 update 单独跑，见 ensureChrony）
+	Remove  []string // 卸载命令
+	Query   []string // 判断包已装
+}
+
+func chronyPkgMgrFor() (chronyPkgMgr, bool) {
+	switch {
+	case haveCmd("apt-get"):
+		return chronyPkgMgr{Name: "apt", Service: "chrony",
+			Install: []string{"apt-get", "install", "-y", "chrony"},
+			Remove:  []string{"apt-get", "purge", "-y", "chrony"},
+			Query:   []string{"dpkg-query", "-W", "-f=${Status}", "chrony"}}, true
+	case haveCmd("dnf"):
+		return chronyPkgMgr{Name: "dnf", Service: "chronyd",
+			Install: []string{"dnf", "install", "-y", "chrony"},
+			Remove:  []string{"dnf", "remove", "-y", "chrony"},
+			Query:   []string{"rpm", "-q", "chrony"}}, true
+	case haveCmd("yum"):
+		return chronyPkgMgr{Name: "yum", Service: "chronyd",
+			Install: []string{"yum", "install", "-y", "chrony"},
+			Remove:  []string{"yum", "remove", "-y", "chrony"},
+			Query:   []string{"rpm", "-q", "chrony"}}, true
+	case haveCmd("apk"):
+		return chronyPkgMgr{Name: "apk", Service: "chronyd",
+			Install: []string{"apk", "add", "chrony"},
+			Remove:  []string{"apk", "del", "chrony"},
+			Query:   []string{"apk", "info", "-e", "chrony"}}, true
+	}
+	return chronyPkgMgr{}, false
+}
+
+func chronyPkgInstalled(m chronyPkgMgr) bool {
+	out, err := adminExec(m.Query[0], m.Query[1:]...)
+	if err != nil {
+		return false
+	}
+	if m.Name == "apt" {
+		return strings.Contains(out, "install ok installed")
+	}
+	return true
+}
+
+func chronyRun(argv []string) (string, error) {
+	return adminExecEnv(nginxPkgEnv, argv[0], argv[1:]...)
+}
+
+// ensureChrony 添加节点前确保系统时间校准。返回 chrony 是否本次面板装的
+// （删除时据此卸载）和警告（空串为一切正常）。任何一步失败都不返回错误，
+// 只攒警告——校时是辅助，节点本体照常添加，结果分开报。
+func ensureChrony() (installedByPanel bool, warning string) {
+	m, hasMgr := chronyPkgMgrFor()
+	preExisting := haveCmd("chronyc") || (hasMgr && chronyPkgInstalled(m))
+	if !preExisting {
+		if !hasMgr {
+			return false, "没找到 apt/dnf/yum/apk，无法自动装 chrony 校时；系统时间不对 tsubasa 可能不通，请手动校时"
+		}
+		if m.Name == "apt" {
+			// huang 口径：apt-get update && apt-get install -y chrony。
+			// update 失败也继续试装（本地缓存可能有包），装不上再警告。
+			_, _ = chronyRun([]string{"apt-get", "update"})
+		}
+		if out, err := chronyRun(m.Install); err != nil {
+			return false, fmt.Sprintf("chrony 没装上，系统时间没校准，tsubasa 可能不通，请手动校时：%s", trimOut(out))
+		}
+		installedByPanel = true
+	}
+	service := "chrony"
+	if hasMgr {
+		service = m.Service
+	}
+	var warns []string
+	if out, err := adminExec("systemctl", "enable", "--now", service); err != nil {
+		warns = append(warns, fmt.Sprintf("chrony 服务启用失败：%s", trimOut(out)))
+	}
+	// makestep 立即步进校时；chronyd 刚启动时 chronyc 可能连不上，
+	// 重试几次再认输。
+	var stepOut string
+	var stepErr error
+	for i := 0; i < 5; i++ {
+		if stepOut, stepErr = adminExec("chronyc", "makestep"); stepErr == nil {
+			break
+		}
+		if chronyStepWait > 0 && i < 4 {
+			time.Sleep(chronyStepWait)
+		}
+	}
+	if stepErr != nil {
+		warns = append(warns, fmt.Sprintf("chronyc makestep 校时失败，系统时间可能还不对：%s", trimOut(stepOut)))
+	}
+	return installedByPanel, strings.Join(warns, "；")
+}
+
+// removePanelChrony 删除节点时卸载面板装的 chrony：停+disable 服务再卸包。
+// 失败返回错误由调用方记进 failed，不阻断节点其余清理。
+func removePanelChrony() error {
+	m, ok := chronyPkgMgrFor()
+	if !ok {
+		return fmt.Errorf("找不到包管理器，面板装的 chrony 没卸载，请手动卸载")
+	}
+	if hasCmd("systemctl") {
+		_, _ = adminExec("systemctl", "disable", "--now", m.Service)
+	}
+	if out, err := chronyRun(m.Remove); err != nil {
+		return fmt.Errorf("卸载面板装的 chrony 失败，请手动卸载：%s", trimOut(out))
+	}
+	return nil
+}
+
 // tsubasaRollback 添加失败全回滚：停服务、删单元、关已放行端口、
-// 删整个 tsubasa 目录（程序/配置/状态），不留残留。
+// 删整个 tsubasa 目录（程序/配置/状态），本次装的 chrony 一起卸，不留残留。
 func tsubasaRollback(st *tsubasaState) {
 	if hasCmd("systemctl") {
 		_, _ = adminExec("systemctl", "disable", "--now", tsubasaUnit)
@@ -445,11 +572,18 @@ func tsubasaRollback(st *tsubasaState) {
 	}
 	_ = tsubasaCloseOpened(st.Opened)
 	_ = os.RemoveAll(tsubasaDir())
+	if st.ChronyInstalled {
+		// 添加失败回滚：本次装的 chrony 一起卸掉，不留无主校时服务
+		// （状态没落盘，留着以后删除节点也认不出是面板装的）。
+		_ = removePanelChrony()
+	}
 }
 
 // tsubasaAdd 添加单节点全流程：生成密码 → 下载校验装程序 → 写环境文件
-// 与单元 → enable --now → 放行端口 → 状态落盘。任一步失败全回滚。
-func tsubasaAdd(port int) (*tsubasaState, error) {
+// 与单元 → chrony 校系统时间 → enable --now → 放行端口 → 状态落盘。
+// 任一步失败全回滚（本次装的 chrony 一起卸）。warning 是 chrony 校时
+// 警告（空串为正常）：校时失败不阻断添加，警告带回界面与节点结果分开报。
+func tsubasaAdd(port int) (*tsubasaState, string, error) {
 	tsubasaMu.Lock()
 	defer tsubasaMu.Unlock()
 	if port == 0 {
@@ -457,26 +591,26 @@ func tsubasaAdd(port int) (*tsubasaState, error) {
 	}
 	existing, err := loadTsubasaState()
 	if err != nil {
-		return nil, fmt.Errorf("%v，先删除清理再添加", err)
+		return nil, "", fmt.Errorf("%v，先删除清理再添加", err)
 	}
 	if existing != nil {
-		return nil, fmt.Errorf("已有 tsubasa 节点（端口 %d），最多一个，先删除再添加", existing.Port)
+		return nil, "", fmt.Errorf("已有 tsubasa 节点（端口 %d），最多一个，先删除再添加", existing.Port)
 	}
 	if tsubasaOrphan() {
-		return nil, fmt.Errorf("有 tsubasa 残留（单元或目录还在但没状态记录），先点删除清理再添加")
+		return nil, "", fmt.Errorf("有 tsubasa 残留（单元或目录还在但没状态记录），先点删除清理再添加")
 	}
 	if !hasCmd("systemctl") {
-		return nil, fmt.Errorf("本机没有 systemd，tsubasa 服务需要 systemd 托管")
+		return nil, "", fmt.Errorf("本机没有 systemd，tsubasa 服务需要 systemd 托管")
 	}
 	if !haveCmd("nft") {
-		return nil, fmt.Errorf("没有 nft 命令，无法放行 tsubasa 端口")
+		return nil, "", fmt.Errorf("没有 nft 命令，无法放行 tsubasa 端口")
 	}
 	if err := tsubasaCheckPort(port); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	password, err := randomCredString(32)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	st := &tsubasaState{
 		Port:      port,
@@ -484,10 +618,10 @@ func tsubasaAdd(port int) (*tsubasaState, error) {
 		Version:   tsubasaVersion,
 		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
-	fail := func(err error) (*tsubasaState, error) {
+	fail := func(err error) (*tsubasaState, string, error) {
 		tsubasaRollback(st)
 		recordOp("添加 tsubasa 节点", fmt.Sprintf("端口 %d", port), err)
-		return nil, err
+		return nil, "", err
 	}
 	if err := tsubasaInstallBinary(); err != nil {
 		return fail(err)
@@ -505,6 +639,10 @@ func tsubasaAdd(port int) (*tsubasaState, error) {
 	if err := writeFileAtomic(tsubasaUnitPath(), []byte(tsubasaUnitContent(st)), 0644); err != nil {
 		return fail(fmt.Errorf("写 tsubasa 服务单元失败: %w", err))
 	}
+	// 服务启动前先校系统时间（时间不对 tsubasa 握手不通）；原本有
+	// chrony 不重复装，面板装的记进状态删除时一起卸。失败只警告。
+	var chronyWarning string
+	st.ChronyInstalled, chronyWarning = ensureChrony()
 	if out, err := adminExec("systemctl", "daemon-reload"); err != nil {
 		return fail(fmt.Errorf("systemctl daemon-reload 失败: %s", trimOut(out)))
 	}
@@ -527,8 +665,12 @@ func tsubasaAdd(port int) (*tsubasaState, error) {
 	if err := saveTsubasaState(st); err != nil {
 		return fail(fmt.Errorf("保存 tsubasa 状态失败: %w", err))
 	}
-	recordOp("添加 tsubasa 节点", fmt.Sprintf("端口 %d-%d", port, port+tsubasaPortSpan-1), nil)
-	return st, nil
+	detail := fmt.Sprintf("端口 %d-%d", port, port+tsubasaPortSpan-1)
+	if chronyWarning != "" {
+		detail += "；chrony 校时警告：" + chronyWarning
+	}
+	recordOp("添加 tsubasa 节点", detail, nil)
+	return st, chronyWarning, nil
 }
 
 // ---- 删除（删干净） ----
@@ -617,6 +759,15 @@ func tsubasaDelete() (cleaned, failed []string, err error) {
 		failed = append(failed, "tsubasa 目录还在，没删干净: "+tsubasaDir())
 	} else {
 		cleaned = append(cleaned, "程序、配置与状态已删除")
+	}
+	// 5. 面板添加节点时装的 chrony 一起卸载（huang 2027-01-01）；
+	// 机器原本就有的不卸，状态记录没了认不出归属也不动。
+	if st != nil && st.ChronyInstalled {
+		if rerr := removePanelChrony(); rerr != nil {
+			failed = append(failed, rerr.Error())
+		} else {
+			cleaned = append(cleaned, "面板装的 chrony 已卸载")
+		}
 	}
 	var opErr error
 	if len(failed) > 0 {
@@ -865,12 +1016,16 @@ func handleTsubasaAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	warpNoStore(w)
-	st, err := tsubasaAdd(req.Port)
+	st, warning, err := tsubasaAdd(req.Port)
 	if err != nil {
 		c.fail(http.StatusOK, "%s", err.Error())
 		return
 	}
-	c.ok(map[string]any{"node": tsubasaView(st)})
+	resp := map[string]any{"node": tsubasaView(st)}
+	if warning != "" {
+		resp["warning"] = warning // 节点已添加但 chrony 校时有问题，分开报
+	}
+	c.ok(resp)
 }
 
 func handleTsubasaDelete(w http.ResponseWriter, r *http.Request) {

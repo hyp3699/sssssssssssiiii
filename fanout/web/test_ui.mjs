@@ -8289,6 +8289,8 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
     'Tsubasa 添加只有端口输入（默认 20000）+ 添加按钮，不用选别的');
   assert(adminSrcT.includes("postJSON('/api/tsubasa/add', {port})"),
     'Tsubasa 添加只提交端口，后端自动安装生成链接');
+  assert(adminSrcT.includes("if(d.warning) setTimeout(() => toast(d.warning, true), 1200);"),
+    'Tsubasa 添加带 chrony 校时警告时单独弹警告，不盖成功提示');
   assert(adminSrcT.includes('配置、程序、端口放行一起删干净'),
     'Tsubasa 删除确认文案写明配置、程序、端口放行一起删');
   assert(adminSrcT.includes('tsubasa: SRV_STALE') && adminSrcT.includes('srvData.tsubasa'),

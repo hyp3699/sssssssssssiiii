@@ -5909,7 +5909,7 @@ document.addEventListener('click', async e => {
     return;
   }
   if(act === 'delete'){
-    if(!(await confirmBox('删除 Tsubasa 节点？配置、程序、端口放行一起删干净，链接立即失效。'))) return;
+    if(!(await confirmBox('删除 Tsubasa 节点？配置、程序、端口放行一起删干净，面板装的 chrony 一起卸载，链接立即失效。'))) return;
     if(srvStale(gen)) return;
     const d = await withBusy(btn, () => postJSON('/api/tsubasa/delete', {}));
     if(srvStale(gen)) return;
@@ -6767,6 +6767,7 @@ function initAdmin(){
     if(srvStale(gen)) return;
     if(d.error) return toast(d.error, true);
     toast('Tsubasa 节点已添加，链接已生成');
+    if(d.warning) setTimeout(() => toast(d.warning, true), 1200);
     if(d.node) renderTsubasa({node: d.node});
     else loadTsubasa(true);
   };

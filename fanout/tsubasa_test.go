@@ -85,15 +85,16 @@ func setupTsubasa(t *testing.T, mode string) (panelLayout, *fakeExec) {
 	}))
 	t.Cleanup(srv.Close)
 
-	oldRoot, oldLatest, oldWait, oldInUse, oldHas := tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd
+	oldRoot, oldLatest, oldWait, oldInUse, oldHas, oldStepWait := tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd, chronyStepWait
 	tsubasaReleaseRoot = srv.URL
 	tsubasaLatestURL = srv.URL + "/latest"
 	tsubasaTestLatest = tsubasaVersion
 	tsubasaStartWait = 0
+	chronyStepWait = 0
 	tsubasaPortInUse = func(int, string) bool { return false }
 	hasCmd = func(string) bool { return true }
 	t.Cleanup(func() {
-		tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd = oldRoot, oldLatest, oldWait, oldInUse, oldHas
+		tsubasaReleaseRoot, tsubasaLatestURL, tsubasaStartWait, tsubasaPortInUse, hasCmd, chronyStepWait = oldRoot, oldLatest, oldWait, oldInUse, oldHas, oldStepWait
 	})
 	return lp, fake
 }
@@ -257,10 +258,10 @@ func TestTsubasaLinksV4V6NoOldTransport(t *testing.T) {
 
 func TestTsubasaSingleNodeLimit(t *testing.T) {
 	setupTsubasa(t, "ok")
-	if _, err := tsubasaAdd(20000); err != nil {
+	if _, _, err := tsubasaAdd(20000); err != nil {
 		t.Fatalf("首次添加失败: %v", err)
 	}
-	_, err := tsubasaAdd(21000)
+	_, _, err := tsubasaAdd(21000)
 	if err == nil || !strings.Contains(err.Error(), "最多一个") || !strings.Contains(err.Error(), "先删除") {
 		t.Errorf("已有节点再添加应报错先删除，实际: %v", err)
 	}
@@ -268,7 +269,7 @@ func TestTsubasaSingleNodeLimit(t *testing.T) {
 
 func TestTsubasaChecksumFailRollback(t *testing.T) {
 	_, fake := setupTsubasa(t, "badsum")
-	_, err := tsubasaAdd(20000)
+	_, _, err := tsubasaAdd(20000)
 	if err == nil || !strings.Contains(err.Error(), "校验失败") {
 		t.Fatalf("校验对不上应报校验失败，实际: %v", err)
 	}
@@ -282,7 +283,7 @@ func TestTsubasaChecksumFailRollback(t *testing.T) {
 
 func TestTsubasaDownloadFailRollback(t *testing.T) {
 	_, fake := setupTsubasa(t, "notfound")
-	_, err := tsubasaAdd(20000)
+	_, _, err := tsubasaAdd(20000)
 	if err == nil || !strings.Contains(err.Error(), "下载") || !strings.Contains(err.Error(), "失败") {
 		t.Fatalf("下载 404 应报下载失败，实际: %v", err)
 	}
@@ -297,7 +298,7 @@ func TestTsubasaDownloadFailRollback(t *testing.T) {
 func TestTsubasaStartFailRollback(t *testing.T) {
 	_, fake := setupTsubasa(t, "ok")
 	fake.out["systemctl is-active "+tsubasaUnit] = "failed\n"
-	_, err := tsubasaAdd(20000)
+	_, _, err := tsubasaAdd(20000)
 	if err == nil || !strings.Contains(err.Error(), "启动失败") {
 		t.Fatalf("服务起不来应报启动失败，实际: %v", err)
 	}
@@ -312,20 +313,20 @@ func TestTsubasaStartFailRollback(t *testing.T) {
 func TestTsubasaPortValidation(t *testing.T) {
 	lp, _ := setupTsubasa(t, "ok")
 	for _, port := range []int{1023, 65529, 70000, -1} {
-		if _, err := tsubasaAdd(port); err == nil || !strings.Contains(err.Error(), "1024-65528") {
+		if _, _, err := tsubasaAdd(port); err == nil || !strings.Contains(err.Error(), "1024-65528") {
 			t.Errorf("端口 %d 应报范围错误，实际: %v", port, err)
 		}
 	}
 	// 监听占用
 	tsubasaPortInUse = func(p int, proto string) bool { return proto == "udp" && p == 20003 }
-	if _, err := tsubasaAdd(20000); err == nil || !strings.Contains(err.Error(), "20003") || !strings.Contains(err.Error(), "占用") {
+	if _, _, err := tsubasaAdd(20000); err == nil || !strings.Contains(err.Error(), "20003") || !strings.Contains(err.Error(), "占用") {
 		t.Errorf("UDP 段内端口被占应报错，实际: %v", err)
 	}
 	tsubasaPortInUse = func(int, string) bool { return false }
 	// 现有入站配置占用段内端口
 	writeTestNode(t, lp, "hysteria2-1.json",
 		`{"inbounds":[{"type":"hysteria2","tag":"hy2","listen":"::","listen_port":20005}]}`)
-	if _, err := tsubasaAdd(20000); err == nil || !strings.Contains(err.Error(), "20005") || !strings.Contains(err.Error(), "占用") {
+	if _, _, err := tsubasaAdd(20000); err == nil || !strings.Contains(err.Error(), "20005") || !strings.Contains(err.Error(), "占用") {
 		t.Errorf("入站占用段内端口应报错，实际: %v", err)
 	}
 	if pathExists(tsubasaDir()) {
@@ -337,7 +338,7 @@ func TestTsubasaNoTCPListenFlag(t *testing.T) {
 	lp, fake := setupTsubasa(t, "ok")
 	// 二进制 -h 里没有 tcp-listen：单元不加该 flag，也不放行 TCP
 	fake.out[filepath.Join(lp.TsubasaDir, "tsubasa-tun")+" -h"] = "Usage: -listen -multi -fec\n"
-	st, err := tsubasaAdd(20000)
+	st, _, err := tsubasaAdd(20000)
 	if err != nil {
 		t.Fatalf("添加失败: %v", err)
 	}
@@ -372,7 +373,7 @@ func tsubasaChainWithRules() string {
 func TestTsubasaDeleteCleansAll(t *testing.T) {
 	lp, fake := setupTsubasa(t, "ok")
 	mux := newAdminMux()
-	if _, err := tsubasaAdd(20000); err != nil {
+	if _, _, err := tsubasaAdd(20000); err != nil {
 		t.Fatalf("添加失败: %v", err)
 	}
 	// 删除时链里是已放行的规则
@@ -435,7 +436,7 @@ func TestTsubasaDeleteCleansAll(t *testing.T) {
 
 func TestTsubasaDeletePartialFailureContinues(t *testing.T) {
 	_, fake := setupTsubasa(t, "ok")
-	if _, err := tsubasaAdd(20000); err != nil {
+	if _, _, err := tsubasaAdd(20000); err != nil {
 		t.Fatalf("添加失败: %v", err)
 	}
 	fakeNftChains(t, fake, tsubasaChainWithRules(), tsubasaChainWithRules(), fwTestInputChain, fwTestRuleset)
@@ -476,7 +477,7 @@ func TestTsubasaOrphanCleanup(t *testing.T) {
 	if got["node"] != nil || got["orphan"] != true {
 		t.Errorf("残留时 GET 应 orphan=true: %v", got)
 	}
-	if _, err := tsubasaAdd(21000); err == nil || !strings.Contains(err.Error(), "残留") {
+	if _, _, err := tsubasaAdd(21000); err == nil || !strings.Contains(err.Error(), "残留") {
 		t.Errorf("有残留添加应报错先清理，实际: %v", err)
 	}
 	fakeNftChains(t, fake, tsubasaChainWithRules(), tsubasaChainWithRules(), fwTestInputChain, fwTestRuleset)
@@ -497,7 +498,7 @@ func TestTsubasaOrphanCleanup(t *testing.T) {
 func TestTsubasaRestartAndLog(t *testing.T) {
 	setupTsubasa(t, "ok")
 	mux := newAdminMux()
-	if _, err := tsubasaAdd(20000); err != nil {
+	if _, _, err := tsubasaAdd(20000); err != nil {
 		t.Fatalf("添加失败: %v", err)
 	}
 	_, out := callAPI(t, mux, http.MethodPost, "/api/tsubasa/restart", `{}`)
@@ -535,7 +536,7 @@ func TestTsubasaVersionCompare(t *testing.T) {
 // tsubasaAddOldVersion 添加节点后把状态版本改回旧版，模拟存量节点。
 func tsubasaAddOldVersion(t *testing.T, version string) *tsubasaState {
 	t.Helper()
-	st, err := tsubasaAdd(20000)
+	st, _, err := tsubasaAdd(20000)
 	if err != nil {
 		t.Fatalf("添加失败: %v", err)
 	}
@@ -729,5 +730,232 @@ func TestTsubasaUpdateNoNodeAndCheckFail(t *testing.T) {
 	st, _ := loadTsubasaState()
 	if st == nil || st.Version != "313.43" {
 		t.Errorf("检查失败状态应不变: %+v", st)
+	}
+}
+
+// ---- chrony 校时（v1.10.23） ----
+
+// fakeCallIndex 返回假执行器里第一条以 prefix 开头的调用下标，没有 -1。
+func fakeCallIndex(fake *fakeExec, prefix string) int {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for i, c := range fake.calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+// 面板装 chrony：原本没有 chronyc → apt-get update + install、启用、
+// makestep，且校时在 tsubasa 服务启动之前；状态记 chrony_installed，
+// 删除节点时停服务 + purge 一起卸载。
+func TestTsubasaChronyPanelInstallAndDelete(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name != "chronyc" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+
+	st, warning, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("添加应成功: %v", err)
+	}
+	if warning != "" {
+		t.Errorf("校时顺利不该有警告: %q", warning)
+	}
+	if !st.ChronyInstalled {
+		t.Error("面板装的 chrony 应记进状态")
+	}
+	for _, want := range []string{
+		"apt-get update",
+		"apt-get install -y chrony",
+		"systemctl enable --now chrony",
+		"chronyc makestep",
+	} {
+		if !fake.has(want) {
+			t.Errorf("应执行 %q，实际调用: %v", want, fake.calls)
+		}
+	}
+	if i, j := fakeCallIndex(fake, "chronyc makestep"), fakeCallIndex(fake, "systemctl enable --now "+tsubasaUnit); i < 0 || j < 0 || i > j {
+		t.Errorf("校时应在 tsubasa 服务启动之前: makestep=%d enable=%d", i, j)
+	}
+	if i, j := fakeCallIndex(fake, "apt-get update"), fakeCallIndex(fake, "apt-get install -y chrony"); i < 0 || j < 0 || i > j {
+		t.Errorf("apt-get update 应在 install 之前: update=%d install=%d", i, j)
+	}
+
+	cleaned, failed, err := tsubasaDelete()
+	if err != nil || len(failed) > 0 {
+		t.Fatalf("删除应干净: cleaned=%v failed=%v err=%v", cleaned, failed, err)
+	}
+	if !fake.has("systemctl disable --now chrony") || !fake.has("apt-get purge -y chrony") {
+		t.Errorf("删除应停并卸载面板装的 chrony: %v", fake.calls)
+	}
+	found := false
+	for _, c := range cleaned {
+		if strings.Contains(c, "chrony 已卸载") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("cleaned 应报 chrony 已卸载: %v", cleaned)
+	}
+}
+
+// 机器原本就有 chrony：添加不重复安装（不跑 apt），只启用 + makestep；
+// 删除节点不卸原本的。
+func TestTsubasaChronyPreExisting(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok") // cmdAvailable 默认全 true，chronyc 在
+	st, warning, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("添加应成功: %v", err)
+	}
+	if warning != "" {
+		t.Errorf("不该有警告: %q", warning)
+	}
+	if st.ChronyInstalled {
+		t.Error("原本就有的 chrony 不该记成面板装的")
+	}
+	if fake.has("apt-get") {
+		t.Errorf("原本有 chrony 不该跑 apt: %v", fake.calls)
+	}
+	if !fake.has("systemctl enable --now chrony") || !fake.has("chronyc makestep") {
+		t.Errorf("原本有也要确保启用+校时: %v", fake.calls)
+	}
+	if _, failed, err := tsubasaDelete(); err != nil || len(failed) > 0 {
+		t.Fatalf("删除应干净: failed=%v err=%v", failed, err)
+	}
+	if fake.has("systemctl disable --now chrony") || fake.has("apt-get purge") {
+		t.Errorf("删除不该卸原本的 chrony: %v", fake.calls)
+	}
+}
+
+// chrony 装不上：节点照常添加成功，警告单独带回（接口 warning 字段），
+// 状态不记 chrony_installed。
+func TestTsubasaChronyInstallFailWarning(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name != "chronyc" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+	fake.fail = append(fake.fail, "apt-get install -y chrony")
+
+	mux := newAdminMux()
+	_, out := callAPI(t, mux, http.MethodPost, "/api/tsubasa/add", `{"port":20000}`)
+	if out["node"] == nil {
+		t.Fatalf("chrony 装不上节点也应添加成功: %v", out)
+	}
+	warn, _ := out["warning"].(string)
+	if !strings.Contains(warn, "chrony 没装上") {
+		t.Errorf("应带 chrony 警告: %v", out)
+	}
+	st, _ := loadTsubasaState()
+	if st == nil || st.ChronyInstalled {
+		t.Errorf("没装上不该记 chrony_installed: %+v", st)
+	}
+}
+
+// makestep 失败：警告带回，节点照常添加。
+func TestTsubasaChronyMakestepFailWarning(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	fake.fail = append(fake.fail, "chronyc makestep")
+	_, warning, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("校时失败不该阻断添加: %v", err)
+	}
+	if !strings.Contains(warning, "makestep 校时失败") {
+		t.Errorf("应报 makestep 警告: %q", warning)
+	}
+}
+
+// 非 apt（dnf）：装 chrony、服务名 chronyd，删除时 dnf remove。
+func TestTsubasaChronyDnf(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name == "dnf" || name == "nft" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+	fake.fail = append(fake.fail, "rpm -q chrony") // 真 rpm 没装 chrony 时退出码非零
+
+	st, warning, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("添加应成功: %v", err)
+	}
+	if warning != "" || !st.ChronyInstalled {
+		t.Errorf("dnf 装 chrony 应顺利并记状态: warning=%q st=%+v", warning, st)
+	}
+	if !fake.has("dnf install -y chrony") || !fake.has("systemctl enable --now chronyd") {
+		t.Errorf("dnf 应装 chrony 并启用 chronyd: %v", fake.calls)
+	}
+	if fake.has("apt-get") {
+		t.Errorf("dnf 机器不该跑 apt: %v", fake.calls)
+	}
+	if _, failed, err := tsubasaDelete(); err != nil || len(failed) > 0 {
+		t.Fatalf("删除应干净: failed=%v err=%v", failed, err)
+	}
+	if !fake.has("systemctl disable --now chronyd") || !fake.has("dnf remove -y chrony") {
+		t.Errorf("删除应停 chronyd 并 dnf remove: %v", fake.calls)
+	}
+}
+
+// 没有包管理器也没有 chrony：跳过校时给警告，节点照常添加。
+func TestTsubasaChronyNoPkgMgr(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name == "nft" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+
+	st, warning, err := tsubasaAdd(20000)
+	if err != nil {
+		t.Fatalf("添加应成功: %v", err)
+	}
+	if !strings.Contains(warning, "无法自动装 chrony") {
+		t.Errorf("应报无法自动装 chrony: %q", warning)
+	}
+	if st.ChronyInstalled || fake.has("chronyc") {
+		t.Errorf("没包管理器不该假装校时: st=%+v calls=%v", st, fake.calls)
+	}
+}
+
+// 删除时 chrony 卸载失败：记进 failed 提示手动卸载，节点其余清理照常完成。
+func TestTsubasaChronyRemoveFailOnDelete(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name != "chronyc" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+	if _, _, err := tsubasaAdd(20000); err != nil {
+		t.Fatalf("添加应成功: %v", err)
+	}
+	fake.fail = append(fake.fail, "apt-get purge -y chrony")
+	cleaned, failed, err := tsubasaDelete()
+	if err != nil {
+		t.Fatalf("删除不应整体报错: %v", err)
+	}
+	found := false
+	for _, f := range failed {
+		if strings.Contains(f, "卸载面板装的 chrony 失败") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("failed 应报 chrony 卸载失败: cleaned=%v failed=%v", cleaned, failed)
+	}
+	if pathExists(tsubasaDir()) {
+		t.Error("chrony 卸载失败不该阻断节点目录清理")
+	}
+}
+
+// 添加中途失败回滚：本次装的 chrony 一起卸掉，不留无主校时服务。
+func TestTsubasaChronyRollbackOnAddFail(t *testing.T) {
+	_, fake := setupTsubasa(t, "ok")
+	oldAvail := cmdAvailable
+	cmdAvailable = func(name string) bool { return name != "chronyc" }
+	t.Cleanup(func() { cmdAvailable = oldAvail })
+	fake.fail = append(fake.fail, "systemctl enable --now "+tsubasaUnit)
+	if _, _, err := tsubasaAdd(20000); err == nil {
+		t.Fatal("服务启动失败添加应报错")
+	}
+	if !fake.has("apt-get install -y chrony") {
+		t.Fatalf("回滚前应已装 chrony: %v", fake.calls)
+	}
+	if !fake.has("apt-get purge -y chrony") {
+		t.Errorf("添加回滚应卸掉本次装的 chrony: %v", fake.calls)
 	}
 }
