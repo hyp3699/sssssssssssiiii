@@ -357,6 +357,9 @@ html.termopen,body.termopen{overflow:hidden;overscroll-behavior:none}
 .usagerow{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px}
 .usagerow span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .usagerow b{font-weight:500;flex:none}
+.usageval{display:inline-flex;align-items:baseline;font-variant-numeric:tabular-nums}
+.usageval i{font-style:normal;min-width:52px;text-align:right}
+.usageval em{font-style:normal;width:16px;text-align:center;color:var(--dim)}
 .srvrow .acts{margin-top:0;flex-wrap:nowrap;align-items:center;overflow:hidden}
 .cmdrow{display:flex;align-items:center;gap:6px;margin-top:6px}
 .cmdrow code{flex:1;min-width:0;font-size:11px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere;word-break:break-all}

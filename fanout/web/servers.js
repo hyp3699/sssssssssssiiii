@@ -131,12 +131,12 @@ async function openUsageDetail(id, kind){
   if(!list.length){
     html += '<div class="dim">暂无程序数据，等采样攒够再看</div>';
   }else if(srvUsageKind === 'mem'){
-    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b>'
-      + esc(srvBytes(p.rss)) + ' · ' + esc(p.mem_pct) + '%</b></div>').join('');
-    html += '<div class="dim">各程序常驻内存平均；合计与整机已用对不上属正常（缓存不算在程序头上、共享页多进程重复计）</div>';
+    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b class="usageval"><i>'
+      + esc(srvBytes(p.rss)) + '</i><em>·</em><i>' + esc(p.mem_pct) + '%</i></b></div>').join('');
+    html += '<div class="dim">各程序内存按 PSS 平均（共享页分摊不重复计）；合计小于整机已用属正常（缓存与内核占用不算在程序头上）</div>';
   }else{
-    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b>'
-      + esc(p.cpu) + '%</b></div>').join('');
+    html += list.map(p => '<div class="usagerow"><span>' + esc(p.name) + '</span><b class="usageval"><i>'
+      + esc(p.cpu) + '%</i></b></div>').join('');
     html += '<div class="dim">各程序占整机 CPU 平均；合计小于整机平均属正常（steal/内核不在程序头上，间隔内启动又退出的短命进程也漏计）</div>';
   }
   body.innerHTML = html;

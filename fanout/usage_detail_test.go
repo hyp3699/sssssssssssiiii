@@ -236,3 +236,49 @@ func TestAgentUsageDetailHandler(t *testing.T) {
 		t.Fatal("详情端点接线缺失")
 	}
 }
+
+func TestSampleProcessesPSSPreferredRSSFallback(t *testing.T) {
+	if v, ok := parseSmapsPSS([]byte("Rss: 100 kB\nPss: 40 kB\nPss_Dirty: 1 kB\n")); !ok || v != 40*1024 {
+		t.Fatalf("Pss 解析: %d %v", v, ok)
+	}
+	if _, ok := parseSmapsPSS([]byte("Rss: 100 kB\n")); ok {
+		t.Fatal("无 Pss 行应解析失败")
+	}
+	dir := t.TempDir()
+	oldRoot, oldCores, oldPage := procRoot, cpuGuardCores, procPageSize
+	oldPrev, oldPrevTime := procPrev, procPrevTime
+	defer func() {
+		procRoot, cpuGuardCores, procPageSize = oldRoot, oldCores, oldPage
+		procPrev, procPrevTime = oldPrev, oldPrevTime
+	}()
+	procRoot, procPageSize = dir, 4096
+	cpuGuardCores = func() int { return 2 }
+	procPrev, procPrevTime = nil, time.Time{}
+	mk := func(pid int, name string, rssPages int, smaps string) {
+		os.MkdirAll(filepath.Join(dir, fmt.Sprint(pid)), 0755)
+		f := make([]string, 22)
+		for i := range f {
+			f[i] = "0"
+		}
+		f[0], f[19], f[21] = "S", "100", fmt.Sprint(rssPages)
+		os.WriteFile(filepath.Join(dir, fmt.Sprint(pid), "stat"),
+			[]byte(fmt.Sprintf("%d (%s) %s", pid, name, strings.Join(f, " "))), 0644)
+		if smaps != "" {
+			os.WriteFile(filepath.Join(dir, fmt.Sprint(pid), "smaps_rollup"), []byte(smaps), 0644)
+		}
+	}
+	// nginx 两 worker RSS 各 1000 页，PSS 各 100kB → 合计 PSS 不重复计
+	mk(1, "nginx", 1000, "Rss: 4000 kB\nPss: 100 kB\n")
+	mk(2, "nginx", 1000, "Rss: 4000 kB\nPss: 100 kB\n")
+	// 无 smaps_rollup（老内核/hidepid）退回 RSS
+	mk(3, "old", 10, "")
+	// smaps 损坏同样退回 RSS，不丢样本
+	mk(4, "bad", 20, "garbage\n")
+	agg, _ := sampleProcesses(time.Now())
+	if agg["nginx"].RSS != 200*1024 {
+		t.Fatalf("PSS 聚合: %+v", agg["nginx"])
+	}
+	if agg["old"].RSS != 10*4096 || agg["bad"].RSS != 20*4096 {
+		t.Fatalf("RSS 兜底: old=%+v bad=%+v", agg["old"], agg["bad"])
+	}
+}

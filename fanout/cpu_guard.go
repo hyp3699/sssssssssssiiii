@@ -219,8 +219,31 @@ func cleanProcName(name string) string {
 	return name
 }
 
+// parseSmapsPSS 从 smaps_rollup 内容取 Pss（kB 转字节）。PSS 把共享页
+// 按引用进程数分摊，多 worker 程序（nginx 等）相加不重复计，比 RSS
+// 相加更接近实际物理占用。
+func parseSmapsPSS(b []byte) (uint64, bool) {
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "Pss:") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			return 0, false
+		}
+		kb, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return kb * 1024, true
+	}
+	return 0, false
+}
+
 // sampleProcesses 读全部进程，与上次采样差值按程序名聚合：CPU 占整机
-// 百分比 + 当前 RSS 合计；同时给出提醒线用的 top5。USER_HZ 恒为 100。
+// 百分比 + 当前内存合计（PSS，读不到 smaps_rollup 退回 RSS；存储字段
+// 仍叫 RSS，旧样本一天内与新口径混合平均）；同时给出提醒线用的
+// top5。USER_HZ 恒为 100。
 // 首次采样无差值，CPU 记 -1（RSS 照常）。新进程/PID 复用（starttime 或
 // 名字变了、ticks 倒退）按新进程处理：其全部 CPU 时间计入本间隔并封顶
 // 整机上限，不算出负数或天文数字。
@@ -240,6 +263,13 @@ func sampleProcesses(now time.Time) (map[string]procUsageSample, []topProc) {
 			continue
 		}
 		if name, ticks, start, rss, ok := parseProcStatFull(b); ok {
+			if rss > 0 { // 内核线程 RSS=0 跳过，不读 smaps
+				if sb, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "smaps_rollup")); err == nil {
+					if pss, ok := parseSmapsPSS(sb); ok {
+						rss = pss
+					}
+				}
+			}
 			cur[pid] = procTicks{name: cleanProcName(name), ticks: ticks, start: start, rss: rss}
 		}
 	}

@@ -4187,7 +4187,10 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   assert(usageBody.includes('不足24h，按已有 5 小时平均') && usageBody.includes('&lt;img') && !usageBody.includes('<img'), '弹窗注明时段且程序名转义');
   assert(usageBody.includes('2.5%') && usageBody.includes('其他') && usageBody.includes('steal'), 'CPU 详情榜与口径说明');
   await ctx.openUsageDetail('ab12', 'mem');
-  assert(el('#srvUsageBody').innerHTML.includes('683M · 34.4%') && el('#srvUsageBody').innerHTML.includes('整机内存平均 34.4%（683M/2.0G）'), '内存详情榜 RSS+占比+整机总量');
+  assert(el('#srvUsageBody').innerHTML.includes('<b class="usageval"><i>683M</i><em>·</em><i>34.4%</i></b>') && el('#srvUsageBody').innerHTML.includes('整机内存平均 34.4%（683M/2.0G）'), '内存详情榜数值/点/占比分列对齐+整机总量');
+  assert(el('#srvUsageBody').innerHTML.includes('各程序内存按 PSS 平均（共享页分摊不重复计）；合计小于整机已用属正常（缓存与内核占用不算在程序头上）') && !el('#srvUsageBody').innerHTML.includes('共享页多进程重复计'), '内存详情 PSS 口径说明');
+  assert(usageBody.includes('<b class="usageval"><i>2.5%</i></b>'), 'CPU 详情占比同列对齐');
+  assert(/\.usageval i\{[^}]*min-width:52px[^}]*text-align:right/.test(adminCss) && /\.usageval em\{[^}]*width:16px[^}]*text-align:center/.test(adminCss), '详情行点固定列宽对齐 CSS');
   ctx.fetch = async () => ({ok: true, status: 200, json: async () => ({error: '子机版本过旧，等待 agent 更新'})});
   await ctx.openUsageDetail('ab12', 'cpu');
   assert(el('#srvUsageBody').innerHTML.includes('等待 agent 更新') && el('#srvUsageRetry').hidden === false, '详情失败弹窗报错可重试');

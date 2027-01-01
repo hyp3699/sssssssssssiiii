@@ -59,7 +59,8 @@ type usageSample struct {
 }
 
 // procUsageSample 单个程序在一个采样间隔内的平均：CPU 占整机百分比
-// （-1 = 无差值），RSS 为采样时刻常驻内存字节。
+// （-1 = 无差值），RSS 字段存采样时刻内存字节（v1.10.21 起 PSS 口径，
+// 读不到 smaps_rollup 退回 RSS；字段名不改，旧样本混合平均一天）。
 type procUsageSample struct {
 	Name string  `json:"n"`
 	CPU  float64 `json:"c"`
