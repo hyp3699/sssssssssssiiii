@@ -497,9 +497,9 @@ replace_exact(
 replace_exact(
     "protocol/mixed/inbound.go",
     '\tdefault:\n'
-    '\t\terr = http.HandleConnectionEx(ctx, conn, reader, h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)\n',
+    '\t\terr = http.HandleConnectionEx(ctx, conn, reader, h.authenticator, handler, metadata.Source, onClose)\n',
     '\tdefault:\n'
-    '\t\tvar handler N.TCPConnectionHandlerEx = adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection)\n'
+    '\t\tvar gatedHandler N.TCPConnectionHandlerEx = handler\n'
     '\t\thttpReader := reader\n'
     '\t\tvar sniffedHeaders map[string]string\n'
     '\t\tif names := h.trustedSource.SniffNames(metadata.Source); len(names) > 0 {\n'
@@ -508,15 +508,16 @@ replace_exact(
     '\t\t\tconn.SetReadDeadline(time.Time{})\n'
     '\t\t\tif sniffErr != nil {\n'
     '\t\t\t\tN.CloseOnHandshakeFailure(conn, onClose, sniffErr)\n'
-    '\t\t\t\treturn sniffErr\n'
+    '\t\t\t\tlogError(sniffErr)\n'
+    '\t\t\t\treturn\n'
     '\t\t\t}\n'
     '\t\t\tsniffedHeaders = values\n'
     '\t\t\thttpReader = http.NewReader(replay)\n'
     '\t\t}\n'
     '\t\tif source, gate := h.trustedSource.Gate(metadata.Source, sniffedHeaders); gate {\n'
-    '\t\t\thandler = trustedsource.GateHandler(handler, source)\n'
+    '\t\t\tgatedHandler = trustedsource.GateHandler(gatedHandler, source)\n'
     '\t\t}\n'
-    '\t\terr = http.HandleConnectionEx(ctx, conn, httpReader, h.authenticator, handler, metadata.Source, onClose)\n',
+    '\t\terr = http.HandleConnectionEx(ctx, conn, httpReader, h.authenticator, gatedHandler, metadata.Source, onClose)\n',
 )
 
 # ----------------------------------------------------------------------------

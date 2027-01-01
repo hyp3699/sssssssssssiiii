@@ -393,6 +393,12 @@ type fakeOutboundManager struct {
 
 func (m *fakeOutboundManager) Start(adapter.StartStage, *adapter.Scope) error { return nil }
 
+// CreateEndpoint satisfies the adapter.OutboundManager interface as of
+// sing-box v1.14.13; the limiter tests never create endpoints.
+func (m *fakeOutboundManager) CreateEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, endpointType string, options any) error {
+	return errors.New("not implemented")
+}
+
 func (m *fakeOutboundManager) Outbounds() []adapter.Outbound {
 	outbounds := make([]adapter.Outbound, 0, len(m.byTag))
 	for _, outbound := range m.byTag {
