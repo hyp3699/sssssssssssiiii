@@ -3743,9 +3743,7 @@ function renderSubs(){
   }
   box.innerHTML = (xs.length ? xUsersHTML() : '') + list.map(s => {
     const chips = (s.protocols || []).map(p => '<span class="badge">' + esc(p) + '</span>').join('');
-    const traf = s.limit_on && s.limit_bytes
-      ? ('已用 ' + fmtBytes(s.traffic_used) + ' / ' + fmtBytes(s.limit_bytes))
-      : ('已用 ' + fmtBytes(s.traffic_used) + ' · 无限制');
+    const traf = '已用 ' + fmtBytes(s.traffic_used);
     return '<div class="card" data-sub="' + esc(s.name) + '">'
       + '<div class="top"><span class="name">' + esc(s.name) + '</span>'
       + (s.speed_text ? '<span class="badge warn">' + esc(s.speed_text) + '</span>' : '')
@@ -3817,9 +3815,7 @@ function openSubMgr(name){
         ? tag('bad', '已停用') + (sub.disabled_in || []).map(x => '<span class="badge">' + esc(x) + '</span>').join('')
         : tag('bad', '没有挂任何入站')) + '</div>';
   // 限制区：逐项列出，手机上一眼看清
-  const traf = sub.limit_on && sub.limit_bytes
-    ? ('已用 ' + fmtBytes(sub.traffic_used) + ' / ' + fmtBytes(sub.limit_bytes))
-    : ('已用 ' + fmtBytes(sub.traffic_used) + ' · 无限制');
+  const traf = '已用 ' + fmtBytes(sub.traffic_used);
   const rows = [['流量', traf]];
   if(sub.speed_text) rows.push(['限速', sub.speed_text]);
   if(sub.expired) rows.push(['到期', '已过期' + (sub.expire_at ? '（' + sub.expire_at + '）' : '')]);

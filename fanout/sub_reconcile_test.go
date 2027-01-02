@@ -164,44 +164,35 @@ type stubErr struct{ s string }
 
 func (e *stubErr) Error() string { return e.s }
 
-func TestXUserPeriodResetRestoresOfflineQueued(t *testing.T) {
+// 旧版到量停用的跨 VPS 用户：限额功能去掉后载入即恢复，各台标待同步，
+// 第一轮 check 把凭据加回；落盘后旧限额字段消失。
+func TestXUserLegacyDisabledRestoredOnLoad(t *testing.T) {
 	setupPanel(t)
-	be := &stubXBackend{down: true}
-	m := &xuserMgr{dir: t.TempDir(), be: be}
-	u := &xUser{Name: "dave", UUID: "user-uuid-1", LimitBytes: 100, Disabled: true,
-		Period: "day", PeriodEnd: 1,
-		Nodes:   []xNode{{Server: "local", File: "vless-ws-1.json"}},
-		Servers: map[string]*xServerState{"local": {Used: 500, Base: 0, Seen: true}}}
-	m.data.Users = []*xUser{u}
-	if u.used() != 500 {
-		t.Fatalf("用量应 500，实际 %d", u.used())
-	}
-	m.periodReset(u)
-	if u.Disabled || u.used() != 0 {
-		t.Fatalf("周期到期应清零并恢复: disabled=%v used=%d", u.Disabled, u.used())
-	}
-	if u.Servers["local"].Pending != "apply" {
-		t.Fatal("离线机恢复应 pending 排队")
-	}
-	// 上线后 check 同步步骤执行恢复
-	be.down = false
-	m.check()
-	if got := be.applied["local"]; len(got) != 1 || got[0] != "vless-ws-1.json" {
-		t.Fatalf("上线后应恢复入站: %v", got)
-	}
-	if u.Servers["local"].Pending != "" {
-		t.Fatal("恢复执行后 pending 应清")
-	}
-	// 调高上限恢复：再次到量停用后 setLimit 调高
-	u.Servers["local"].Used = 1000
-	m.enforce(u)
-	if !u.Disabled || len(be.applied["local"]) != 0 {
-		t.Fatalf("到量应停用并摘除入站: disabled=%v applied=%v", u.Disabled, be.applied["local"])
-	}
-	if _, err := m.setLimit("dave", "1", "day"); err != nil {
+	dir := t.TempDir()
+	legacy := `{"users":[{"name":"dave","uuid":"user-uuid-1","path":"p","limit_bytes":100,"disabled":true,"period":"day","period_end":1,` +
+		`"nodes":[{"server":"local","file":"vless-ws-1.json"}],` +
+		`"servers":{"local":{"used":500,"base":0,"seen":true}},"created":1}]}`
+	if err := os.WriteFile(filepath.Join(dir, xusersFile), []byte(legacy), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if u.Disabled || len(be.applied["local"]) != 1 {
-		t.Fatalf("调高上限应恢复: disabled=%v applied=%v", u.Disabled, be.applied["local"])
+	m, err := newXUserMgr(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := &stubXBackend{}
+	m.be = be
+	u := m.data.Users[0]
+	if u.Servers["local"].Pending != "apply" {
+		t.Fatal("原停用用户各台应标待同步恢复")
+	}
+	m.check()
+	if got := be.applied["local"]; len(got) != 1 || got[0] != "vless-ws-1.json" {
+		t.Fatalf("第一轮 check 应恢复入站: %v", got)
+	}
+	blob, _ := os.ReadFile(filepath.Join(dir, xusersFile))
+	for _, k := range []string{"limit_bytes", "disabled", "period"} {
+		if strings.Contains(string(blob), k) {
+			t.Fatalf("落盘不应再有旧字段 %s: %s", k, blob)
+		}
 	}
 }

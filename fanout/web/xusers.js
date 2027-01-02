@@ -31,13 +31,11 @@ function xServerChip(s){
 }
 
 function xUserCardHTML(u){
-  const traf = u.limit_bytes
-    ? ('已用 ' + fmtBytes(u.used) + ' / ' + fmtBytes(u.limit_bytes))
-    : ('已用 ' + fmtBytes(u.used) + ' · 无限制');
+  const traf = '已用 ' + fmtBytes(u.used);
   return '<div class="card" data-xuser="' + esc(u.name) + '">'
     + '<div class="top"><span class="name">' + esc(u.name) + '</span>' + tag('acc', '多 VPS')
-    + (u.disabled ? tag('bad', '已停用') : '') + '</div>'
-    + '<div class="sub">' + esc(traf) + (u.period === 'day' ? ' · 每日清零' : u.period === 'month' ? ' · 每月清零' : '') + ' · ' + (u.links || []).length + ' 条节点</div>'
+    + '</div>'
+    + '<div class="sub">' + esc(traf) + ' · ' + (u.links || []).length + ' 条节点</div>'
     + '<div class="top" style="margin-top:6px;gap:5px;flex-wrap:wrap">' + (u.servers || []).map(xServerChip).join('') + '</div>'
     + '<div class="sub mono">' + esc(u.sub_url || '（订阅地址未生成）') + '</div>'
     + (u.sub_json_url ? '<div class="sub mono">JSON：' + esc(u.sub_json_url) + '</div>' : '')
@@ -45,9 +43,7 @@ function xUserCardHTML(u){
     + (u.sub_json_url ? '<button data-xact="copyjson">复制 JSON 订阅</button>' : '')
     + '<button data-xact="links">节点</button>'
     + '<button data-xact="edit">编辑</button>'
-    + '<button data-xact="limit">限额</button>'
     + '<button data-xact="autojoin">新节点自动加入：' + (u.auto_join ? '开' : '关') + '</button>'
-    + (u.used || u.disabled ? '<button data-xact="reset">重置流量</button>' : '')
     + '<button class="danger" data-xact="delete">删除</button></div></div>';
 }
 
@@ -165,23 +161,13 @@ async function xAction(name, act){
     return loadSubs();
   }
   let d;
-  if(act === 'limit'){
-    const v = await promptBox('总流量 GB（0 不限）', u.limit_bytes ? String(Math.round(u.limit_bytes / 1073741824 * 100) / 100) : '0');
-    if(v === null) return;
-    const pv = await promptBox('清零周期：0 不清零，1 每日，2 每月', u.period === 'day' ? '1' : u.period === 'month' ? '2' : '0');
-    if(pv === null) return;
-    const period = String(pv).trim() === '1' ? 'day' : String(pv).trim() === '2' ? 'month' : 'none';
-    d = await postJSON('/api/xusers/limit', {name, limit: String(v).trim(), period}, 'local');
-  }else if(act === 'reset'){
-    if(!(await confirmBox('重置 ' + name + ' 的流量？'))) return;
-    d = await postJSON('/api/xusers/reset', {name}, 'local');
-  }else if(act === 'delete'){
+  if(act === 'delete'){
     if(!(await confirmBox('删除用户 ' + name + '？所有 VPS 上都会删除。'))) return;
     d = await postJSON('/api/xusers/delete', {name}, 'local');
   }else return;
   if(!d || d.error) return toast((d && d.error) || '失败', true);
   const warn = xResultsText(d.results);
-  toast(({limit: '已设置', reset: '已重置', delete: '已删除'})[act] + (warn ? '，' + warn : ''), !!warn);
+  toast(({delete: '已删除'})[act] + (warn ? '，' + warn : ''), !!warn);
   loadSubs();
 }
 

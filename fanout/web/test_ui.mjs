@@ -1042,7 +1042,7 @@ assert(!el('#confirmbox').classList.contains('compact'), '确认完 compact 标�
 ctx.subsState = { subs: [{
   name: 'alice', uuid: 'u-1', path: '/abc', sub_url: 'https://sub.example.com/abc',
   protocols: ['vless-reality-1'], links: ['vless://a@1:2#x'], has_sub: true, has_nginx: true,
-  traffic_used: 1024 * 1024 * 100, limit_bytes: 1024 * 1024 * 1024, limit_on: true, speed_text: '10 MB/s',
+  traffic_used: 1024 * 1024 * 100, speed_text: '10 MB/s',
 }], nodes: [] };
 ctx.renderSubs();
 const subsHTML = el('#subs').innerHTML;
@@ -1055,12 +1055,12 @@ assert(subsHTML.includes('10 MB/s'), '用户卡片显示限速');
 ctx.subsState = { subs: [{
   name: 'alice', uuid: 'u-1', path: '/abc', sub_url: 'https://sub.example.com/abc',
   protocols: ['shadowtls-1'], links: ['shadowtls://pw@1:2#x'], has_sub: true, has_nginx: true,
-  traffic_used: 0, limit_bytes: 0, limit_on: false, speed_text: '',
+  traffic_used: 0, speed_text: '',
   has_shadowtls: true, sub_json_url: 'https://sub.example.com/abc-json',
 }, {
   name: 'bob', uuid: 'u-2', path: '/def', sub_url: 'https://sub.example.com/def',
   protocols: ['vless-ws-1'], links: [], has_sub: true, has_nginx: true,
-  traffic_used: 0, limit_bytes: 0, limit_on: false, speed_text: '',
+  traffic_used: 0, speed_text: '',
 }], nodes: [] };
 ctx.renderSubs();
 const subsHTML2 = el('#subs').innerHTML;
@@ -4101,18 +4101,16 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   ctx.document.querySelectorAll = realQSA;
   ctx.fetch = realFetch;
   // 卡片
-  const card = ctx.xUserCardHTML({name: 'a<b>', sub_url: 'https://sub.example.com/x', used: 1073741824, limit_bytes: 2147483648, disabled: true,
+  const card = ctx.xUserCardHTML({name: 'a<b>', sub_url: 'https://sub.example.com/x', used: 1073741824,
     links: ['vless://1', 'vless://2'], servers: [
       {id: 'local', name: '本机', online: true, files: ['vless-ws-1.json']},
       {id: 'ab12', name: '东京', online: false, stale: true, files: ['trojan-1.json']},
       {id: 'cd34', name: '大阪', online: true, pending: true, error: '离线', files: ['h-1.json']}]});
-  assert(card.includes('a&lt;b&gt;') && card.includes('多 VPS') && card.includes('已停用'), '卡片：转义、多 VPS 标签、停用');
-  assert(card.includes('已用 1.00 GB / 2.00 GB') || card.includes('/ 2'), '卡片：合计用量与限额');
+  assert(card.includes('a&lt;b&gt;') && card.includes('多 VPS') && !card.includes('已停用'), '卡片：转义、多 VPS 标签、无停用');
+  assert(card.includes('已用 1 GB') && !card.includes('/ 2.00 GB'), '卡片：合计用量、无限额显示');
   assert(card.includes('东京 · 1 缓存') && card.includes('大阪 · 1 待同步'), '卡片：各台状态（缓存 / 待同步）');
-  assert(card.includes('data-xact="edit"') && card.includes('data-xact="delete"') && card.includes('data-xact="reset"'), '卡片：编辑 / 删除 / 重置');
-  assert(!ctx.xUserCardHTML({name: 'n', used: 0, servers: [], links: []}).includes('data-xact="reset"'), '没用量不显示重置');
+  assert(card.includes('data-xact="edit"') && card.includes('data-xact="delete"') && !card.includes('data-xact="reset"') && !card.includes('data-xact="limit"'), '卡片：编辑 / 删除，无限额/重置');
   assert(ctx.xUserCardHTML({name: 'n', used: 0, servers: [], links: [], auto_join: true}).includes('新节点自动加入：开'), '跨 VPS 用户卡片显示自动加入开关');
-  assert(ctx.xUserCardHTML({name: 'n', used: 0, servers: [], links: [], period: 'month'}).includes('每月清零'), '跨 VPS 用户卡片显示清零周期');
   // 用户列表里跨 VPS 用户与单机用户一起列
   vm.runInContext(`xState = {users: [{name: 'xu', used: 0, servers: [], links: []}]}`, ctx);
   vm.runInContext(`subsState = {subs: [{name: 'solo', protocols: ['vless-ws-1'], links: []}]}`, ctx);
@@ -7060,12 +7058,12 @@ assert(el('#uspeedsave').disabled && el('#utrafsave').disabled && el('#uspeed').
   ctx.subsState = { subs: [{
     name: 'carol', uuid: 'u-3', path: '/ghi', sub_url: 'https://sub.example.com/ghi',
     protocols: [], disabled_in: ['vless-1.json'], links: [], has_sub: true, has_nginx: true,
-    traffic_used: 0, limit_bytes: 0, limit_on: false, speed_text: '',
+    traffic_used: 0, speed_text: '',
     expire_at: '2026-12-01', expired: true, days_left: 0, ip_limit: 2, online_ips: ['1.1.1.1'],
   }, {
     name: 'dave', uuid: 'u-4', path: '/jkl', sub_url: 'https://sub.example.com/jkl',
     protocols: ['vless-1'], links: [], has_sub: true, has_nginx: true,
-    traffic_used: 0, limit_bytes: 0, limit_on: false, speed_text: '',
+    traffic_used: 0, speed_text: '',
     expire_at: '2027-01-31', expired: false, days_left: 44, ip_limit: 0,
   }], nodes: [] };
   ctx.renderSubs();

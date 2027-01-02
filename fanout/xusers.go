@@ -4,13 +4,13 @@ package main
 // 订阅仍由主面板原有的订阅机制（nginx 随机路径 → 订阅服务）提供，内容是各台链接的合集。
 //
 //	<workdir>/xusers.json   用户、所选入站、每台 VPS 的链接缓存与流量计数（0600）
-//	URLDir/<用户>/          与单机订阅用户同样的文件，多一个 <用户>-xvps（已用 / 限额，订阅服务读它）
+//	URLDir/<用户>/          与单机订阅用户同样的文件，多一个 <用户>-xvps（已用，订阅服务读它）
 //
 // 每台 VPS 上的增删走 xuser_agent.go 的接口（本机直接调函数）。子机离线时：
-//   - 操作记为待同步，后台每分钟重试，直到成功；
+//   - 操作记为待同步，后台每 5 秒重试，直到成功；
 //   - 订阅里保留这台上次成功取到的链接（标记为缓存）。
-// 流量：各台计数相加；超过限额时主面板在每台上停用（从入站摘掉，记住所选入站），
-// 重置时清零并在每台上恢复。
+// 用量只做显示（各台计数相加），不做限额停用；单节点流量限制走节点
+// 主用户的 limits 文件（userlimit.go），与跨 VPS 用户无关。
 
 import (
 	"context"
@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,11 +30,9 @@ import (
 
 const xusersFile = "xusers.json"
 
-var xuserCheckInterval = time.Minute
-
-// xuserFastInterval 有限额用户时快速轮询用量：到量后最多滞后约一个快速间隔
-// （加各台流量统计落盘约 5 秒），判定即立即并行下发摘除/恢复，不等整分钟检查。
-var xuserFastInterval = 5 * time.Second
+// xuserCheckInterval 后台同步间隔：子机节点增删改后最多滞后约一个间隔
+// 主面板订阅就拿到最新链接（子机对账同为 5 秒，面板外改动两段合计约 10 秒）。
+var xuserCheckInterval = 5 * time.Second
 
 type xNode struct {
 	Server string `json:"server"`
@@ -96,14 +93,10 @@ type xUser struct {
 	UUID        string                   `json:"uuid"`
 	Path        string                   `json:"path"`
 	Nodes       []xNode                  `json:"nodes"`
-	LimitBytes  int64                    `json:"limit_bytes"`
-	Disabled    bool                     `json:"disabled"`
 	Retired     int64                    `json:"retired,omitempty"` // 已移出的 VPS 上用掉的
 	Servers     map[string]*xServerState `json:"servers"`
 	Created     int64                    `json:"created"`
 	AutoJoinOff bool                     `json:"auto_join_off,omitempty"` // 关掉新节点自动加入（缺失默认开）
-	Period      string                   `json:"period,omitempty"`
-	PeriodEnd   int64                    `json:"period_end,omitempty"`
 }
 
 func (u *xUser) used() int64 {
@@ -114,12 +107,9 @@ func (u *xUser) used() int64 {
 	return t
 }
 
-// filesOn 用户在某台 VPS 上应该挂的入站（停用时为空）。
+// filesOn 用户在某台 VPS 上应该挂的入站。
 func (u *xUser) filesOn(server string) []string {
 	out := []string{}
-	if u.Disabled {
-		return out
-	}
 	for _, n := range u.Nodes {
 		if n.Server == server {
 			out = append(out, n.File)
@@ -237,7 +227,7 @@ func (b realXBackend) nodes(server string) ([]xNodeBrief, error) {
 
 // xuserMgr 主面板上的跨 VPS 用户。
 //   - opMu 只管「建用户」的查重与入列（很快，不含网络调用）；
-//   - 每个用户一把锁（userLock）：改 / 删 / 限额 / 重置 / 后台同步同一个用户时串行，
+//   - 每个用户一把锁（userLock）：改 / 删 / 后台同步同一个用户时串行，
 //     不同用户互不等待；后台拉各台用量的网络请求不持任何操作锁；
 //   - mu 只保护内存数据，列表接口不会被慢 VPS 卡住。
 type xuserMgr struct {
@@ -248,10 +238,11 @@ type xuserMgr struct {
 	// siteOK 订阅主站是否就绪；测试里可换
 	siteOK func() bool
 
-	opMu  sync.Mutex
-	mu    sync.RWMutex
-	data  xuserData
-	locks map[string]*sync.Mutex
+	opMu   sync.Mutex
+	mu     sync.RWMutex
+	data   xuserData
+	locks  map[string]*sync.Mutex
+	lastFP string // 上一轮订阅状态指纹，无变化不写盘
 }
 
 // userLock 某个用户的操作锁。
@@ -337,6 +328,33 @@ func newXUserMgr(dir string, store *serverStore) (*xuserMgr, error) {
 	if err == nil {
 		if err := json.Unmarshal(b, &m.data); err != nil {
 			return nil, fmt.Errorf("xusers.json 损坏: %w", err)
+		}
+		// 旧版用户流量限额已去掉：到量停用中的用户恢复启用，各台标待同步，
+		// 第一轮 check 把凭据加回入站；旧限额/周期字段落盘时自然消失。
+		var legacy struct {
+			Users []struct {
+				Name     string `json:"name"`
+				Disabled bool   `json:"disabled"`
+			} `json:"users"`
+		}
+		if json.Unmarshal(b, &legacy) == nil {
+			was := map[string]bool{}
+			for _, lu := range legacy.Users {
+				if lu.Disabled {
+					was[lu.Name] = true
+				}
+			}
+			for _, u := range m.data.Users {
+				if !was[u.Name] {
+					continue
+				}
+				for _, id := range u.serverIDs() {
+					if st := u.state(id); st.Pending == "" {
+						st.Pending = "apply"
+					}
+				}
+				log.Printf("跨 VPS 用户 %s 原到量停用，用户流量限额已去掉，恢复启用", u.Name)
+			}
 		}
 		_ = os.Chmod(filepath.Join(dir, xusersFile), 0600)
 	} else if !os.IsNotExist(err) {
@@ -467,7 +485,7 @@ func (m *xuserMgr) subJSON(name string) ([]map[string]any, bool) {
 	var ids []string
 	if u != nil {
 		for id, st := range u.Servers {
-			if st.Pending == "" && !u.Disabled {
+			if st.Pending == "" {
 				ids = append(ids, id)
 			}
 		}
@@ -493,7 +511,7 @@ func (m *xuserMgr) subJSON(name string) ([]map[string]any, bool) {
 				return
 			}
 			m.mu.Lock()
-			if st := u.Servers[id]; st != nil && st.Pending == "" && !u.Disabled {
+			if st := u.Servers[id]; st != nil && st.Pending == "" {
 				st.JSON = s.JSON
 			}
 			m.mu.Unlock()
@@ -507,19 +525,11 @@ func (m *xuserMgr) subJSON(name string) ([]map[string]any, bool) {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if u.Disabled {
-		return []map[string]any{}, true
-	}
 	return m.mergedJSON(u), true
 }
 
-func xTrafficLine(used, limit int64) string {
-	var remark string
-	if limit > 0 {
-		remark = fmt.Sprintf("📊 剩余流量: %s | 已用: %s", formatBytes(float64(maxI64(limit-used, 0))), formatBytes(float64(used)))
-	} else {
-		remark = fmt.Sprintf("📊 剩余流量: 无限制 | 已用: %s", formatBytes(float64(used)))
-	}
+func xTrafficLine(used int64) string {
+	remark := fmt.Sprintf("📊 已用流量: %s", formatBytes(float64(used)))
 	return "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:10000?encryption=none&security=none&type=tcp#" + urlEscape(remark)
 }
 
@@ -532,9 +542,9 @@ func (m *xuserMgr) writeSubFiles(u *xUser) {
 	links := m.mergedLinks(u)
 	used := u.used()
 	_ = writeFileAtomic(filepath.Join(dir, u.Name), []byte(strings.Join(links, "\n")+"\n"), 0644)
-	content := xTrafficLine(used, u.LimitBytes) + "\n" + strings.Join(links, "\n")
+	content := xTrafficLine(used) + "\n" + strings.Join(links, "\n")
 	_ = writeFileAtomic(filepath.Join(dir, u.Name+"-sub"), []byte(base64.StdEncoding.EncodeToString([]byte(content))), 0644)
-	meta, _ := json.Marshal(map[string]any{"used": used, "limit": u.LimitBytes, "disabled": u.Disabled})
+	meta, _ := json.Marshal(map[string]any{"used": used})
 	_ = writeFileAtomic(xuserMarker(u.Name), meta, 0644)
 }
 
@@ -606,7 +616,7 @@ func (m *xuserMgr) syncServer(u *xUser, server string, st *xServerState, del boo
 	st.Missing = resp.Missing
 	if st.Pending != "remove" {
 		st.Pending = ""
-		if !u.Disabled && !del {
+		if !del {
 			st.Links, st.JSON, st.LinksAt, st.Stale = resp.Links, resp.JSON, nowUnix(m), false
 		}
 	}
@@ -881,136 +891,8 @@ func (m *xuserMgr) remove(name string) ([]xResult, error) {
 	return res, err
 }
 
-// parseLimit "2" = 2GB，"500MB"，"0" 或空 = 不限。
-func parseLimit(in string) (int64, error) {
-	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(in), " ", ""))
-	if s == "" || s == "0" {
-		return 0, nil
-	}
-	mm := trafficInputRe.FindStringSubmatch(s)
-	if mm == nil {
-		return 0, errors.New("格式不对，例如 2（=2GB）、100MB")
-	}
-	num, _ := strconv.ParseFloat(mm[1], 64)
-	if num <= 0 {
-		return 0, nil
-	}
-	if mm[3] == "MB" {
-		return int64(num * 1024 * 1024), nil
-	}
-	return int64(num * 1024 * 1024 * 1024), nil
-}
-
-// setLimit 设总流量限额（各台合计）；改完立刻按新限额判一次。
-func (m *xuserMgr) setLimit(name, input string, period ...string) ([]xResult, error) {
-	limit, err := parseLimit(input)
-	if err != nil {
-		return nil, err
-	}
-	l := m.userLock(name)
-	l.Lock()
-	defer l.Unlock()
-	m.mu.Lock()
-	u := m.find(name)
-	if u == nil {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("没有用户 %s", name)
-	}
-	u.LimitBytes = limit
-	if len(period) > 0 {
-		p := period[0]
-		switch p {
-		case "day", "month", "none", "":
-		default:
-			p = ""
-		}
-		if p != "" && p != u.Period {
-			// 周期变更：新周期从现在起算，用量清零并恢复（与单机口径一致）
-			u.Period = p
-			u.PeriodEnd = xPeriodEnd(p, nowTime(m))
-			u.Retired = 0
-			for _, st := range u.Servers {
-				st.Acc, st.Base = 0, st.Used
-			}
-			if u.Disabled {
-				u.Disabled = false
-				for _, id := range u.serverIDs() {
-					if st := u.state(id); st.Pending == "" {
-						st.Pending = "apply"
-					}
-				}
-			}
-		} else if p != "" && u.PeriodEnd == 0 {
-			u.PeriodEnd = xPeriodEnd(p, nowTime(m))
-		}
-	}
-	m.mu.Unlock()
-	res := m.enforce(u)
-	m.finish(u)
-	return res, nil
-}
-
-// reset 用量清零并在每台上恢复。
-func (m *xuserMgr) reset(name string) ([]xResult, error) {
-	l := m.userLock(name)
-	l.Lock()
-	defer l.Unlock()
-	m.mu.Lock()
-	u := m.find(name)
-	if u == nil {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("没有用户 %s", name)
-	}
-	u.Retired = 0
-	for _, st := range u.Servers {
-		st.Acc, st.Base = 0, st.Used
-	}
-	was := u.Disabled
-	u.Disabled = false
-	m.mu.Unlock()
-	var res []xResult
-	if was {
-		m.mu.Lock()
-		for _, id := range u.serverIDs() {
-			if st := u.state(id); st.Pending == "" {
-				st.Pending = "apply"
-			}
-		}
-		m.mu.Unlock()
-		res = m.syncAll(u, u.serverIDs(), false)
-		recordOp("跨 VPS 用户恢复", name, nil)
-	}
-	m.finish(u)
-	return res, nil
-}
-
-// enforce 按限额停用 / 恢复；状态变了就在每台上同步。调用方持该用户的锁。
-func (m *xuserMgr) enforce(u *xUser) []xResult {
-	m.mu.Lock()
-	over := u.LimitBytes > 0 && u.used() >= u.LimitBytes
-	change := over != u.Disabled
-	if change {
-		u.Disabled = over
-		for _, id := range u.serverIDs() {
-			if st := u.state(id); st.Pending == "" {
-				st.Pending = "apply"
-			}
-		}
-	}
-	m.mu.Unlock()
-	if !change {
-		return nil
-	}
-	if over {
-		recordOp("跨 VPS 用户到量停用", fmt.Sprintf("%s %s/%s", u.Name, formatBytes(float64(u.used())), formatBytes(float64(u.LimitBytes))), nil)
-		log.Printf("跨 VPS 用户 %s 到量，各 VPS 停用", u.Name)
-	} else {
-		recordOp("跨 VPS 用户恢复", u.Name, nil)
-	}
-	return m.syncAll(u, u.serverIDs(), false)
-}
-
-// check 后台一轮：新节点自动加入、重试待同步与待删除、拉各台用量与链接、按限额停用。
+// check 后台一轮（每 5 秒）：新节点自动加入、重试待同步与待删除、拉各台用量与链接。
+// 子机节点增删改后一轮内订阅链接就更新；无变化时不写盘。
 func (m *xuserMgr) check() {
 	m.autoJoinNewNodes()
 
@@ -1132,7 +1014,7 @@ func (m *xuserMgr) check() {
 			}
 			st.observe(s.Total)
 			st.Stale = false
-			if st.Pending == "" && !u.Disabled {
+			if st.Pending == "" {
 				st.Links, st.JSON, st.LinksAt = s.Links, s.JSON, m.now().Unix()
 				// 那台上的实际入站跟所选不一致（被手动改过）：下一轮重做
 				var want []string
@@ -1149,112 +1031,57 @@ func (m *xuserMgr) check() {
 		m.mu.Unlock()
 	}
 
-	// 4. 周期清零 + 限额
-	for _, u := range users {
-		l := m.userLock(u.Name)
-		l.Lock()
-		if m.alive(u) {
-			m.periodReset(u)
-		}
-		l.Unlock()
-	}
-	for _, u := range users {
-		l := m.userLock(u.Name)
-		l.Lock()
-		if m.alive(u) {
-			m.enforce(u)
-		}
-		l.Unlock()
-	}
+	// 4. 有变化才写订阅文件与落盘（5 秒一轮，无变化零写盘）
 	m.mu.Lock()
-	for _, u := range users {
-		m.writeSubFiles(u)
+	if fp := m.fingerprint(users); fp != m.lastFP {
+		m.lastFP = fp
+		for _, u := range users {
+			m.writeSubFiles(u)
+		}
+		_ = m.saveLocked()
 	}
-	_ = m.saveLocked()
 	m.mu.Unlock()
 }
 
-// fastCheck 快速一轮：只拉有限额用户的各台用量，周期清零与到量判定后
-// 立即下发（enforce 内 syncAll 并行调各台 apply）。无有限额用户直接返回。
-func (m *xuserMgr) fastCheck() {
-	m.mu.RLock()
-	var users []*xUser
-	byServer := map[string][]*xUser{}
-	for _, u := range m.data.Users {
-		if u.LimitBytes <= 0 {
-			continue
+// fingerprint 用户订阅相关状态指纹：链接/用量/待同步/节点选择变了才重写文件。
+func (m *xuserMgr) fingerprint(users []*xUser) string {
+	var b strings.Builder
+	tombNames := make([]string, 0, len(m.data.Tombs))
+	for name := range m.data.Tombs {
+		tombNames = append(tombNames, name)
+	}
+	sort.Strings(tombNames)
+	for _, name := range tombNames {
+		b.WriteString("tomb:" + name + "=" + strings.Join(m.data.Tombs[name], ",") + ";")
+	}
+	for _, u := range users {
+		b.WriteString(u.Name)
+		b.WriteByte(0)
+		for _, n := range u.Nodes {
+			b.WriteString(n.Server + "/" + n.File + ",")
 		}
-		users = append(users, u)
+		b.WriteByte(0)
+		ids := make([]string, 0, len(u.Servers))
 		for id := range u.Servers {
-			byServer[id] = append(byServer[id], u)
+			ids = append(ids, id)
 		}
-	}
-	m.mu.RUnlock()
-	if len(users) == 0 {
-		return
-	}
-	type sres struct {
-		id   string
-		resp xStatusResp
-		err  error
-	}
-	ch := make(chan sres, len(byServer))
-	for id, list := range byServer {
-		req := xStatusReq{UsageOnly: true}
-		for _, u := range list {
-			req.Users = append(req.Users, xStatusUser{Name: u.Name, UUID: u.UUID})
-		}
-		go func(id string, req xStatusReq) {
-			r, err := m.be.status(id, req)
-			ch <- sres{id, r, err}
-		}(id, req)
-	}
-	for range byServer {
-		r := <-ch
-		if r.err != nil {
-			continue // 离线机保留旧读数，整分钟检查标 Stale 并重试待同步
-		}
-		m.mu.Lock()
-		for _, u := range byServer[r.id] {
-			if st := u.Servers[r.id]; st != nil {
-				if s, ok := r.resp.Users[u.Name]; ok {
-					st.observe(s.Total)
-					st.Stale = false
-				}
+		sort.Strings(ids)
+		for _, id := range ids {
+			st := u.Servers[id]
+			fmt.Fprintf(&b, "%s:%d:%s:%t:%s|", id, st.eff(), st.Pending, st.Stale, strings.Join(st.Links, "\n"))
+			for _, ob := range st.JSON {
+				fmt.Fprintf(&b, "%v;", ob)
 			}
 		}
-		m.mu.Unlock()
+		b.WriteByte(0)
 	}
-	for _, u := range users {
-		l := m.userLock(u.Name)
-		l.Lock()
-		if m.alive(u) {
-			m.periodReset(u)
-			m.enforce(u)
-		}
-		l.Unlock()
-	}
-	// 停用/恢复状态与用量读数落盘，面板重启不回退到旧状态
-	m.mu.Lock()
-	for _, u := range users {
-		m.writeSubFiles(u)
-	}
-	_ = m.saveLocked()
-	m.mu.Unlock()
+	return b.String()
 }
 
 func (m *xuserMgr) loop() {
-	full := int(xuserCheckInterval / xuserFastInterval)
-	if full < 1 {
-		full = 1
-	}
-	for tick := 1; ; tick++ {
-		time.Sleep(xuserFastInterval)
-		if tick%full == 0 {
-			m.check()
-		} else {
-			m.fastCheck()
-		}
+	for {
+		time.Sleep(xuserCheckInterval)
+		m.check()
 	}
 }
 
@@ -1273,17 +1100,14 @@ type xServerView struct {
 }
 
 type xUserView struct {
-	Name       string        `json:"name"`
-	UUID       string        `json:"uuid"`
-	SubURL     string        `json:"sub_url"`
-	Nodes      []xNode       `json:"nodes"`
-	Servers    []xServerView `json:"servers"`
-	Used       int64         `json:"used"`
-	LimitBytes int64         `json:"limit_bytes"`
-	Disabled   bool          `json:"disabled"`
-	AutoJoin   bool          `json:"auto_join"`
-	Period     string        `json:"period,omitempty"`
-	Links      []string      `json:"links"`
+	Name     string        `json:"name"`
+	UUID     string        `json:"uuid"`
+	SubURL   string        `json:"sub_url"`
+	Nodes    []xNode       `json:"nodes"`
+	Servers  []xServerView `json:"servers"`
+	Used     int64         `json:"used"`
+	AutoJoin bool          `json:"auto_join"`
+	Links    []string      `json:"links"`
 	// SubJSONURL 有 ShadowTLS 出站时的 sing-box JSON 订阅（各台合并）
 	SubJSONURL string `json:"sub_json_url,omitempty"`
 }
@@ -1296,7 +1120,7 @@ func (m *xuserMgr) view(u *xUser) xUserView {
 
 func (m *xuserMgr) viewLocked(u *xUser) xUserView {
 	v := xUserView{Name: u.Name, UUID: u.UUID, SubURL: userSubURL(u.Name), Nodes: append([]xNode{}, u.Nodes...),
-		Used: u.used(), LimitBytes: u.LimitBytes, Disabled: u.Disabled, AutoJoin: !u.AutoJoinOff, Period: u.Period, Links: m.mergedLinks(u), Servers: []xServerView{}}
+		Used: u.used(), AutoJoin: !u.AutoJoinOff, Links: m.mergedLinks(u), Servers: []xServerView{}}
 	for _, st := range u.Servers {
 		if len(st.JSON) > 0 && st.Pending != "remove" {
 			v.SubJSONURL = userSubJSONURL(u.Name)
@@ -1413,38 +1237,6 @@ func registerXUserRoutes(mux *http.ServeMux, m *xuserMgr) {
 		}
 		res, err := m.remove(b.Name)
 		recordOp("删除跨 VPS 用户", b.Name, err)
-		if err != nil {
-			c.fail(http.StatusOK, "%s", err.Error())
-			return
-		}
-		c.ok(map[string]any{"results": res})
-	}))
-	mux.HandleFunc("/api/xusers/limit", post(func(c *apiCtx) {
-		var b struct {
-			Name   string `json:"name"`
-			Limit  string `json:"limit"`
-			Period string `json:"period"`
-		}
-		if !c.decode(&b) {
-			return
-		}
-		res, err := m.setLimit(b.Name, b.Limit, b.Period)
-		recordOp("跨 VPS 用户限额", b.Name+" "+b.Limit, err)
-		if err != nil {
-			c.fail(http.StatusOK, "%s", err.Error())
-			return
-		}
-		c.ok(map[string]any{"results": res})
-	}))
-	mux.HandleFunc("/api/xusers/reset", post(func(c *apiCtx) {
-		var b struct {
-			Name string `json:"name"`
-		}
-		if !c.decode(&b) {
-			return
-		}
-		res, err := m.reset(b.Name)
-		recordOp("跨 VPS 用户流量重置", b.Name, err)
 		if err != nil {
 			c.fail(http.StatusOK, "%s", err.Error())
 			return

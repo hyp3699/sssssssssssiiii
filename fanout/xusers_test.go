@@ -341,7 +341,7 @@ func TestXUserPartialFailureAndOfflineCache(t *testing.T) {
 	}
 }
 
-func TestXUserTrafficSumAndLimitAcrossVPS(t *testing.T) {
+func TestXUserTrafficSumAcrossVPS(t *testing.T) {
 	e := newXTestEnv(t)
 	e.setLocalTraffic(t, "dave", 1000) // 建之前已有的读数不算
 	_, _, err := e.m.save(xSaveReq{Name: "dave", Nodes: []xNode{
@@ -362,7 +362,7 @@ func TestXUserTrafficSumAndLimitAcrossVPS(t *testing.T) {
 	if v.Used != 900*mb {
 		t.Fatalf("合计应 900MB，实际 %d", v.Used/mb)
 	}
-	if sub := readSub(t, e.lp, "dave"); !strings.Contains(sub, urlEscape("已用: 900.00 MB")) {
+	if sub := readSub(t, e.lp, "dave"); !strings.Contains(sub, urlEscape("已用流量: 900.00 MB")) {
 		t.Fatalf("订阅流量行应是合计: %s", sub)
 	}
 	xv, _ := os.ReadFile(filepath.Join(e.lp.URLDir, "dave", "dave-xvps"))
@@ -375,89 +375,15 @@ func TestXUserTrafficSumAndLimitAcrossVPS(t *testing.T) {
 	if v = e.m.views()[0]; v.Used != 910*mb {
 		t.Fatalf("计数器归零后应 910MB，实际 %d", v.Used/mb)
 	}
-	// 限额 1GB：未超
-	if _, err := e.m.setLimit("dave", "1"); err != nil {
-		t.Fatal(err)
-	}
-	if v = e.m.views()[0]; v.Disabled || v.LimitBytes != 1<<30 {
-		t.Fatalf("未超不应停用: %+v", v)
-	}
-	// 东京离线时超量：在线的立即停用，东京下一轮补
-	e.a.set(func() { e.a.down = true })
-	e.setLocalTraffic(t, "dave", 1000+800*mb)
-	e.m.check() // 读不到东京，按它的缓存读数合计
-	if v = e.m.views()[0]; !v.Disabled {
-		t.Fatalf("合计超 1GB 应停用: %d MB", v.Used/mb)
-	}
-	if localHasUser(t, "dave") || len(e.b.files("dave")) != 0 {
-		t.Fatal("在线的 VPS 应已停用")
-	}
-	if len(e.a.files("dave")) != 1 {
-		t.Fatal("离线的东京此时还没摘")
-	}
-	e.a.set(func() { e.a.down = false })
+	// 无用户限额：用量再大也不停用，各台凭据都在
+	e.setLocalTraffic(t, "dave", 1000+5000*mb)
 	e.m.check()
-	if len(e.a.files("dave")) != 0 {
-		t.Fatal("东京恢复后应补停用")
+	if !localHasUser(t, "dave") || len(e.a.files("dave")) != 1 || len(e.b.files("dave")) != 1 {
+		t.Fatal("无用户限额，用量大也不应停用")
 	}
-	if sub := readSub(t, e.lp, "dave"); !strings.Contains(sub, urlEscape("剩余流量: 0 B")) {
-		t.Fatalf("订阅应显示剩余 0: %s", sub)
-	}
-	// 停用时链接仍在订阅里（与单机到量停用一致）
-	if v = e.m.views()[0]; len(v.Links) != 3 {
-		t.Fatalf("停用不丢链接缓存: %v", v.Links)
-	}
-	// 重置：清零并在每台恢复
-	if _, err := e.m.reset("dave"); err != nil {
-		t.Fatal(err)
-	}
-	v = e.m.views()[0]
-	if v.Disabled || v.Used != 0 || !localHasUser(t, "dave") || len(e.a.files("dave")) != 1 || len(e.b.files("dave")) != 1 {
-		t.Fatalf("重置后应全部恢复: %+v", v)
-	}
-	// 限额格式
-	if _, err := e.m.setLimit("dave", "abc"); err == nil {
-		t.Fatal("格式不对应报错")
-	}
-	if n, _ := parseLimit("500MB"); n != 500*mb {
-		t.Fatal("500MB")
-	}
-	if n, _ := parseLimit("0"); n != 0 {
-		t.Fatal("0 不限")
-	}
-}
-
-// fastCheck 快速轮询：有限额用户用量一到量，同一轮就下发各台摘除，
-// 不等整分钟 check；未到量不摘。
-func TestXUserFastCheckCutsImmediately(t *testing.T) {
-	e := newXTestEnv(t)
-	if _, _, err := e.m.save(xSaveReq{Name: "erin", Nodes: []xNode{
-		{Server: e.ida, File: "vless-reality-1.json"},
-		{Server: e.idb, File: "hysteria2-1.json"},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	e.m.check() // 基线
-	if _, err := e.m.setLimit("erin", "1"); err != nil {
-		t.Fatal(err)
-	}
-	mb := int64(1 << 20)
-	e.a.set(func() { e.a.totals["erin"] = 600 * mb })
-	e.m.fastCheck()
-	if e.m.views()[0].Disabled || len(e.a.files("erin")) != 1 {
-		t.Fatal("未到量不应停用")
-	}
-	e.b.set(func() { e.b.totals["erin"] = 500 * mb })
-	e.m.fastCheck() // 合计 1100MB > 1GB，这一轮就摘
-	if !e.m.views()[0].Disabled || len(e.a.files("erin")) != 0 || len(e.b.files("erin")) != 0 {
-		t.Fatal("到量应同一轮下发各台摘除")
-	}
-	// 恢复同样即时：调高限额后 fastCheck 不重复摘、状态保持恢复
-	if _, err := e.m.setLimit("erin", "2"); err != nil {
-		t.Fatal(err)
-	}
-	if e.m.views()[0].Disabled || len(e.a.files("erin")) != 1 || len(e.b.files("erin")) != 1 {
-		t.Fatal("调高限额应立即恢复各台")
+	xv, _ = os.ReadFile(filepath.Join(e.lp.URLDir, "dave", "dave-xvps"))
+	if strings.Contains(string(xv), "limit") || strings.Contains(string(xv), "disabled") {
+		t.Fatalf("-xvps 不应再有限额字段: %s", xv)
 	}
 }
 

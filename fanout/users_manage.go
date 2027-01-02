@@ -38,8 +38,6 @@ type subscriber struct {
 	HasSub       bool     `json:"has_sub"`
 	HasNginx     bool     `json:"has_nginx"`
 	TrafficUsed  int64    `json:"traffic_used"`
-	LimitBytes   int64    `json:"limit_bytes"`
-	LimitOn      bool     `json:"limit_on"`
 	SpeedText    string   `json:"speed_text"`
 	ExpireAt     string   `json:"expire_at,omitempty"`
 	Expired      bool     `json:"expired,omitempty"`
@@ -117,7 +115,7 @@ func listSubscribers() []subscriber {
 		if len(sub.Protocols) == 0 {
 			sub.DisabledIn = disabledTags(name)
 		}
-		sub.TrafficUsed, sub.LimitBytes, sub.LimitOn = subscriberQuota(name)
+		sub.TrafficUsed = subscriberUsed(name)
 		if sp, ok := speeds[name]; ok {
 			sub.SpeedText = sp
 		}
@@ -175,8 +173,8 @@ func loadSpeedLimits() map[string]string {
 	return out
 }
 
-// subscriberQuota 读流量用量与限额。
-func subscriberQuota(name string) (used, limit int64, on bool) {
+// subscriberUsed 读流量用量（只显示；单节点限额在节点用户「限速/流量」里看）。
+func subscriberUsed(name string) (used int64) {
 	lp := panelPaths()
 	if blob, err := os.ReadFile(lp.TrafficState); err == nil {
 		var st struct {
@@ -192,15 +190,6 @@ func subscriberQuota(name string) (used, limit int64, on bool) {
 			} else {
 				used = int64(u.Total)
 			}
-		}
-	}
-	if blob, err := os.ReadFile(filepath.Join(lp.LimitsDir, name+".json")); err == nil {
-		var ld struct {
-			Enabled    bool    `json:"enabled"`
-			LimitBytes float64 `json:"limit_bytes"`
-		}
-		if json.Unmarshal(blob, &ld) == nil {
-			on, limit = ld.Enabled, int64(ld.LimitBytes)
 		}
 	}
 	return

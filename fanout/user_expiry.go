@@ -2008,7 +2008,7 @@ func startUserLimitLoop() {
 				log.Printf("用户到期对账失败: %v", err)
 			}
 			// 临时隧道域名对账：VPS 重启/watchdog 拉起换的域名只进日志，
-			// 启动先对一次把链接与订阅补上，之后每分钟跟。
+			// 启动先对一次把链接与订阅补上，之后每 5 秒跟。
 			quickReconcileDomains()
 			// 订阅对账：面板外改动跟链接、新节点自动加入、删除清残留。
 			reconcileSubNodes()
@@ -2032,9 +2032,11 @@ func startUserLimitLoop() {
 				log.Printf("端口连接日志 nft 规则启动对账失败: %v", err)
 			}
 			minute := time.NewTicker(time.Minute)
+			fast := time.NewTicker(5 * time.Second) // 子机/面板外节点改动秒级进订阅
 			poll := time.NewTicker(ipPollInterval)
 			portLog := time.NewTicker(connLogPortInterval)
 			defer minute.Stop()
+			defer fast.Stop()
 			defer poll.Stop()
 			defer portLog.Stop()
 			for {
@@ -2049,6 +2051,7 @@ func startUserLimitLoop() {
 					maybeReconcilePortProvinceNft()
 					connLogQuotaCheck(now)
 					connLogMinuteReconcile(now)
+				case <-fast.C:
 					quickReconcileDomains()
 					reconcileSubNodes()
 				case <-poll.C:

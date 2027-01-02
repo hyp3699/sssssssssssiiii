@@ -526,10 +526,10 @@ func TestV171XUserCheckDoesNotBlockOps(t *testing.T) {
 	go func() { m.check(); close(done) }()
 	time.Sleep(100 * time.Millisecond)
 	t0 := time.Now()
-	if _, err := m.setLimit("b", "5"); err != nil {
+	if _, err := m.remove("b"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.reset("a"); err != nil {
+	if _, err := m.remove("a"); err != nil {
 		t.Fatal(err)
 	}
 	if d := time.Since(t0); d > time.Second {

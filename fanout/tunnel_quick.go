@@ -978,13 +978,13 @@ func quickRefreshUnit(unit string) int {
 // quickReconcileDomains 临时隧道域名自动对账（v1.10.24）：watchdog 自动
 // 拉起、VPS 重启、ExecStartPost 等域名超时或刷新失败时，新域名只进
 // cloudflared 日志，链接文件与订阅还是旧域名（界面现读日志显示新域名，
-// 更迷惑）。面板进程每分钟比对一次：日志当前域名拼出的链接与链接文件
+// 更迷惑）。面板进程每 5 秒比对一次：日志当前域名拼出的链接与链接文件
 // 里的不一致就 quickRefreshLink 刷新链接+订阅，启动时先对一次补重启
 // 换的域名。只管「想要运行」的隧道（.want 标记或单元已启用，与
 // watchdog 同口径）；手动停掉的没有标记、不启用，日志里留着旧域名也
 // 不复活链接。隧道停掉/日志还没域名时跳过，不清链接、不动 qtpending
 // 暂存语义。域名没变时链接逐字相同，不重复写盘。子机 agent 同一
-// 二进制同逻辑，主面板跨 VPS 每分钟检查自然拿到新链接。
+// 二进制同逻辑，主面板跨 VPS 每 5 秒检查自然拿到新链接。
 func quickReconcileDomains() {
 	lp := panelPaths()
 	entries, err := os.ReadDir(lp.QuickUnitDir)
@@ -1111,7 +1111,7 @@ func quickTunnelLink(n *node, domain string) (string, error) {
 	return link, nil
 }
 
-// quickLinkMu 串行化链接文件重写：每分钟域名对账与面板手动操作
+// quickLinkMu 串行化链接文件重写：域名对账与面板手动操作
 // （启动/重启/重载、ExecStartPost 回调是另一个进程不在此列）可能同时
 // 写同一份 url 文件，锁内读-改-写避免互相覆盖。
 var quickLinkMu sync.Mutex

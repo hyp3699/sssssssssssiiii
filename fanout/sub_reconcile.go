@@ -3,7 +3,7 @@ package main
 // 订阅对账（v1.10.25）：三个缺口一起补。
 //
 //  1. 面板外改动：手动编辑 sing-box 配置 / 脚本改节点后，链接文件与订阅
-//     不跟。这里每分钟比对入站配置（含节点 meta）哈希，变了就按当前配置
+//     不跟。这里每 5 秒比对入站配置（含节点 meta）哈希，变了就按当前配置
 //     重生成直连链接（CDN / 隧道行保留，只跟路径与主用户凭据），再刷新订阅。
 //  2. 新建节点自动进已有用户：对账发现基线之外的新入站文件，把开了
 //     「新节点自动加入」（默认开、可关）的本机订阅用户加进去；跨 VPS
@@ -151,7 +151,7 @@ func nodeConfigHash(file string) string {
 var subReconcileMu sync.Mutex
 
 // reconcileSubNodes 一轮订阅对账：新节点自动加入、配置变更重生成链接、
-// 节点删除清订阅残留。启动与每分钟各跑一次（user_expiry.go 的循环）。
+// 节点删除清订阅残留。启动与每 5 秒各跑一次（user_expiry.go 的循环）。
 func reconcileSubNodes() {
 	subReconcileMu.Lock()
 	defer subReconcileMu.Unlock()
@@ -222,7 +222,7 @@ func reconcileSubNodes() {
 		}
 	}
 	// 先落基线再刷新订阅：刷新失败下一轮靠订阅自身状态也能补，
-	// 基线不落会每分钟重复自动加入/重生成。
+	// 基线不落会每轮重复自动加入/重生成。
 	_ = saveSubNodeBaseline(subNodeBaseline{Files: curFiles, Hashes: hashes})
 	if dirty {
 		_ = rebuildSubFile()
@@ -497,45 +497,6 @@ func (m *xuserMgr) autoJoinNewNodes() {
 		_ = m.saveLocked()
 		m.mu.Unlock()
 	}
-}
-
-// xPeriodEnd 周期窗口结束时刻（与单机 periodWindow 同口径：本机时区
-// 每日 0 点 / 每月 1 日 0 点）。
-func xPeriodEnd(period string, now time.Time) int64 {
-	_, end := periodWindow(period, now)
-	if s, ok := end.(string); ok {
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
-			return t.Unix()
-		}
-	}
-	return 0
-}
-
-// periodReset 跨 VPS 用户周期到期：用量清零、停用恢复，各台标待同步
-// 并立即同步；离线机 pending 排队，上线后 check 补执行。调用方持用户锁。
-func (m *xuserMgr) periodReset(u *xUser) {
-	m.mu.Lock()
-	if (u.Period != "day" && u.Period != "month") || u.PeriodEnd == 0 || nowUnix(m) < u.PeriodEnd {
-		m.mu.Unlock()
-		return
-	}
-	u.PeriodEnd = xPeriodEnd(u.Period, nowTime(m))
-	u.Retired = 0
-	for _, st := range u.Servers {
-		st.Acc, st.Base = 0, st.Used
-	}
-	was := u.Disabled
-	u.Disabled = false
-	for _, id := range u.serverIDs() {
-		if st := u.state(id); st.Pending == "" {
-			st.Pending = "apply"
-		}
-	}
-	m.mu.Unlock()
-	recordOp("跨 VPS 用户周期清零", u.Name, nil)
-	log.Printf("跨 VPS 用户 %s 周期到期，用量清零%s", u.Name, map[bool]string{true: "并恢复各 VPS", false: ""}[was])
-	m.syncAll(u, u.serverIDs(), false)
-	m.finish(u)
 }
 
 func nowTime(m *xuserMgr) time.Time {

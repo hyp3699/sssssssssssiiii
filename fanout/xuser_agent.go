@@ -49,8 +49,6 @@ type xStatusUser struct {
 
 type xStatusReq struct {
 	Users []xStatusUser `json:"users"`
-	// UsageOnly 快速轮询只要流量计数，不拼链接（老 agent 忽略此字段照常全量返回）
-	UsageOnly bool `json:"usage_only,omitempty"`
 }
 
 type xUserStat struct {
@@ -64,7 +62,7 @@ type xStatusResp struct {
 	Users map[string]xUserStat `json:"users"`
 }
 
-// xuserMarker 主面板上跨 VPS 用户目录里的标记文件（也给订阅服务读已用 / 限额）。
+// xuserMarker 主面板上跨 VPS 用户目录里的标记文件（也给订阅服务读已用）。
 func xuserMarker(name string) string {
 	return filepath.Join(panelPaths().URLDir, name, name+"-xvps")
 }
@@ -437,10 +435,6 @@ func xuserStatusLocal(req xStatusReq) xStatusResp {
 	out := xStatusResp{Users: map[string]xUserStat{}}
 	for _, u := range req.Users {
 		if !validUserName(u.Name) {
-			continue
-		}
-		if req.UsageOnly {
-			out.Users[u.Name] = xUserStat{Total: traffic[u.Name], Files: []string{}, Links: []string{}}
 			continue
 		}
 		files := xuserFilesWith(u.Name)
