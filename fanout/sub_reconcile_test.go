@@ -196,3 +196,47 @@ func TestXUserLegacyDisabledRestoredOnLoad(t *testing.T) {
 		}
 	}
 }
+
+// 审计修复：SS 单用户 / 临时隧道专用入站不进跨 VPS 清单、不自动加入。
+func TestAutoJoinSkipsUnaddableNodes(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-ws-1.json", vlessWSSample)
+	writeSubUser(t, lp, "alice", "user-uuid-1", "")
+	reconcileSubNodes() // 基线
+	// SS 单用户新节点 + 临时隧道专用新节点
+	writeTestNode(t, lp, "shadowsocks-1.json", `{"inbounds":[{"type":"shadowsocks","tag":"shadowsocks-1","listen":"::","listen_port":23458,"method":"2022-blake3-chacha20-poly1305","password":"AAAAAAAAAAAAAAAAAAAAAA=="}]}`)
+	writeTestNode(t, lp, "vless-ws-2.json", strings.ReplaceAll(vlessWSSample, "vless-ws-1", "vless-ws-2"))
+	_ = os.WriteFile(filepath.Join(lp.QuickDir, "vless-ws-2.dedicated"), nil, 0644)
+	reconcileSubNodes()
+	for _, f := range []string{"shadowsocks-1.json", "vless-ws-2.json"} {
+		doc, _ := readNodeDoc(f)
+		if docHasUser(doc, "alice") {
+			t.Fatalf("%s 不该自动加入订阅用户", f)
+		}
+	}
+	briefs, err := xuserNodesLocal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range briefs {
+		if b.File == "shadowsocks-1.json" || b.File == "vless-ws-2.json" {
+			t.Fatalf("加不了人的入站不该进跨 VPS 清单: %+v", briefs)
+		}
+	}
+}
+
+// 审计修复：节点链接 txt 缺失时身份重建不清空用户订阅。
+func TestIdentityRebuildKeepsLinesWhenTxtMissing(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-ws-1.json", `{"inbounds":[{"type":"vless","tag":"vless-ws-1","listen":"::","listen_port":23457,"users":[{"name":"main1","uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},{"name":"alice","uuid":"user-uuid-1"}],"transport":{"type":"ws","path":"/abcd-ws"}}]}`)
+	// 不写 vless-ws-1.txt
+	old := "vless://user-uuid-1@203.0.113.9:23457?security=tls&sni=node.example.com&type=ws&path=/abcd-ws#node\n"
+	writeSubUser(t, lp, "alice", "user-uuid-1", old)
+	if err := refreshUserSubs(); err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := os.ReadFile(filepath.Join(lp.URLDir, "alice", "alice"))
+	if !strings.Contains(string(blob), "user-uuid-1") {
+		t.Fatalf("txt 缺失时订阅被清空: %s", blob)
+	}
+}

@@ -568,6 +568,10 @@ func refreshUserSubs() error {
 			newLines = append(newLines, applyUserCred(sources[hit].line, oldLine, uuid))
 		}
 
+		// 链接源全缺失（节点 txt 被删/未就绪）时不清空存量行，等源恢复。
+		if len(newLines) == 0 && len(oldLines) > 0 && len(sources) == 0 {
+			continue
+		}
 		writeUserSubFiles(name, dir, linksFile, pendingFile, newLines, pending)
 	}
 	return nil

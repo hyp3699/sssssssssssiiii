@@ -1216,6 +1216,11 @@ func registerXUserRoutes(mux *http.ServeMux, m *xuserMgr) {
 		if !c.decode(&req) {
 			return
 		}
+		// 添加用户只许主面板：子机直登面板调这个接口一样拒绝（编辑已有不动）。
+		if !req.Edit && isPairedSub() {
+			c.fail(http.StatusForbidden, "子机不能添加用户，请到主面板添加")
+			return
+		}
 		v, res, err := m.save(req)
 		op := "添加跨 VPS 用户"
 		if req.Edit {

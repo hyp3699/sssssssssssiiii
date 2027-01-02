@@ -74,6 +74,20 @@ type agentState struct {
 func (s agentState) terminalOn() bool { return s.Terminal == nil || *s.Terminal }
 func (s agentState) paired() bool     { return s.MasterFP != "" }
 
+// isPairedSub 本机是不是已配对的子机（被主面板管的那台）。
+// 添加用户只许在主面板做：子机侧（切子机完整面板、直登子机面板）一律拒绝。
+// 主面板远程同步跨 VPS 用户走 /api/xuser/apply，不经过添加接口，不受影响。
+func isPairedSub() bool {
+	panelState.mu.Lock()
+	dir := panelState.workDir
+	panelState.mu.Unlock()
+	if dir == "" {
+		return false
+	}
+	st, err := loadAgentState(dir)
+	return err == nil && st.paired()
+}
+
 func agentDir(workDir string) string { return filepath.Join(workDir, agentDirName) }
 
 func loadAgentState(workDir string) (agentState, error) {

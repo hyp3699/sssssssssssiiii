@@ -81,7 +81,19 @@ func validXUUID(u string) bool {
 	return true
 }
 
-// xuserNodesLocal 本机可挂用户的入站（Snell 加不了人，不列）。
+// nodeAddableUser 入站能不能挂订阅用户：Snell / SS 单用户方法加不了人，
+// / 临时隧道专用入站是主用户自己的，都不自动加入、不列进跨 VPS 清单。
+func nodeAddableUser(n *node) bool {
+	if n == nil || n.Quick || n.Kind == "snell" || n.Protocol == "snell" {
+		return false
+	}
+	if n.Protocol == "shadowsocks" && ssSingleUserMethod(n.Method) {
+		return false
+	}
+	return true
+}
+
+// xuserNodesLocal 本机可挂用户的入站（加不了人的不列）。
 func xuserNodesLocal() ([]xNodeBrief, error) {
 	nodes, err := listNodes()
 	if err != nil {
@@ -89,7 +101,7 @@ func xuserNodesLocal() ([]xNodeBrief, error) {
 	}
 	out := []xNodeBrief{}
 	for _, n := range nodes {
-		if n == nil || n.Kind == "snell" || n.Protocol == "snell" {
+		if !nodeAddableUser(n) {
 			continue
 		}
 		// SNI 分流入站只听回环后端，对外端口是 PublicPort（443）。
@@ -322,8 +334,14 @@ func xuserApplyLocal(req xApplyReq) (xApplyResp, error) {
 			return resp, fmt.Errorf("%s 读取失败: %w", f, err)
 		}
 		kind, number, _ := splitNodeFile(f)
-		if kind == "snell" {
-			return resp, fmt.Errorf("%s: Snell 不支持加用户", f)
+		quickDedicated := pathExists(filepath.Join(lp.QuickDir, fmt.Sprintf("%s-%d.dedicated", kind, number)))
+		if kind == "snell" || quickDedicated || !nodeAddableUser(describeNode(f, doc)) {
+			// 加不了人的入站（Snell / SS 单用户 / 临时隧道专用）跳过并报
+			// Missing，不整台 apply 失败卡死其他节点同步。
+			resp.Missing = append(resp.Missing, f)
+			delete(want, f)
+			delete(keep, f)
+			continue
 		}
 		if kind == "shadowtls" {
 			inner := &node{File: f, Kind: kind, Number: number, Protocol: "shadowtls"}
@@ -343,6 +361,12 @@ func xuserApplyLocal(req xApplyReq) (xApplyResp, error) {
 			targets = append(targets, target{file: f, doc: doc})
 		}
 	}
+	// 跳过的加不了人入站从 files 里也去掉，resp.Files 只报真挂上的。
+	files = files[:0]
+	for f := range want {
+		files = append(files, f)
+	}
+	sort.Strings(files)
 	for _, t := range targets {
 		if isWGDoc(t.doc) {
 			// WireGuard 干跑只校验网段还有空位。

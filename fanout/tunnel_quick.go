@@ -824,7 +824,10 @@ func quickStop(file string) error {
 	quickClearFail(unit)
 	lp := panelPaths()
 	_ = os.Remove(filepath.Join(lp.QuickDir, unit+".fail"))
-	if err := stripQuickLinks(n); err != nil {
+	quickLinkMu.Lock()
+	err = stripQuickLinks(n)
+	quickLinkMu.Unlock()
+	if err != nil {
 		return err
 	}
 	_ = rebuildSubFile()
@@ -1026,6 +1029,10 @@ func quickReconcileDomains() {
 			}
 		}
 		if current {
+			continue
+		}
+		// 刷新前再确认还想要运行：与手动停隧道竞态时不把死链接写回。
+		if !pathExists(quickWantFile(unit)) && !quickUnitEnabled(unit) {
 			continue
 		}
 		if err := quickRefreshLink(n, domain); err != nil {

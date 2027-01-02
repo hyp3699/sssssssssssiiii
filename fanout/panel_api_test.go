@@ -157,6 +157,47 @@ func TestSubsAPI(t *testing.T) {
 	}
 }
 
+// 已配对子机不能添加用户（本机用户与跨 VPS 用户都拒），主面板不受影响。
+func TestPairedSubCannotAddUser(t *testing.T) {
+	lp, _ := setupPanel(t)
+	writeTestSubSite(t, lp)
+	writeTestNode(t, lp, "vless-ws-1.json", vlessWSSample)
+	_ = os.WriteFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"),
+		[]byte("vless://u@203.0.113.9:23457?security=tls&sni=node.example.com&type=ws&path=/abcd-ws#t\n"), 0644)
+	configurePanel(lp.FanoutDir)
+	t.Cleanup(func() { configurePanel("") })
+	mux := newAdminMux()
+
+	// 未配对（主面板）：能加，can_add_user 为真。
+	_, out := callAPI(t, mux, http.MethodGet, "/api/subs", "")
+	if out["can_add_user"] != true {
+		t.Fatalf("主面板 can_add_user 应为 true: %+v", out)
+	}
+	code, out := callAPI(t, mux, http.MethodPost, "/api/subs/add",
+		`{"name":"eve","files":["vless-ws-1.json"]}`)
+	if code != 200 || out["error"] != nil {
+		t.Fatalf("主面板加用户失败: %d %+v", code, out)
+	}
+
+	// 配对成子机后：添加被拒，can_add_user 为假，删除已有用户仍可。
+	if err := saveAgentState(lp.FanoutDir, agentState{Port: 25000, MasterFP: "abc123"}); err != nil {
+		t.Fatal(err)
+	}
+	_, out = callAPI(t, mux, http.MethodGet, "/api/subs", "")
+	if out["can_add_user"] != false {
+		t.Fatalf("子机 can_add_user 应为 false: %+v", out)
+	}
+	code, out = callAPI(t, mux, http.MethodPost, "/api/subs/add",
+		`{"name":"mallory","files":["vless-ws-1.json"]}`)
+	if code != http.StatusForbidden || out["error"] == nil {
+		t.Fatalf("子机加本机用户应 403: %d %+v", code, out)
+	}
+	_, out = callAPI(t, mux, http.MethodPost, "/api/subs/delete", `{"name":"eve"}`)
+	if out["error"] != nil {
+		t.Errorf("子机删已有用户应保留: %+v", out)
+	}
+}
+
 func TestSystemAPIAndOpLog(t *testing.T) {
 	lp, _ := setupPanel(t)
 	writeTestNode(t, lp, "vless-reality-1.json", vlessRealitySample)

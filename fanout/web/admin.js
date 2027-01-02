@@ -3639,6 +3639,7 @@ function fillCertSelect(sel, includeSelf){
 }
 
 async function openSubAdd(){
+  if(srvCur !== 'local' || subsState.can_add_user === false) return toast('子机不能添加用户，请到主面板添加', true);
   // 有子机且在本机：按 VPS 分组选入站（xusers.js）
   if(typeof xMulti === 'function' && xMulti()) return xOpenForm('');
   // 刚切过来还没读回新 VPS 的入站 / 订阅状态：先读新 VPS 的。
@@ -3723,6 +3724,9 @@ function subsFailed(msg, quiet){
 }
 
 function renderSubs(){
+  // 添加用户只许主面板：切到子机、或本机本身是已配对子机时隐藏入口（后端也拒绝）。
+  const subNewBtn = $('#subNew');
+  if(subNewBtn) subNewBtn.hidden = srvCur !== 'local' || subsState.can_add_user === false;
   const box = $('#subs');
   if(srvData.subs === SRV_STALE){ // 刚切过来，新 VPS 的用户还没读回来
     $('#scount').textContent = '';

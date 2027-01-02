@@ -3087,18 +3087,19 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   await flush(30);
   assert(ctx.nodesState.nodes.length === 1 && ctx.nodesState.nodes[0].tag === 'ab12-1', '切到子机后入站缓存换成子机的');
   assert(ctx.nodesState.cert_domains[0] === 'ab12.example.com', '证书域名也跟到新 VPS');
-  // 添加用户：列子机的入站
+  // 添加用户只许主面板：切到子机点添加直接拒绝，不开表单
+  clearToast();
   await ctx.openSubAdd();
-  assert(el('#saFiles').innerHTML.includes('ab12-1'), '切到子机后「添加用户」列子机的入站');
-  assert(!el('#saFiles').innerHTML.includes('local-1'), '切到子机后「添加用户」不列本机的入站');
+  assert(el('#toast').textContent.includes('子机不能添加用户'), '切到子机后「添加用户」被拒绝');
   // 添加入站：证书 / Reality 伪装域名也是子机的
   await ctx.openNodeCreate();
   assert(el('#ncSNI').innerHTML.includes('ab12.site'), '切到子机后「添加入站」的伪装域名是子机的');
   // 刚切过去、预读还没回来就点：也是新 VPS 的（不拿上一台的凑数）
   ctx.srvSwitch('local');
   ctx.srvSwitch('ab12');
+  clearToast();
   await ctx.openSubAdd();
-  assert(el('#saFiles').innerHTML.includes('ab12-1') && !el('#saFiles').innerHTML.includes('local-1'), '刚切过来马上点「添加用户」也按新 VPS 读一次');
+  assert(el('#toast').textContent.includes('子机不能添加用户'), '刚切过来马上点「添加用户」也拒绝');
   // 上一台的慢响应回来不能盖到新 VPS 上
   let release = null;
   ctx.srvCur = 'local';
@@ -3137,7 +3138,7 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   assert(!el('#nodecreate').classList.contains('open') && el('#toast').textContent.includes('读不到'), '离线 VPS 上点「添加入站」不开空弹窗，直接报读不到');
   clearToast();
   await ctx.openSubAdd();
-  assert(!el('#subadd').classList.contains('open') && el('#toast').textContent.includes('读不到'), '离线 VPS 上点「添加用户」不开空表单，直接报读不到');
+  assert(!el('#subadd').classList.contains('open') && el('#toast').textContent.includes('子机不能添加用户'), '离线子机上点「添加用户」不开表单，直接报子机不能添加');
   // 出口 / 分流规则页同样：切走后先显示读取中，不留上一台的出口
   vm.runInContext('switchTab("tunnels", false)', ctx);
   vm.runInContext('srvClearView(); renderExits(); renderRules();', ctx);
@@ -4120,7 +4121,14 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   ctx.srvCur = 'ab12';
   ctx.renderSubs();
   assert(!el('#subs').innerHTML.includes('data-xuser'), '切到子机时不列跨 VPS 用户');
+  assert(el('#subNew').hidden === true, '切到子机时隐藏添加用户按钮');
   ctx.srvCur = 'local';
+  vm.runInContext(`subsState = {subs: [], can_add_user: false}`, ctx);
+  ctx.renderSubs();
+  assert(el('#subNew').hidden === true, '本机是已配对子机时隐藏添加用户按钮');
+  vm.runInContext(`subsState = {subs: [], can_add_user: true}`, ctx);
+  ctx.renderSubs();
+  assert(el('#subNew').hidden === false, '主面板显示添加用户按钮');
   assert(ctx.xResultsText([{name: 'A', ok: true}, {name: 'B', ok: false}]) === '待同步：B', '失败的 VPS 列为待同步');
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 )
 
@@ -37,13 +38,18 @@ func handleSubs(w http.ResponseWriter, r *http.Request) {
 		briefs = append(briefs, nodeBrief{File: n.File, Tag: n.Tag, Kind: n.Kind,
 			Port: port, Users: len(n.Users)})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"subs": subs, "nodes": briefs, "sub_ready": subSiteReady()})
+	writeJSON(w, http.StatusOK, map[string]any{"subs": subs, "nodes": briefs, "sub_ready": subSiteReady(), "can_add_user": !isPairedSub()})
 }
 
 // handleSubAdd 添加用户：挂到选中的入站上，生成链接与订阅。
+// 只许主面板添加：已配对的子机拒绝（切子机完整面板与直登子机面板都一样）。
 func handleSubAdd(w http.ResponseWriter, r *http.Request) {
 	c := newAPICtx(w, r)
 	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	if isPairedSub() {
+		c.fail(http.StatusForbidden, "子机不能添加用户，请到主面板添加")
 		return
 	}
 	var req subAddRequest
@@ -133,7 +139,8 @@ func handleSubAutoJoin(w http.ResponseWriter, r *http.Request) {
 	if !c.decode(&body) {
 		return
 	}
-	if !validUserName(body.Name) || isXUserDir(body.Name) {
+	if !validUserName(body.Name) || isXUserDir(body.Name) ||
+		!pathExists(filepath.Join(panelPaths().URLDir, body.Name, body.Name+"-uuid")) {
 		c.fail(http.StatusOK, "用户不存在")
 		return
 	}
