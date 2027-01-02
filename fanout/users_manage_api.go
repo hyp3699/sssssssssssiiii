@@ -120,6 +120,34 @@ func handleSubRebuild(w http.ResponseWriter, r *http.Request) {
 	c.ok(map[string]any{"sub": sub})
 }
 
+// handleSubAutoJoin 开关「新节点自动加入」（默认开）。
+func handleSubAutoJoin(w http.ResponseWriter, r *http.Request) {
+	c := newAPICtx(w, r)
+	if !c.needMethod(http.MethodPost) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+		On   bool   `json:"on"`
+	}
+	if !c.decode(&body) {
+		return
+	}
+	if !validUserName(body.Name) || isXUserDir(body.Name) {
+		c.fail(http.StatusOK, "用户不存在")
+		return
+	}
+	subMu.Lock()
+	err := setUserAutoJoin(body.Name, body.On)
+	subMu.Unlock()
+	recordOp("新节点自动加入", body.Name, err)
+	if err != nil {
+		c.fail(http.StatusOK, "%s", safeErrText(err.Error()))
+		return
+	}
+	c.ok(map[string]any{"auto_join": body.On})
+}
+
 // ---- 操作日志 ----
 
 func handleOPLog(w http.ResponseWriter, r *http.Request) {

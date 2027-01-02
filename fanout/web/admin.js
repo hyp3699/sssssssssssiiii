@@ -3764,6 +3764,7 @@ function renderSubs(){
           : '')
       + (userLimitText(s.name) ? '<div class="ulim">' + esc(userLimitText(s.name)) + '</div>' : '')
       + '<div class="acts"><button data-sact="copy">复制订阅</button>'
+      + '<button data-sact="autojoin">新节点自动加入：' + (s.auto_join ? '开' : '关') + '</button>'
       // 只挂 WireGuard 的用户限速/流量不生效，入口禁用并说明。
       + (((s.protocols || []).length && (s.protocols || []).every(p => p.startsWith('wireguard-')))
           ? '<button disabled title="只挂在 WireGuard 节点上：没有用户名身份，限速与流量限制不生效">限速/流量不支持</button>'
@@ -3919,6 +3920,12 @@ document.addEventListener('click', async e => {
   if(act === 'copy'){
     if(!sub || !sub.sub_url) return toast('没有订阅地址', true);
     return copy(sub.sub_url);
+  }
+  if(act === 'autojoin'){
+    const d = await postJSON('/api/subs/autojoin', {name, on: !(sub && sub.auto_join)});
+    if(d && d.error) return toast(d.error, true);
+    toast('新节点自动加入已' + (d.auto_join ? '开启' : '关闭'));
+    return loadSubs(true);
   }
   if(act === 'manage') openSubMgr(name);
 });

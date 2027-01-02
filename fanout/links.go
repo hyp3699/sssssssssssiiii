@@ -490,6 +490,33 @@ func refreshUserSubs() error {
 			}
 		}
 
+		// 身份重建优先（v1.10.25）：用户实际挂在哪些入站上，就取那些
+		// 入站当前链接换凭据。换协议 / 改路径 / 改备注 / 换主机都不再
+		// 靠旧行匹配，不会因为对不上被刷掉。用户不在任何入站（到期 /
+		// 到量停用、存量数据）时回落下面的旧匹配，保住存量行。
+		if idLines, idFiles, ok := identityUserLines(name, uuid); ok {
+			st, _ := loadUserNodeStore(name)
+			st.Files = idFiles
+			_ = saveUserNodeStore(name, st)
+			var pending []string
+			hasQTLine := false
+			for _, ln := range idLines {
+				if _, isQT := quickTunnelKey(splitShareLink(ln)); isQT {
+					hasQTLine = true
+					break
+				}
+			}
+			if !hasQTLine {
+				for _, oldLine := range oldLines {
+					if _, isQT := quickTunnelKey(splitShareLink(oldLine)); isQT {
+						pending = append(pending, oldLine)
+					}
+				}
+			}
+			writeUserSubFiles(name, dir, linksFile, pendingFile, idLines, pending)
+			continue
+		}
+
 		used := map[int]bool{}
 		var newLines, pending []string
 		for _, oldLine := range oldLines {
@@ -541,35 +568,39 @@ func refreshUserSubs() error {
 			newLines = append(newLines, applyUserCred(sources[hit].line, oldLine, uuid))
 		}
 
-		var sb strings.Builder
-		for _, ln := range newLines {
-			sb.WriteString(ln)
-			sb.WriteString("\n")
-		}
-		if err := writeFileAtomic(linksFile, []byte(sb.String()), 0644); err != nil {
-			continue
-		}
-		if len(pending) > 0 {
-			var pb strings.Builder
-			for _, ln := range pending {
-				pb.WriteString(ln)
-				pb.WriteString("\n")
-			}
-			_ = writeFileAtomic(pendingFile, []byte(pb.String()), 0644)
-		} else {
-			_ = os.Remove(pendingFile)
-		}
-
-		subFile := filepath.Join(dir, name+"-sub")
-		if pathExists(subFile) {
-			content := trafficLineFor(name) + "\n" + strings.Join(newLines, "\n")
-			if userExpiredNow(name) {
-				content = trafficLineFor(name) // 已过期：订阅文件不下发节点
-			}
-			_ = writeFileAtomic(subFile, []byte(base64.StdEncoding.EncodeToString([]byte(content))), 0644)
-		}
+		writeUserSubFiles(name, dir, linksFile, pendingFile, newLines, pending)
 	}
 	return nil
+}
+
+// writeUserSubFiles 写一个本机用户的链接文件、临时隧道暂存与订阅文件。
+func writeUserSubFiles(name, dir, linksFile, pendingFile string, newLines, pending []string) {
+	var sb strings.Builder
+	for _, ln := range newLines {
+		sb.WriteString(ln)
+		sb.WriteString("\n")
+	}
+	if err := writeFileAtomic(linksFile, []byte(sb.String()), 0644); err != nil {
+		return
+	}
+	if len(pending) > 0 {
+		var pb strings.Builder
+		for _, ln := range pending {
+			pb.WriteString(ln)
+			pb.WriteString("\n")
+		}
+		_ = writeFileAtomic(pendingFile, []byte(pb.String()), 0644)
+	} else {
+		_ = os.Remove(pendingFile)
+	}
+	subFile := filepath.Join(dir, name+"-sub")
+	if pathExists(subFile) {
+		content := trafficLineFor(name) + "\n" + strings.Join(newLines, "\n")
+		if userExpiredNow(name) {
+			content = trafficLineFor(name) // 已过期：订阅文件不下发节点
+		}
+		_ = writeFileAtomic(subFile, []byte(base64.StdEncoding.EncodeToString([]byte(content))), 0644)
+	}
 }
 
 // updateURLFilePort 改链接文件里的端口（脚本 update_url_file_port）。

@@ -4111,6 +4111,7 @@ assert(!ctx.nodeBadges({ port_ok: { tcp: true }, cdn_domains: [] }).includes('CD
   assert(card.includes('东京 · 1 缓存') && card.includes('大阪 · 1 待同步'), '卡片：各台状态（缓存 / 待同步）');
   assert(card.includes('data-xact="edit"') && card.includes('data-xact="delete"') && card.includes('data-xact="reset"'), '卡片：编辑 / 删除 / 重置');
   assert(!ctx.xUserCardHTML({name: 'n', used: 0, servers: [], links: []}).includes('data-xact="reset"'), '没用量不显示重置');
+  assert(ctx.xUserCardHTML({name: 'n', used: 0, servers: [], links: [], auto_join: true}).includes('新节点自动加入：开'), '跨 VPS 用户卡片显示自动加入开关');
   // 用户列表里跨 VPS 用户与单机用户一起列
   vm.runInContext(`xState = {users: [{name: 'xu', used: 0, servers: [], links: []}]}`, ctx);
   vm.runInContext(`subsState = {subs: [{name: 'solo', protocols: ['vless-ws-1'], links: []}]}`, ctx);

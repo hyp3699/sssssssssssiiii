@@ -171,6 +171,7 @@ func registerAdminAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/subs/add", handleSubAdd)
 	mux.HandleFunc("/api/subs/delete", handleSubDelete)
 	mux.HandleFunc("/api/subs/rebuild", handleSubRebuild)
+	mux.HandleFunc("/api/subs/autojoin", handleSubAutoJoin)
 	// Nginx
 	mux.HandleFunc("/api/nginx/status", handleNginxStatus)
 	mux.HandleFunc("/api/nginx/sites", handleNginxSites)

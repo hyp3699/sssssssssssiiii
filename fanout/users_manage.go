@@ -45,6 +45,7 @@ type subscriber struct {
 	Expired      bool     `json:"expired,omitempty"`
 	DaysLeft     int      `json:"days_left"`
 	IPLimit      int      `json:"ip_limit,omitempty"`
+	AutoJoin     bool     `json:"auto_join"` // 新节点自动加入（默认开）
 	OnlineIPs    []string `json:"online_ips,omitempty"`
 }
 
@@ -73,7 +74,7 @@ func listSubscribers() []subscriber {
 			continue
 		}
 		parts := strings.Split(strings.TrimSpace(string(uuidBlob)), "\n")
-		sub := subscriber{Name: name}
+		sub := subscriber{Name: name, AutoJoin: userAutoJoin(name)}
 		if len(parts) > 1 {
 			sub.UUID = strings.TrimSpace(parts[1])
 		}
@@ -465,6 +466,7 @@ func addSubscriber(req subAddRequest) (*subscriber, error) {
 		return nil, err
 	}
 	writeSubscriberFile(name, newLinks)
+	_ = saveUserNodeStore(name, userNodeStore{Files: req.Files})
 	_ = ensureSubIncludes()
 
 	_ = applySingboxReload()

@@ -46,6 +46,7 @@ function xUserCardHTML(u){
     + '<button data-xact="links">节点</button>'
     + '<button data-xact="edit">编辑</button>'
     + '<button data-xact="limit">限额</button>'
+    + '<button data-xact="autojoin">新节点自动加入：' + (u.auto_join ? '开' : '关') + '</button>'
     + (u.used || u.disabled ? '<button data-xact="reset">重置流量</button>' : '')
     + '<button class="danger" data-xact="delete">删除</button></div></div>';
 }
@@ -157,6 +158,12 @@ async function xAction(name, act){
     return openModal('logbox');
   }
   if(act === 'edit') return xOpenForm(name);
+  if(act === 'autojoin'){
+    const d = await postJSON('/api/xusers/autojoin', {name, on: !u.auto_join}, 'local');
+    if(d && d.error) return toast(d.error, true);
+    toast('新节点自动加入已' + (d.auto_join ? '开启' : '关闭'));
+    return loadSubs();
+  }
   let d;
   if(act === 'limit'){
     const v = await promptBox('总流量 GB（0 不限）', u.limit_bytes ? String(Math.round(u.limit_bytes / 1073741824 * 100) / 100) : '0');

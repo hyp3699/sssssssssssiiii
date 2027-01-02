@@ -88,15 +88,16 @@ func maxI64(a, b int64) int64 {
 }
 
 type xUser struct {
-	Name       string                   `json:"name"`
-	UUID       string                   `json:"uuid"`
-	Path       string                   `json:"path"`
-	Nodes      []xNode                  `json:"nodes"`
-	LimitBytes int64                    `json:"limit_bytes"`
-	Disabled   bool                     `json:"disabled"`
-	Retired    int64                    `json:"retired,omitempty"` // 已移出的 VPS 上用掉的
-	Servers    map[string]*xServerState `json:"servers"`
-	Created    int64                    `json:"created"`
+	Name        string                   `json:"name"`
+	UUID        string                   `json:"uuid"`
+	Path        string                   `json:"path"`
+	Nodes       []xNode                  `json:"nodes"`
+	LimitBytes  int64                    `json:"limit_bytes"`
+	Disabled    bool                     `json:"disabled"`
+	Retired     int64                    `json:"retired,omitempty"` // 已移出的 VPS 上用掉的
+	Servers     map[string]*xServerState `json:"servers"`
+	Created     int64                    `json:"created"`
+	AutoJoinOff bool                     `json:"auto_join_off,omitempty"` // 关掉新节点自动加入（缺失默认开）
 }
 
 func (u *xUser) used() int64 {
@@ -154,6 +155,9 @@ func (u *xUser) state(server string) *xServerState {
 
 type xuserData struct {
 	Users []*xUser `json:"users"`
+	// KnownNodes 每台 VPS 已知入站文件基线，新节点自动加入靠它发现新增；
+	// 某台首次出现只建基线不回溯。
+	KnownNodes map[string][]string `json:"known_nodes,omitempty"`
 	// Tombs 已删除、但还有 VPS 没摘掉的用户：用户名 → VPS id
 	Tombs map[string][]string `json:"tombs,omitempty"`
 }
@@ -274,6 +278,7 @@ func (m *xuserMgr) forgetServer(id string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.data.KnownNodes, id)
 	changed := false
 	for _, u := range m.data.Users {
 		uc := false
@@ -645,6 +650,7 @@ func (m *xuserMgr) dropRemovedLocked(u *xUser) {
 
 type xSaveReq struct {
 	Name      string  `json:"name"`
+	AutoJoin  *bool   `json:"auto_join,omitempty"`
 	UUID      string  `json:"uuid"`
 	Nodes     []xNode `json:"nodes"`
 	Edit      bool    `json:"edit"`
@@ -703,6 +709,11 @@ func (m *xuserMgr) save(req xSaveReq) (*xUserView, []xResult, error) {
 		if u == nil {
 			return nil, nil, fmt.Errorf("没有用户 %s", name)
 		}
+		if req.AutoJoin != nil {
+			m.mu.Lock()
+			u.AutoJoinOff = !*req.AutoJoin
+			m.mu.Unlock()
+		}
 		return m.editLocked(u, nodes)
 	}
 	nodes, err := m.cleanNodes(req.Nodes, false)
@@ -749,6 +760,9 @@ func (m *xuserMgr) save(req xSaveReq) (*xUserView, []xResult, error) {
 	}
 	u := &xUser{Name: name, UUID: uuid, Path: generateSubPath(), Nodes: nodes, Created: m.now().Unix(),
 		Servers: map[string]*xServerState{}}
+	if req.AutoJoin != nil {
+		u.AutoJoinOff = !*req.AutoJoin
+	}
 	if err := m.createSubDir(u); err != nil {
 		return nil, nil, err
 	}
@@ -963,8 +977,9 @@ func (m *xuserMgr) enforce(u *xUser) []xResult {
 	return m.syncAll(u, u.serverIDs(), false)
 }
 
-// check 后台一轮：重试待同步与待删除、拉各台用量与链接、按限额停用。
+// check 后台一轮：新节点自动加入、重试待同步与待删除、拉各台用量与链接、按限额停用。
 func (m *xuserMgr) check() {
+	m.autoJoinNewNodes()
 
 	// 1. 待删除
 	m.mu.RLock()
@@ -1148,6 +1163,7 @@ type xUserView struct {
 	Used       int64         `json:"used"`
 	LimitBytes int64         `json:"limit_bytes"`
 	Disabled   bool          `json:"disabled"`
+	AutoJoin   bool          `json:"auto_join"`
 	Links      []string      `json:"links"`
 	// SubJSONURL 有 ShadowTLS 出站时的 sing-box JSON 订阅（各台合并）
 	SubJSONURL string `json:"sub_json_url,omitempty"`
@@ -1161,7 +1177,7 @@ func (m *xuserMgr) view(u *xUser) xUserView {
 
 func (m *xuserMgr) viewLocked(u *xUser) xUserView {
 	v := xUserView{Name: u.Name, UUID: u.UUID, SubURL: userSubURL(u.Name), Nodes: append([]xNode{}, u.Nodes...),
-		Used: u.used(), LimitBytes: u.LimitBytes, Disabled: u.Disabled, Links: m.mergedLinks(u), Servers: []xServerView{}}
+		Used: u.used(), LimitBytes: u.LimitBytes, Disabled: u.Disabled, AutoJoin: !u.AutoJoinOff, Links: m.mergedLinks(u), Servers: []xServerView{}}
 	for _, st := range u.Servers {
 		if len(st.JSON) > 0 && st.Pending != "remove" {
 			v.SubJSONURL = userSubJSONURL(u.Name)
@@ -1314,6 +1330,28 @@ func registerXUserRoutes(mux *http.ServeMux, m *xuserMgr) {
 			return
 		}
 		c.ok(map[string]any{"results": res})
+	}))
+	mux.HandleFunc("/api/xusers/autojoin", post(func(c *apiCtx) {
+		var b struct {
+			Name string `json:"name"`
+			On   bool   `json:"on"`
+		}
+		if !c.decode(&b) {
+			return
+		}
+		m.mu.Lock()
+		u := m.find(b.Name)
+		if u != nil {
+			u.AutoJoinOff = !b.On
+			_ = m.saveLocked()
+		}
+		m.mu.Unlock()
+		if u == nil {
+			c.fail(http.StatusOK, "没有用户 %s", b.Name)
+			return
+		}
+		recordOp("新节点自动加入", b.Name, nil)
+		c.ok(map[string]any{"auto_join": b.On})
 	}))
 	mux.HandleFunc("/api/xusers/check", post(func(c *apiCtx) {
 		var b struct{}
