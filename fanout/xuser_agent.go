@@ -49,6 +49,8 @@ type xStatusUser struct {
 
 type xStatusReq struct {
 	Users []xStatusUser `json:"users"`
+	// UsageOnly 快速轮询只要流量计数，不拼链接（老 agent 忽略此字段照常全量返回）
+	UsageOnly bool `json:"usage_only,omitempty"`
 }
 
 type xUserStat struct {
@@ -435,6 +437,10 @@ func xuserStatusLocal(req xStatusReq) xStatusResp {
 	out := xStatusResp{Users: map[string]xUserStat{}}
 	for _, u := range req.Users {
 		if !validUserName(u.Name) {
+			continue
+		}
+		if req.UsageOnly {
+			out.Users[u.Name] = xUserStat{Total: traffic[u.Name], Files: []string{}, Links: []string{}}
 			continue
 		}
 		files := xuserFilesWith(u.Name)

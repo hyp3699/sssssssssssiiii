@@ -33,6 +33,10 @@ const xusersFile = "xusers.json"
 
 var xuserCheckInterval = time.Minute
 
+// xuserFastInterval 有限额用户时快速轮询用量：到量后最多滞后约一个快速间隔
+// （加各台流量统计落盘约 5 秒），判定即立即并行下发摘除/恢复，不等整分钟检查。
+var xuserFastInterval = 5 * time.Second
+
 type xNode struct {
 	Server string `json:"server"`
 	File   string `json:"file"`
@@ -1170,10 +1174,87 @@ func (m *xuserMgr) check() {
 	m.mu.Unlock()
 }
 
+// fastCheck 快速一轮：只拉有限额用户的各台用量，周期清零与到量判定后
+// 立即下发（enforce 内 syncAll 并行调各台 apply）。无有限额用户直接返回。
+func (m *xuserMgr) fastCheck() {
+	m.mu.RLock()
+	var users []*xUser
+	byServer := map[string][]*xUser{}
+	for _, u := range m.data.Users {
+		if u.LimitBytes <= 0 {
+			continue
+		}
+		users = append(users, u)
+		for id := range u.Servers {
+			byServer[id] = append(byServer[id], u)
+		}
+	}
+	m.mu.RUnlock()
+	if len(users) == 0 {
+		return
+	}
+	type sres struct {
+		id   string
+		resp xStatusResp
+		err  error
+	}
+	ch := make(chan sres, len(byServer))
+	for id, list := range byServer {
+		req := xStatusReq{UsageOnly: true}
+		for _, u := range list {
+			req.Users = append(req.Users, xStatusUser{Name: u.Name, UUID: u.UUID})
+		}
+		go func(id string, req xStatusReq) {
+			r, err := m.be.status(id, req)
+			ch <- sres{id, r, err}
+		}(id, req)
+	}
+	for range byServer {
+		r := <-ch
+		if r.err != nil {
+			continue // 离线机保留旧读数，整分钟检查标 Stale 并重试待同步
+		}
+		m.mu.Lock()
+		for _, u := range byServer[r.id] {
+			if st := u.Servers[r.id]; st != nil {
+				if s, ok := r.resp.Users[u.Name]; ok {
+					st.observe(s.Total)
+					st.Stale = false
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
+	for _, u := range users {
+		l := m.userLock(u.Name)
+		l.Lock()
+		if m.alive(u) {
+			m.periodReset(u)
+			m.enforce(u)
+		}
+		l.Unlock()
+	}
+	// 停用/恢复状态与用量读数落盘，面板重启不回退到旧状态
+	m.mu.Lock()
+	for _, u := range users {
+		m.writeSubFiles(u)
+	}
+	_ = m.saveLocked()
+	m.mu.Unlock()
+}
+
 func (m *xuserMgr) loop() {
-	for {
-		time.Sleep(xuserCheckInterval)
-		m.check()
+	full := int(xuserCheckInterval / xuserFastInterval)
+	if full < 1 {
+		full = 1
+	}
+	for tick := 1; ; tick++ {
+		time.Sleep(xuserFastInterval)
+		if tick%full == 0 {
+			m.check()
+		} else {
+			m.fastCheck()
+		}
 	}
 }
 

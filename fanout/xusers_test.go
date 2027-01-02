@@ -427,6 +427,40 @@ func TestXUserTrafficSumAndLimitAcrossVPS(t *testing.T) {
 	}
 }
 
+// fastCheck 快速轮询：有限额用户用量一到量，同一轮就下发各台摘除，
+// 不等整分钟 check；未到量不摘。
+func TestXUserFastCheckCutsImmediately(t *testing.T) {
+	e := newXTestEnv(t)
+	if _, _, err := e.m.save(xSaveReq{Name: "erin", Nodes: []xNode{
+		{Server: e.ida, File: "vless-reality-1.json"},
+		{Server: e.idb, File: "hysteria2-1.json"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	e.m.check() // 基线
+	if _, err := e.m.setLimit("erin", "1"); err != nil {
+		t.Fatal(err)
+	}
+	mb := int64(1 << 20)
+	e.a.set(func() { e.a.totals["erin"] = 600 * mb })
+	e.m.fastCheck()
+	if e.m.views()[0].Disabled || len(e.a.files("erin")) != 1 {
+		t.Fatal("未到量不应停用")
+	}
+	e.b.set(func() { e.b.totals["erin"] = 500 * mb })
+	e.m.fastCheck() // 合计 1100MB > 1GB，这一轮就摘
+	if !e.m.views()[0].Disabled || len(e.a.files("erin")) != 0 || len(e.b.files("erin")) != 0 {
+		t.Fatal("到量应同一轮下发各台摘除")
+	}
+	// 恢复同样即时：调高限额后 fastCheck 不重复摘、状态保持恢复
+	if _, err := e.m.setLimit("erin", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if e.m.views()[0].Disabled || len(e.a.files("erin")) != 1 || len(e.b.files("erin")) != 1 {
+		t.Fatal("调高限额应立即恢复各台")
+	}
+}
+
 func TestXUserDeleteEverywhereWithOfflineRetry(t *testing.T) {
 	e := newXTestEnv(t)
 	_, _, err := e.m.save(xSaveReq{Name: "erin", Nodes: []xNode{
