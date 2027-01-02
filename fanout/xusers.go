@@ -98,6 +98,8 @@ type xUser struct {
 	Servers     map[string]*xServerState `json:"servers"`
 	Created     int64                    `json:"created"`
 	AutoJoinOff bool                     `json:"auto_join_off,omitempty"` // 关掉新节点自动加入（缺失默认开）
+	Period      string                   `json:"period,omitempty"`
+	PeriodEnd   int64                    `json:"period_end,omitempty"`
 }
 
 func (u *xUser) used() int64 {
@@ -601,7 +603,7 @@ func (m *xuserMgr) syncServer(u *xUser, server string, st *xServerState, del boo
 	if st.Pending != "remove" {
 		st.Pending = ""
 		if !u.Disabled && !del {
-			st.Links, st.JSON, st.LinksAt, st.Stale = resp.Links, resp.JSON, m.now().Unix(), false
+			st.Links, st.JSON, st.LinksAt, st.Stale = resp.Links, resp.JSON, nowUnix(m), false
 		}
 	}
 	return nil
@@ -896,7 +898,7 @@ func parseLimit(in string) (int64, error) {
 }
 
 // setLimit 设总流量限额（各台合计）；改完立刻按新限额判一次。
-func (m *xuserMgr) setLimit(name, input string) ([]xResult, error) {
+func (m *xuserMgr) setLimit(name, input string, period ...string) ([]xResult, error) {
 	limit, err := parseLimit(input)
 	if err != nil {
 		return nil, err
@@ -911,6 +913,33 @@ func (m *xuserMgr) setLimit(name, input string) ([]xResult, error) {
 		return nil, fmt.Errorf("没有用户 %s", name)
 	}
 	u.LimitBytes = limit
+	if len(period) > 0 {
+		p := period[0]
+		switch p {
+		case "day", "month", "none", "":
+		default:
+			p = ""
+		}
+		if p != "" && p != u.Period {
+			// 周期变更：新周期从现在起算，用量清零并恢复（与单机口径一致）
+			u.Period = p
+			u.PeriodEnd = xPeriodEnd(p, nowTime(m))
+			u.Retired = 0
+			for _, st := range u.Servers {
+				st.Acc, st.Base = 0, st.Used
+			}
+			if u.Disabled {
+				u.Disabled = false
+				for _, id := range u.serverIDs() {
+					if st := u.state(id); st.Pending == "" {
+						st.Pending = "apply"
+					}
+				}
+			}
+		} else if p != "" && u.PeriodEnd == 0 {
+			u.PeriodEnd = xPeriodEnd(p, nowTime(m))
+		}
+	}
 	m.mu.Unlock()
 	res := m.enforce(u)
 	m.finish(u)
@@ -1116,7 +1145,15 @@ func (m *xuserMgr) check() {
 		m.mu.Unlock()
 	}
 
-	// 4. 限额
+	// 4. 周期清零 + 限额
+	for _, u := range users {
+		l := m.userLock(u.Name)
+		l.Lock()
+		if m.alive(u) {
+			m.periodReset(u)
+		}
+		l.Unlock()
+	}
 	for _, u := range users {
 		l := m.userLock(u.Name)
 		l.Lock()
@@ -1164,6 +1201,7 @@ type xUserView struct {
 	LimitBytes int64         `json:"limit_bytes"`
 	Disabled   bool          `json:"disabled"`
 	AutoJoin   bool          `json:"auto_join"`
+	Period     string        `json:"period,omitempty"`
 	Links      []string      `json:"links"`
 	// SubJSONURL 有 ShadowTLS 出站时的 sing-box JSON 订阅（各台合并）
 	SubJSONURL string `json:"sub_json_url,omitempty"`
@@ -1177,7 +1215,7 @@ func (m *xuserMgr) view(u *xUser) xUserView {
 
 func (m *xuserMgr) viewLocked(u *xUser) xUserView {
 	v := xUserView{Name: u.Name, UUID: u.UUID, SubURL: userSubURL(u.Name), Nodes: append([]xNode{}, u.Nodes...),
-		Used: u.used(), LimitBytes: u.LimitBytes, Disabled: u.Disabled, AutoJoin: !u.AutoJoinOff, Links: m.mergedLinks(u), Servers: []xServerView{}}
+		Used: u.used(), LimitBytes: u.LimitBytes, Disabled: u.Disabled, AutoJoin: !u.AutoJoinOff, Period: u.Period, Links: m.mergedLinks(u), Servers: []xServerView{}}
 	for _, st := range u.Servers {
 		if len(st.JSON) > 0 && st.Pending != "remove" {
 			v.SubJSONURL = userSubJSONURL(u.Name)
@@ -1302,13 +1340,14 @@ func registerXUserRoutes(mux *http.ServeMux, m *xuserMgr) {
 	}))
 	mux.HandleFunc("/api/xusers/limit", post(func(c *apiCtx) {
 		var b struct {
-			Name  string `json:"name"`
-			Limit string `json:"limit"`
+			Name   string `json:"name"`
+			Limit  string `json:"limit"`
+			Period string `json:"period"`
 		}
 		if !c.decode(&b) {
 			return
 		}
-		res, err := m.setLimit(b.Name, b.Limit)
+		res, err := m.setLimit(b.Name, b.Limit, b.Period)
 		recordOp("跨 VPS 用户限额", b.Name+" "+b.Limit, err)
 		if err != nil {
 			c.fail(http.StatusOK, "%s", err.Error())

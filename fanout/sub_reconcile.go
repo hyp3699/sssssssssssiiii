@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // userNodeStore 是本机订阅用户的节点身份与自动加入开关，存
@@ -497,3 +498,50 @@ func (m *xuserMgr) autoJoinNewNodes() {
 		m.mu.Unlock()
 	}
 }
+
+// xPeriodEnd 周期窗口结束时刻（与单机 periodWindow 同口径：本机时区
+// 每日 0 点 / 每月 1 日 0 点）。
+func xPeriodEnd(period string, now time.Time) int64 {
+	_, end := periodWindow(period, now)
+	if s, ok := end.(string); ok {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t.Unix()
+		}
+	}
+	return 0
+}
+
+// periodReset 跨 VPS 用户周期到期：用量清零、停用恢复，各台标待同步
+// 并立即同步；离线机 pending 排队，上线后 check 补执行。调用方持用户锁。
+func (m *xuserMgr) periodReset(u *xUser) {
+	m.mu.Lock()
+	if (u.Period != "day" && u.Period != "month") || u.PeriodEnd == 0 || nowUnix(m) < u.PeriodEnd {
+		m.mu.Unlock()
+		return
+	}
+	u.PeriodEnd = xPeriodEnd(u.Period, nowTime(m))
+	u.Retired = 0
+	for _, st := range u.Servers {
+		st.Acc, st.Base = 0, st.Used
+	}
+	was := u.Disabled
+	u.Disabled = false
+	for _, id := range u.serverIDs() {
+		if st := u.state(id); st.Pending == "" {
+			st.Pending = "apply"
+		}
+	}
+	m.mu.Unlock()
+	recordOp("跨 VPS 用户周期清零", u.Name, nil)
+	log.Printf("跨 VPS 用户 %s 周期到期，用量清零%s", u.Name, map[bool]string{true: "并恢复各 VPS", false: ""}[was])
+	m.syncAll(u, u.serverIDs(), false)
+	m.finish(u)
+}
+
+func nowTime(m *xuserMgr) time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+func nowUnix(m *xuserMgr) int64 { return nowTime(m).Unix() }

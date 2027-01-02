@@ -37,7 +37,7 @@ function xUserCardHTML(u){
   return '<div class="card" data-xuser="' + esc(u.name) + '">'
     + '<div class="top"><span class="name">' + esc(u.name) + '</span>' + tag('acc', '多 VPS')
     + (u.disabled ? tag('bad', '已停用') : '') + '</div>'
-    + '<div class="sub">' + esc(traf) + ' · ' + (u.links || []).length + ' 条节点</div>'
+    + '<div class="sub">' + esc(traf) + (u.period === 'day' ? ' · 每日清零' : u.period === 'month' ? ' · 每月清零' : '') + ' · ' + (u.links || []).length + ' 条节点</div>'
     + '<div class="top" style="margin-top:6px;gap:5px;flex-wrap:wrap">' + (u.servers || []).map(xServerChip).join('') + '</div>'
     + '<div class="sub mono">' + esc(u.sub_url || '（订阅地址未生成）') + '</div>'
     + (u.sub_json_url ? '<div class="sub mono">JSON：' + esc(u.sub_json_url) + '</div>' : '')
@@ -168,7 +168,10 @@ async function xAction(name, act){
   if(act === 'limit'){
     const v = await promptBox('总流量 GB（0 不限）', u.limit_bytes ? String(Math.round(u.limit_bytes / 1073741824 * 100) / 100) : '0');
     if(v === null) return;
-    d = await postJSON('/api/xusers/limit', {name, limit: String(v).trim()}, 'local');
+    const pv = await promptBox('清零周期：0 不清零，1 每日，2 每月', u.period === 'day' ? '1' : u.period === 'month' ? '2' : '0');
+    if(pv === null) return;
+    const period = String(pv).trim() === '1' ? 'day' : String(pv).trim() === '2' ? 'month' : 'none';
+    d = await postJSON('/api/xusers/limit', {name, limit: String(v).trim(), period}, 'local');
   }else if(act === 'reset'){
     if(!(await confirmBox('重置 ' + name + ' 的流量？'))) return;
     d = await postJSON('/api/xusers/reset', {name}, 'local');

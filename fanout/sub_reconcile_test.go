@@ -135,3 +135,73 @@ func TestXUserAutoJoinNewNode(t *testing.T) {
 		t.Fatalf("关掉自动加入的跨 VPS 用户不该被加: %+v", m.data.Users[1].Nodes)
 	}
 }
+
+// 流量周期：到期清零并恢复，离线机 pending 排队；调高上限恢复对称。
+type stubXBackend struct {
+	down    bool
+	applied map[string][]string
+	briefs  []xNodeBrief
+}
+
+func (b *stubXBackend) apply(server string, req xApplyReq) (xApplyResp, error) {
+	if b.down {
+		return xApplyResp{}, errStubDown
+	}
+	if b.applied == nil {
+		b.applied = map[string][]string{}
+	}
+	b.applied[server] = append([]string{}, req.Files...)
+	return xApplyResp{Files: req.Files}, nil
+}
+func (b *stubXBackend) status(server string, req xStatusReq) (xStatusResp, error) {
+	return xStatusResp{Users: map[string]xUserStat{}}, nil
+}
+func (b *stubXBackend) nodes(server string) ([]xNodeBrief, error) { return b.briefs, nil }
+
+var errStubDown = &stubErr{"离线"}
+
+type stubErr struct{ s string }
+
+func (e *stubErr) Error() string { return e.s }
+
+func TestXUserPeriodResetRestoresOfflineQueued(t *testing.T) {
+	setupPanel(t)
+	be := &stubXBackend{down: true}
+	m := &xuserMgr{dir: t.TempDir(), be: be}
+	u := &xUser{Name: "dave", UUID: "user-uuid-1", LimitBytes: 100, Disabled: true,
+		Period: "day", PeriodEnd: 1,
+		Nodes:   []xNode{{Server: "local", File: "vless-ws-1.json"}},
+		Servers: map[string]*xServerState{"local": {Used: 500, Base: 0, Seen: true}}}
+	m.data.Users = []*xUser{u}
+	if u.used() != 500 {
+		t.Fatalf("用量应 500，实际 %d", u.used())
+	}
+	m.periodReset(u)
+	if u.Disabled || u.used() != 0 {
+		t.Fatalf("周期到期应清零并恢复: disabled=%v used=%d", u.Disabled, u.used())
+	}
+	if u.Servers["local"].Pending != "apply" {
+		t.Fatal("离线机恢复应 pending 排队")
+	}
+	// 上线后 check 同步步骤执行恢复
+	be.down = false
+	m.check()
+	if got := be.applied["local"]; len(got) != 1 || got[0] != "vless-ws-1.json" {
+		t.Fatalf("上线后应恢复入站: %v", got)
+	}
+	if u.Servers["local"].Pending != "" {
+		t.Fatal("恢复执行后 pending 应清")
+	}
+	// 调高上限恢复：再次到量停用后 setLimit 调高
+	u.Servers["local"].Used = 1000
+	m.enforce(u)
+	if !u.Disabled || len(be.applied["local"]) != 0 {
+		t.Fatalf("到量应停用并摘除入站: disabled=%v applied=%v", u.Disabled, be.applied["local"])
+	}
+	if _, err := m.setLimit("dave", "1", "day"); err != nil {
+		t.Fatal(err)
+	}
+	if u.Disabled || len(be.applied["local"]) != 1 {
+		t.Fatalf("调高上限应恢复: disabled=%v applied=%v", u.Disabled, be.applied["local"])
+	}
+}
