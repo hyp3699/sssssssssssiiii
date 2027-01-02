@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1630,5 +1631,87 @@ func TestQuickUnitLoopbackRewrite(t *testing.T) {
 	blob, _ = os.ReadFile(path)
 	if !strings.Contains(string(blob), "localhost:9999") {
 		t.Fatalf("端口对不上的单元不应被改写:\n%s", blob)
+	}
+}
+
+// ---- v1.10.24 临时隧道域名自动对账 ----
+
+// setupQuickReconcile 摆一条想要运行的临时隧道：单元 + .want + 日志域名 +
+// 链接文件里的旧域名链接。
+func setupQuickReconcile(t *testing.T, logDomain, linkDomain string) panelLayout {
+	t.Helper()
+	lp, _ := setupPanel(t)
+	writeTestNode(t, lp, "vless-ws-1.json", vlessWSSample)
+	unit := "cf-quick-vless-ws-1"
+	_ = os.WriteFile(filepath.Join(lp.QuickUnitDir, unit+".service"), []byte("[Unit]\n"), 0644)
+	_ = os.WriteFile(quickWantFile(unit), nil, 0644)
+	if logDomain != "" {
+		_ = os.WriteFile(filepath.Join(lp.QuickDir, unit+".log"),
+			[]byte("INF |  https://"+logDomain+"  |\n"), 0644)
+	}
+	n, _, err := loadNode("vless-ws-1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := quickRefreshLink(n, linkDomain); err != nil {
+		t.Fatal(err)
+	}
+	return lp
+}
+
+// watchdog 拉起/VPS 重启换了域名（只进日志）后，对账把链接与订阅刷成新域名。
+func TestQuickReconcileDomainsRefreshesChanged(t *testing.T) {
+	lp := setupQuickReconcile(t, "new-name.trycloudflare.com", "old-name.trycloudflare.com")
+	quickReconcileDomains()
+	blob, _ := os.ReadFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"))
+	if !strings.Contains(string(blob), "sni=new-name.trycloudflare.com") {
+		t.Fatalf("对账后链接应是新域名: %s", blob)
+	}
+	if strings.Contains(string(blob), "old-name.trycloudflare.com") {
+		t.Fatalf("旧域名链接应被换掉: %s", blob)
+	}
+	sub, _ := os.ReadFile(lp.SubFile)
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sub)))
+	if err != nil || !strings.Contains(string(decoded), "new-name.trycloudflare.com") {
+		t.Fatalf("订阅应跟着刷成新域名: %s", sub)
+	}
+}
+
+// 域名没变时链接逐字相同，对账不重复写盘。
+func TestQuickReconcileDomainsUnchangedNoWrite(t *testing.T) {
+	lp := setupQuickReconcile(t, "same-name.trycloudflare.com", "same-name.trycloudflare.com")
+	path := filepath.Join(lp.URLDir, "vless-ws-1.txt")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quickReconcileDomains()
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("域名没变不该重写链接文件")
+	}
+}
+
+// 手动停掉的隧道（无 .want、未启用）日志里留着域名也不复活链接。
+func TestQuickReconcileDomainsStoppedNotRevived(t *testing.T) {
+	lp := setupQuickReconcile(t, "new-name.trycloudflare.com", "old-name.trycloudflare.com")
+	_ = os.Remove(quickWantFile("cf-quick-vless-ws-1"))
+	quickReconcileDomains()
+	blob, _ := os.ReadFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"))
+	if strings.Contains(string(blob), "new-name.trycloudflare.com") {
+		t.Fatalf("停掉的隧道不该被对账复活: %s", blob)
+	}
+}
+
+// 日志还没域名（隧道刚起/已停）时跳过，不清现有链接。
+func TestQuickReconcileDomainsNoDomainKeepsLink(t *testing.T) {
+	lp := setupQuickReconcile(t, "", "old-name.trycloudflare.com")
+	quickReconcileDomains()
+	blob, _ := os.ReadFile(filepath.Join(lp.URLDir, "vless-ws-1.txt"))
+	if !strings.Contains(string(blob), "sni=old-name.trycloudflare.com") {
+		t.Fatalf("无域名时不该动链接: %s", blob)
 	}
 }

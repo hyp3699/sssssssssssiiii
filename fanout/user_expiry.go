@@ -2007,6 +2007,9 @@ func startUserLimitLoop() {
 			if err := reconcileUserLimits(time.Now()); err != nil {
 				log.Printf("用户到期对账失败: %v", err)
 			}
+			// 临时隧道域名对账：VPS 重启/watchdog 拉起换的域名只进日志，
+			// 启动先对一次把链接与订阅补上，之后每分钟跟。
+			quickReconcileDomains()
 			// 真实 IP 还原对账：存量 CDN/隧道节点内核升级后换
 			// 新字段、降级后退回旧布尔/摘干净（旧内核遇新字段
 			// FATAL）；SNI 偷自己随 PROXY 探针在直连/剥头形态
@@ -2044,6 +2047,7 @@ func startUserLimitLoop() {
 					maybeReconcilePortProvinceNft()
 					connLogQuotaCheck(now)
 					connLogMinuteReconcile(now)
+					quickReconcileDomains()
 				case <-poll.C:
 					pollIPLimits()
 				case now := <-portLog.C:
